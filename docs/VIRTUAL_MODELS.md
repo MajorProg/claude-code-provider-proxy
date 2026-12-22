@@ -20,9 +20,9 @@ pools validate/serialize in `src/config.ts`. This file is hand-maintained
 
 ## Goals
 
-1. Three config-defined **virtual tiers** — `sonnet-like`, `haiku-like`,
-   `opus-like` — each an ordered fallback list of real canonical ids spanning
-   providers.
+1. Config-defined **virtual tiers** — `sonnet-like`, `haiku-like`,
+   `opus-like`, and (for the Claude Code fable alias) `fable-like` — each an
+   ordered fallback list of real canonical ids spanning providers.
 2. **Key pools** per provider (and per region entry): an ordered credential
    list with labels, e.g. sponsor key first.
 3. **Request-time failover** across keys and tiers, strictly pre-stream, with
@@ -48,6 +48,10 @@ pools validate/serialize in `src/config.ts`. This file is hand-maintained
     "alibaba.anthropic.ap-southeast-1.qwen3.8-max-0902",
     "bedrock.mantle.us.moonshotai.kimi-k2.5",
     "zai.anthropic.global.glm-5.3"
+  ],
+  "fable-like": [
+    "zai.anthropic.global.glm-5.3",
+    "deepseek.anthropic.global.deepseek-v4-pro"
   ]
 }
 ```
@@ -197,10 +201,10 @@ code.claude.com/docs/en/model-config, 2026-09-06):
 | `ANTHROPIC_DEFAULT_SONNET_MODEL` | `sonnet` alias + opusplan execution | `virtual.anthropic.global.sonnet-like` |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `haiku` alias + background tasks | `virtual.anthropic.global.haiku-like` |
 | `ANTHROPIC_DEFAULT_OPUS_MODEL` | `opus` alias + **auto-fallback target on third-party providers** | `virtual.anthropic.global.opus-like` |
-| `ANTHROPIC_DEFAULT_FABLE_MODEL` | `fable` alias | (leave unset — no fable-tier provider) |
+| `ANTHROPIC_DEFAULT_FABLE_MODEL` | `fable` alias | `virtual.anthropic.global.fable-like` (when a `fable-like` tier is configured) |
 | `CLAUDE_CODE_SUBAGENT_MODEL` | Subagents / teammates / workflows | `virtual.anthropic.global.haiku-like` |
 | `ANTHROPIC_CUSTOM_MODEL_OPTION` (+`_NAME`/`_DESCRIPTION`) | One extra `/model` picker entry, validation skipped | expose `virtual.anthropic.global.opus-like` |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL_NAME` / `_DESCRIPTION` / `_SUPPORTED_CAPABILITIES` | Display name + capability declaration (`thinking`, `effort`, …) for third-party gateways | set per-tier to match GLM/Qwen reality |
+| `ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL_NAME` / `_DESCRIPTION` / `_SUPPORTED_CAPABILITIES` | Display name + capability declaration (`thinking`, `effort`, …) for third-party gateways | set per-tier to match GLM/Qwen reality |
 
 Notes baked into the CLI template:
 
@@ -259,4 +263,4 @@ Notes baked into the CLI template:
 Prerequisite config work (not code): add the `alibaba` Singapore block to
 `config.local.jsonc` (fork-verified form, `ap-southeast-1` workspace +
 `${DASHSCOPE_API_KEY_INTL}`/`${DASHSCOPE_WORKSPACE_ID_INTL}` — already in
-`.env`), since two of the three tiers reference it.
+`.env`), since two of the shipped tiers reference it.

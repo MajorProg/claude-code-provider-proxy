@@ -757,6 +757,7 @@ const CLAUDE_INPUT = {
   sonnetModel: "virtual.anthropic.global.sonnet-like",
   haikuModel: "virtual.anthropic.global.haiku-like",
   opusModel: "virtual.anthropic.global.opus-like",
+  fableModel: "virtual.anthropic.global.fable-like",
   defaultModel: "virtual.anthropic.global.sonnet-like",
   subagentModel: "virtual.anthropic.global.haiku-like",
   legacySmallFast: false,

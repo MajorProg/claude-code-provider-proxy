@@ -9,8 +9,9 @@
  * The base URL is always 127.0.0.1: Claude Code runs on the same host as the
  * proxy in both local and Docker run modes.
  *
- * Also pins ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL to
- * the same canonical proxy ids as ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL.
+ * Also pins ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL /
+ * ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_FABLE_MODEL to the same
+ * canonical proxy ids as ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL.
  * Without these, Claude Code's auto-mode permission classifier calls the bare
  * upstream alias "claude-sonnet-5" directly (see docs.claude.com/en/permission
  * -modes, "the classifier runs on Claude Sonnet 5 by default"), which the
@@ -48,6 +49,8 @@ export interface ClaudeSettingsInput {
    * (e.g. virtual.anthropic.global.opus-like) or fallbacks error out.
    */
   opusModel: string;
+  /** Pins the `fable` alias (ANTHROPIC_DEFAULT_FABLE_MODEL, Claude Code ≥ 2.1.35x). */
+  fableModel: string;
   /** ANTHROPIC_DEFAULT_MODEL (lowest-priority default for new sessions). */
   defaultModel: string;
   /** CLAUDE_CODE_SUBAGENT_MODEL (subagents / teammates / workflows). */
@@ -76,7 +79,7 @@ export interface ClaudeSettingsInput {
   aliasMeta?: Readonly<
     Partial<
       Record<
-        "opus" | "sonnet" | "haiku",
+        "opus" | "sonnet" | "haiku" | "fable",
         { name?: string; description?: string; capabilities?: string }
       >
     >
@@ -95,7 +98,7 @@ export function buildClaudeEnv(
   prevEnv: Record<string, unknown>,
 ): Record<string, unknown> {
   /** Optional _NAME/_DESCRIPTION/_SUPPORTED_CAPABILITIES triplet for one alias. */
-  const metaEntries = (alias: "opus" | "sonnet" | "haiku", varBase: string) => {
+  const metaEntries = (alias: "opus" | "sonnet" | "haiku" | "fable", varBase: string) => {
     const m = input.aliasMeta?.[alias];
     return {
       ...(m?.name ? { [`${varBase}_NAME`]: m.name } : {}),
@@ -113,6 +116,7 @@ export function buildClaudeEnv(
     ANTHROPIC_DEFAULT_SONNET_MODEL: input.sonnetModel,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: input.haikuModel,
     ANTHROPIC_DEFAULT_OPUS_MODEL: input.opusModel,
+    ANTHROPIC_DEFAULT_FABLE_MODEL: input.fableModel,
     CLAUDE_CODE_SUBAGENT_MODEL: input.subagentModel,
     // Deprecated upstream; written ONLY while .env still uses it, for older
     // Claude Code versions. cmdSetup/cmdConfigClaude print a deprecation notice.
@@ -126,6 +130,7 @@ export function buildClaudeEnv(
       ? { ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: input.customModelOptionDescription }
       : {}),
     ...metaEntries("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
+    ...metaEntries("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
     ...metaEntries("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
     ...metaEntries("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
   };

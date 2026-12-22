@@ -214,7 +214,7 @@ export function portValue(envPath: string): string {
  * defaults, kept out of src/ per AGENTS.md rule #3 — .env.example ships values.
  *
  * Fallbacks keep existing .env files working: sonnet→main, haiku→legacy
- * ANTHROPIC_SMALL_FAST_MODEL→main (in that order), opus/default→main,
+ * ANTHROPIC_SMALL_FAST_MODEL→main (in that order), opus/fable/default→main,
  * subagent→haiku. `legacySmallFast` records whether the deprecated
  * ANTHROPIC_SMALL_FAST_MODEL is still the haiku source (writeClaudeSettings
  * then emits BOTH vars for older Claude Code versions).
@@ -225,6 +225,7 @@ export function claudeModels(envPath: string): {
   sonnetModel: string;
   haikuModel: string;
   opusModel: string;
+  fableModel: string;
   defaultModel: string;
   subagentModel: string;
   legacySmallFast: boolean;
@@ -244,6 +245,7 @@ export function claudeModels(envPath: string): {
   const haikuModel = haikuExplicit || legacyFast || mainModel;
   const sonnetModel = getEnvValue(envPath, "ANTHROPIC_DEFAULT_SONNET_MODEL")?.trim() || mainModel;
   const opusModel = getEnvValue(envPath, "ANTHROPIC_DEFAULT_OPUS_MODEL")?.trim() || mainModel;
+  const fableModel = getEnvValue(envPath, "ANTHROPIC_DEFAULT_FABLE_MODEL")?.trim() || mainModel;
   const defaultModel = getEnvValue(envPath, "ANTHROPIC_DEFAULT_MODEL")?.trim() || mainModel;
   const subagentModel = getEnvValue(envPath, "CLAUDE_CODE_SUBAGENT_MODEL")?.trim() || haikuModel;
   const legacySmallFast = !haikuExplicit && !!legacyFast;
@@ -262,6 +264,7 @@ export function claudeModels(envPath: string): {
     sonnetModel,
     haikuModel,
     opusModel,
+    fableModel,
     defaultModel,
     subagentModel,
     legacySmallFast,
@@ -441,6 +444,7 @@ export function cmdSetup(root: string, mode: Mode, rotate: boolean, io: CliEnv =
       sonnetModel: models.sonnetModel,
       haikuModel: models.haikuModel,
       opusModel: models.opusModel,
+      fableModel: models.fableModel,
       defaultModel: models.defaultModel,
       subagentModel: models.subagentModel,
       legacySmallFast: models.legacySmallFast,
@@ -557,6 +561,7 @@ export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv): void {
       sonnetModel: models.sonnetModel,
       haikuModel: models.haikuModel,
       opusModel: models.opusModel,
+      fableModel: models.fableModel,
       defaultModel: models.defaultModel,
       subagentModel: models.subagentModel,
       legacySmallFast: models.legacySmallFast,

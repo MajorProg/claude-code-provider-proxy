@@ -91,7 +91,8 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   shared `PROXY_INBOUND_KEY` and auto-derives `BIND_IP`; the Claude Code model
   ids live in `.env` (the full `ANTHROPIC_*` family incl.
   `ANTHROPIC_DEFAULT_OPUS_MODEL` — on third-party providers that's also Claude
-  Code's auto-fallback target — plus `ANTHROPIC_DEFAULT_MODEL`,
+  Code's auto-fallback target — `ANTHROPIC_DEFAULT_FABLE_MODEL`,
+  `ANTHROPIC_DEFAULT_MODEL`,
   `CLAUDE_CODE_SUBAGENT_MODEL`, `ANTHROPIC_CUSTOM_MODEL_OPTION`; the pure env
   builder `buildClaudeEnv` in `src/cli/claude.ts` is the testable seam), never
   in `src/`. `ANTHROPIC_SMALL_FAST_MODEL` is deprecated upstream — kept only as

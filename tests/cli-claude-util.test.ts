@@ -117,6 +117,7 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     sonnetModel: "virtual.anthropic.global.sonnet-like",
     haikuModel: "virtual.anthropic.global.haiku-like",
     opusModel: "virtual.anthropic.global.opus-like",
+    fableModel: "virtual.anthropic.global.fable-like",
     defaultModel: "virtual.anthropic.global.sonnet-like",
     subagentModel: "virtual.anthropic.global.haiku-like",
     legacySmallFast: false,
@@ -132,6 +133,7 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe("virtual.anthropic.global.sonnet-like");
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe("virtual.anthropic.global.haiku-like");
     expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe("virtual.anthropic.global.opus-like");
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe("virtual.anthropic.global.fable-like");
     expect(env.CLAUDE_CODE_SUBAGENT_MODEL).toBe("virtual.anthropic.global.haiku-like");
     expect("ANTHROPIC_SMALL_FAST_MODEL" in env).toBe(false);
   });
@@ -157,7 +159,10 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
         maxContextTokens: "1000000",
         customModelOption: "virtual.anthropic.global.opus-like",
         customModelOptionName: "Opus-like",
-        aliasMeta: { opus: { name: "Opus tier", capabilities: "thinking,effort" } },
+        aliasMeta: {
+          opus: { name: "Opus tier", capabilities: "thinking,effort" },
+          fable: { name: "Fable tier", description: "GLM-first" },
+        },
       },
       {},
     );
@@ -166,6 +171,8 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect(full.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME).toBe("Opus-like");
     expect(full.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBe("Opus tier");
     expect(full.ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES).toBe("thinking,effort");
+    expect(full.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME).toBe("Fable tier");
+    expect(full.ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION).toBe("GLM-first");
     expect("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" in full).toBe(false);
   });
 });

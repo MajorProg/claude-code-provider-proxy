@@ -235,6 +235,10 @@
     "opus-like": [
       "zai.anthropic.global.glm-5.3",
       "deepseek.anthropic.global.deepseek-v4-pro"
+    ],
+    "fable-like": [
+      "zai.anthropic.global.glm-5.3",
+      "deepseek.anthropic.global.deepseek-v4-pro"
     ]
   },
 
