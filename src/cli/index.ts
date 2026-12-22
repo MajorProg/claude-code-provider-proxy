@@ -39,7 +39,15 @@ import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
 import { type ProxyConfig, loadConfig } from "../config.ts";
 import { type NetworkInterfaceMap, deriveBindIp, verifyBindIp } from "./bind-ip.ts";
 import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
-import { writeClaudeSettings } from "./claude.ts";
+import {
+  CLAUDE_ALIASES,
+  type ClaudeAlias,
+  type ClaudeAliasMeta,
+  type ClaudeAliasMetaMap,
+  type ClaudeSettingsInput,
+  aliasMetaVarBase,
+  writeClaudeSettings,
+} from "./claude.ts";
 import { type DepsHost, checkBun, checkDocker, ensureClaudeCode } from "./deps.ts";
 import { getEnvValue, readEnvFile, setEnvValue } from "./env.ts";
 import {
@@ -218,6 +226,10 @@ export function portValue(envPath: string): string {
  * subagent→haiku. `legacySmallFast` records whether the deprecated
  * ANTHROPIC_SMALL_FAST_MODEL is still the haiku source (writeClaudeSettings
  * then emits BOTH vars for older Claude Code versions).
+ *
+ * Also reads the optional display/capability metadata triplets
+ * (`ANTHROPIC_DEFAULT_<ALIAS>_MODEL_{NAME,DESCRIPTION,SUPPORTED_CAPABILITIES}`)
+ * into `aliasMeta`, which writeClaudeSettings forwards to settings.json.
  */
 export function claudeModels(envPath: string): {
   mainModel: string;
@@ -233,6 +245,7 @@ export function claudeModels(envPath: string): {
   customModelOption: string | undefined;
   customModelOptionName: string | undefined;
   customModelOptionDescription: string | undefined;
+  aliasMeta: ClaudeAliasMetaMap;
 } {
   const mainModel = getEnvValue(envPath, "ANTHROPIC_MODEL")?.trim();
   if (!mainModel) {
@@ -258,6 +271,19 @@ export function claudeModels(envPath: string): {
     const v = getEnvValue(envPath, name)?.trim();
     return v || undefined;
   };
+  const aliasMeta: Partial<Record<ClaudeAlias, ClaudeAliasMeta>> = {};
+  for (const alias of CLAUDE_ALIASES) {
+    const base = aliasMetaVarBase(alias);
+    const name = opt(`${base}_NAME`);
+    const description = opt(`${base}_DESCRIPTION`);
+    const capabilities = opt(`${base}_SUPPORTED_CAPABILITIES`);
+    const entry: ClaudeAliasMeta = {
+      ...(name ? { name } : {}),
+      ...(description ? { description } : {}),
+      ...(capabilities ? { capabilities } : {}),
+    };
+    if (Object.keys(entry).length > 0) aliasMeta[alias] = entry;
+  }
   return {
     mainModel,
     fastModel: legacyFast ?? mainModel,
@@ -272,6 +298,37 @@ export function claudeModels(envPath: string): {
     customModelOption: opt("ANTHROPIC_CUSTOM_MODEL_OPTION"),
     customModelOptionName: opt("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"),
     customModelOptionDescription: opt("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION"),
+    aliasMeta,
+  };
+}
+
+/** Assemble the ClaudeSettingsInput shared by cmdSetup and cmdConfigClaude. */
+function claudeSettingsInput(
+  models: ReturnType<typeof claudeModels>,
+  baseUrl: string,
+  authToken: string,
+): ClaudeSettingsInput {
+  return {
+    baseUrl,
+    authToken,
+    mainModel: models.mainModel,
+    fastModel: models.fastModel,
+    sonnetModel: models.sonnetModel,
+    haikuModel: models.haikuModel,
+    opusModel: models.opusModel,
+    fableModel: models.fableModel,
+    defaultModel: models.defaultModel,
+    subagentModel: models.subagentModel,
+    legacySmallFast: models.legacySmallFast,
+    ...(models.maxContextTokens ? { maxContextTokens: models.maxContextTokens } : {}),
+    ...(models.customModelOption ? { customModelOption: models.customModelOption } : {}),
+    ...(models.customModelOptionName
+      ? { customModelOptionName: models.customModelOptionName }
+      : {}),
+    ...(models.customModelOptionDescription
+      ? { customModelOptionDescription: models.customModelOptionDescription }
+      : {}),
+    aliasMeta: models.aliasMeta,
   };
 }
 
@@ -436,27 +493,7 @@ export function cmdSetup(root: string, mode: Mode, rotate: boolean, io: CliEnv =
   const port = portValue(paths.env);
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    {
-      baseUrl: `http://127.0.0.1:${port}`,
-      authToken: token,
-      mainModel: models.mainModel,
-      fastModel: models.fastModel,
-      sonnetModel: models.sonnetModel,
-      haikuModel: models.haikuModel,
-      opusModel: models.opusModel,
-      fableModel: models.fableModel,
-      defaultModel: models.defaultModel,
-      subagentModel: models.subagentModel,
-      legacySmallFast: models.legacySmallFast,
-      ...(models.maxContextTokens ? { maxContextTokens: models.maxContextTokens } : {}),
-      ...(models.customModelOption ? { customModelOption: models.customModelOption } : {}),
-      ...(models.customModelOptionName
-        ? { customModelOptionName: models.customModelOptionName }
-        : {}),
-      ...(models.customModelOptionDescription
-        ? { customModelOptionDescription: models.customModelOptionDescription }
-        : {}),
-    },
+    claudeSettingsInput(models, `http://127.0.0.1:${port}`, token),
     io.claudeSettingsFile,
   );
 
@@ -553,27 +590,7 @@ export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv): void {
   const port = portValue(paths.env);
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    {
-      baseUrl: `http://127.0.0.1:${port}`,
-      authToken: token,
-      mainModel: models.mainModel,
-      fastModel: models.fastModel,
-      sonnetModel: models.sonnetModel,
-      haikuModel: models.haikuModel,
-      opusModel: models.opusModel,
-      fableModel: models.fableModel,
-      defaultModel: models.defaultModel,
-      subagentModel: models.subagentModel,
-      legacySmallFast: models.legacySmallFast,
-      ...(models.maxContextTokens ? { maxContextTokens: models.maxContextTokens } : {}),
-      ...(models.customModelOption ? { customModelOption: models.customModelOption } : {}),
-      ...(models.customModelOptionName
-        ? { customModelOptionName: models.customModelOptionName }
-        : {}),
-      ...(models.customModelOptionDescription
-        ? { customModelOptionDescription: models.customModelOptionDescription }
-        : {}),
-    },
+    claudeSettingsInput(models, `http://127.0.0.1:${port}`, token),
     io.claudeSettingsFile,
   );
 }

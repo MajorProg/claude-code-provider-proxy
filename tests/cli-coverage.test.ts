@@ -1023,7 +1023,13 @@ describe("index: command bodies (injected boundary)", () => {
   test("cmdConfigClaude writes settings from the .env token", () => {
     writeFileSync(
       join(dir, ".env"),
-      "PROXY_INBOUND_KEY=ccpp_config\nANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\n",
+      [
+        "PROXY_INBOUND_KEY=ccpp_config",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME=Opus tier",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES=thinking,effort",
+        "",
+      ].join("\n"),
     );
     const settings = join(dir, "claude-settings.json");
     const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
@@ -1034,6 +1040,8 @@ describe("index: command bodies (injected boundary)", () => {
     const parsed = JSON.parse(readFileSync(settings, "utf8")) as { env: Record<string, unknown> };
     expect(parsed.env.ANTHROPIC_AUTH_TOKEN).toBe("ccpp_config");
     expect(parsed.env.ANTHROPIC_MODEL).toBe("virtual.anthropic.global.sonnet-like");
+    expect(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBe("Opus tier");
+    expect(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES).toBe("thinking,effort");
   });
 
   test("cmdConfigClaude dies when .env carries no inbound key", () => {

@@ -175,4 +175,19 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect(full.ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION).toBe("GLM-first");
     expect("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" in full).toBe(false);
   });
+
+  test("drops stale alias-metadata keys from prevEnv when unset in .env", () => {
+    const env = buildClaudeEnv(baseInput, {
+      ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: "Old name",
+      ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION: "Old desc",
+      ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES: "thinking",
+      ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: "Old fable",
+      KEEP_ME: "yes",
+    });
+    expect("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME" in env).toBe(false);
+    expect("ANTHROPIC_DEFAULT_OPUS_MODEL_DESCRIPTION" in env).toBe(false);
+    expect("ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES" in env).toBe(false);
+    expect("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME" in env).toBe(false);
+    expect(env.KEEP_ME).toBe("yes");
+  });
 });

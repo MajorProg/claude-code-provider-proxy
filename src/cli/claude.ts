@@ -33,6 +33,22 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { ok, warn } from "./util.ts";
 
+/** Aliases Claude Code resolves through ANTHROPIC_DEFAULT_<ALIAS>_MODEL. */
+export const CLAUDE_ALIASES = ["opus", "fable", "sonnet", "haiku"] as const;
+export type ClaudeAlias = (typeof CLAUDE_ALIASES)[number];
+/** Optional display/capability metadata for one pinned alias. */
+export interface ClaudeAliasMeta {
+  name?: string;
+  description?: string;
+  capabilities?: string;
+}
+export type ClaudeAliasMetaMap = Readonly<Partial<Record<ClaudeAlias, ClaudeAliasMeta>>>;
+
+/** Env-var base for an alias, e.g. ANTHROPIC_DEFAULT_OPUS_MODEL. */
+export function aliasMetaVarBase(alias: ClaudeAlias): string {
+  return `ANTHROPIC_DEFAULT_${alias.toUpperCase()}_MODEL`;
+}
+
 export interface ClaudeSettingsInput {
   baseUrl: string;
   authToken: string;
@@ -76,14 +92,7 @@ export interface ClaudeSettingsInput {
    * Optional display/capability triplets for pinned aliases on third-party
    * gateways, keyed by alias (e.g. "opus" → { name, capabilities }).
    */
-  aliasMeta?: Readonly<
-    Partial<
-      Record<
-        "opus" | "sonnet" | "haiku" | "fable",
-        { name?: string; description?: string; capabilities?: string }
-      >
-    >
-  >;
+  aliasMeta?: ClaudeAliasMetaMap;
 }
 
 /**
@@ -98,7 +107,8 @@ export function buildClaudeEnv(
   prevEnv: Record<string, unknown>,
 ): Record<string, unknown> {
   /** Optional _NAME/_DESCRIPTION/_SUPPORTED_CAPABILITIES triplet for one alias. */
-  const metaEntries = (alias: "opus" | "sonnet" | "haiku" | "fable", varBase: string) => {
+  const metaEntries = (alias: ClaudeAlias) => {
+    const varBase = aliasMetaVarBase(alias);
     const m = input.aliasMeta?.[alias];
     return {
       ...(m?.name ? { [`${varBase}_NAME`]: m.name } : {}),
@@ -106,8 +116,17 @@ export function buildClaudeEnv(
       ...(m?.capabilities ? { [`${varBase}_SUPPORTED_CAPABILITIES`]: m.capabilities } : {}),
     };
   };
+  // .env is the sole source of alias metadata: drop stale values from a prior
+  // settings.json so removing a var in .env also removes it from the output.
+  const cleanedPrev: Record<string, unknown> = { ...prevEnv };
+  for (const alias of CLAUDE_ALIASES) {
+    const base = aliasMetaVarBase(alias);
+    delete cleanedPrev[`${base}_NAME`];
+    delete cleanedPrev[`${base}_DESCRIPTION`];
+    delete cleanedPrev[`${base}_SUPPORTED_CAPABILITIES`];
+  }
   return {
-    ...prevEnv,
+    ...cleanedPrev,
     ANTHROPIC_BASE_URL: input.baseUrl,
     ANTHROPIC_AUTH_TOKEN: input.authToken,
     ANTHROPIC_API_KEY: "",
@@ -129,10 +148,10 @@ export function buildClaudeEnv(
     ...(input.customModelOptionDescription
       ? { ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: input.customModelOptionDescription }
       : {}),
-    ...metaEntries("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-    ...metaEntries("fable", "ANTHROPIC_DEFAULT_FABLE_MODEL"),
-    ...metaEntries("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-    ...metaEntries("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ...metaEntries("opus"),
+    ...metaEntries("fable"),
+    ...metaEntries("sonnet"),
+    ...metaEntries("haiku"),
   };
 }
 

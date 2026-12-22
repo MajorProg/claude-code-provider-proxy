@@ -35,22 +35,20 @@ pools validate/serialize in `src/config.ts`. This file is hand-maintained
 ```jsonc
 "virtualModels": {
   "sonnet-like": [
-    "zai.anthropic.global.glm-5.3",
-    "alibaba.anthropic.ap-southeast-1.qwen3-coder-480b-a35b-instruct",
-    "bedrock.mantle.us.zai.glm-5"
+    "deepseek.anthropic.global.deepseek-flash",
+    "zai.anthropic.global.glm-5.4"
   ],
   "haiku-like": [
+    "deepseek.anthropic.global.deepseek-flash",
     "zai.anthropic.global.glm-5.3-flash",
-    "alibaba.anthropic.ap-southeast-1.qwen3-coder-flash",
-    "bedrock.mantle.us.zai.glm-5"
+    "mistral.openai.global.mistral-5-flash"
   ],
   "opus-like": [
-    "alibaba.anthropic.ap-southeast-1.qwen3.8-max-0902",
-    "bedrock.mantle.us.moonshotai.kimi-k2.5",
-    "zai.anthropic.global.glm-5.3"
+    "zai.anthropic.global.glm-5.4",
+    "deepseek.anthropic.global.deepseek-v4-pro"
   ],
   "fable-like": [
-    "zai.anthropic.global.glm-5.3",
+    "zai.anthropic.global.glm-5.4",
     "deepseek.anthropic.global.deepseek-v4-pro"
   ]
 }

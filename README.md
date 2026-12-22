@@ -184,7 +184,15 @@ profiles, and streaming support). Machine-readable at `/status.json`.
 
 ## Configure Claude Code
 
-Set these environment variables (or the equivalent in your Claude Code settings):
+Run **`bun run cli config-claude`** (or `bun run cli setup`): it writes the full
+proxy env block — including the pinned alias models Claude Code resolves
+(`ANTHROPIC_DEFAULT_{SONNET,HAIKU,OPUS,FABLE}_MODEL`), `ANTHROPIC_DEFAULT_MODEL`,
+`CLAUDE_CODE_SUBAGENT_MODEL`, and any optional alias display metadata — into
+`~/.claude/settings.json`. The authoritative variable list lives in
+[`.env.example`](.env.example); the alias-to-virtual-tier mapping is described
+in [`docs/VIRTUAL_MODELS.md`](docs/VIRTUAL_MODELS.md).
+
+Minimal manual equivalent (e.g. when configuring another client):
 
 ```json
 {
@@ -192,27 +200,16 @@ Set these environment variables (or the equivalent in your Claude Code settings)
     "ANTHROPIC_BASE_URL": "http://127.0.0.1:8787",
     "ANTHROPIC_AUTH_TOKEN": "<your PROXY_INBOUND_KEY>",
     "ANTHROPIC_API_KEY": "",
-    "ANTHROPIC_MODEL": "bedrock.mantle.eu.anthropic.claude-sonnet-5",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "bedrock.mantle.eu.anthropic.claude-sonnet-5",
-    "ANTHROPIC_SMALL_FAST_MODEL": "bedrock.mantle.eu.anthropic.claude-haiku-4-5",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "bedrock.mantle.eu.anthropic.claude-haiku-4-5"
+    "ANTHROPIC_MODEL": "<canonical model id>"
   }
 }
 ```
 
-The four model ids above are illustrative — use any discovered canonical id from
-any provider (see [Canonical model IDs](#canonical-model-ids)); `bun run cli
-status` and the registry at `/` list what's available. The example uses Claude
-on Bedrock via the native Anthropic passthrough
-(`bedrock.mantle.<region>.anthropic.*`), but you could just as well point these
-at a non-Claude Bedrock model or an external provider.
-
-- `ANTHROPIC_MODEL` / `ANTHROPIC_SMALL_FAST_MODEL` — the primary and
-  small/fast models Claude Code uses.
-- `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` — the
-  Sonnet/Haiku aliases Claude Code's auto-mode classifier resolves. Pin these to
-  concrete canonical ids so auto-mode resolves cleanly rather than falling back
-  to Anthropic's default names.
+`<canonical model id>` is any discovered id from any provider (see
+[Canonical model IDs](#canonical-model-ids)); `bun run cli status` and the
+registry at `/` list what's available. For CLI-managed setups, add the alias pins
+from `.env.example` so Claude Code's model aliases (and its auto-mode classifier)
+resolve to canonical ids instead of Anthropic's default names.
 
 ### Two mandatory gotchas
 

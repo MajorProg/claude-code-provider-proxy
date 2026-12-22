@@ -112,6 +112,7 @@ describe("claudeModels", () => {
       customModelOption: undefined,
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
+      aliasMeta: {},
     });
   });
 
@@ -145,7 +146,39 @@ describe("claudeModels", () => {
       customModelOption: undefined,
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
+      aliasMeta: {},
     });
+  });
+
+  test("reads per-alias display/capability metadata into aliasMeta", () => {
+    const env = join(dir, ".env");
+    writeFileSync(
+      env,
+      [
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME= Opus tier ",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES=thinking,effort",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION=GLM-first",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME=Sonnet tier",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES=thinking",
+        "",
+      ].join("\n"),
+    );
+    expect(claudeModels(env).aliasMeta).toEqual({
+      opus: { name: "Opus tier", capabilities: "thinking,effort" },
+      fable: { description: "GLM-first" },
+      sonnet: { name: "Sonnet tier" },
+      haiku: { capabilities: "thinking" },
+    });
+  });
+
+  test("blank metadata vars are ignored and omit the alias entry", () => {
+    const env = join(dir, ".env");
+    writeFileSync(
+      env,
+      "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\nANTHROPIC_DEFAULT_OPUS_MODEL_NAME=   \n",
+    );
+    expect(claudeModels(env).aliasMeta).toEqual({});
   });
 
   test("reads the custom-model-option family when present", () => {
