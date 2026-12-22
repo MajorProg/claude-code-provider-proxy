@@ -724,3 +724,66 @@ describe("turn-writer retention timer", () => {
     }
   });
 });
+
+/* ================================================================== *
+ * 6. WorkerWriter: prompt/close/respawn/waiter edge branches
+ * ================================================================== */
+
+describe("WorkerWriter: prompt, close and respawn edge branches", () => {
+  let realWorker: unknown;
+
+  beforeEach(() => {
+    realWorker = (globalThis as { Worker?: unknown }).Worker;
+    ScriptedWorker.reset();
+    (globalThis as { Worker?: unknown }).Worker = ScriptedWorker;
+  });
+
+  afterEach(() => {
+    (globalThis as { Worker?: unknown }).Worker = realWorker;
+  });
+
+  const surface = () => computePromptSurface({ system: "sys", tools: [], messages: [] });
+
+  test("writePrompt falls back to the in-process writer when the worker cannot start", async () => {
+    class UnavailableWorker {
+      constructor() {
+        throw new Error("workers unavailable in this runtime");
+      }
+    }
+    (globalThis as { Worker?: unknown }).Worker = UnavailableWorker;
+    const w = new WorkerWriter(config({ retentionDays: 0 }));
+    w.writePrompt(surface());
+    await expect(w.flush()).resolves.toBeUndefined();
+    await w.close();
+    expect(w.stats().writtenCount).toBeGreaterThanOrEqual(0);
+  });
+
+  test("writePrompt after close is dropped without queueing", async () => {
+    const w = new WorkerWriter(config());
+    await w.close();
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    const before = wk.posted.length;
+    w.writePrompt(surface());
+    expect(wk.posted.length).toBe(before);
+  });
+
+  test("close releases pending control-request waiters with an error", async () => {
+    ScriptedWorker.heldRequests.add("prune");
+    const w = new WorkerWriter(config());
+    const pruneP = w.pruneBodies();
+    await w.close();
+    expect(await pruneP).toBe(0);
+  });
+
+  test("close clears a pending respawn timer", async () => {
+    ScriptedWorker.autoReady = false;
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+    wk.emitError(new Error("boom"));
+    await expect(w.close()).resolves.toBeUndefined();
+    await new Promise((r) => setTimeout(r, 80));
+    // No replacement worker is spawned after close.
+    expect(ScriptedWorker.latest).toBe(wk);
+  });
+});

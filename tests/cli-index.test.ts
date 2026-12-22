@@ -359,6 +359,55 @@ describe("configDiagnostics (doctor's config check)", () => {
     expect(eu?.level).toBe("warn");
     expect(eu?.line).toContain("workspaceId is empty");
   });
+
+  test("warns for a non-region provider whose credential is a placeholder", () => {
+    const cfg = validateConfig({
+      ...BASE,
+      inboundAuth: { keys: ["k"] },
+      providers: {
+        zai: {
+          type: "anthropic",
+          credential: "REPLACE_ME",
+          auth: "bearer",
+          baseUrl: "https://api.z.ai/api/anthropic",
+          modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        },
+      },
+    });
+    const lines = configDiagnostics(cfg);
+    expect(
+      lines.some((l) => l.level === "warn" && l.line.includes("zai: skipped — credential")),
+    ).toBe(true);
+  });
+
+  test("warns for a region whose inherited credential is a placeholder", () => {
+    const cfg = validateConfig({
+      ...BASE,
+      inboundAuth: { keys: ["k"] },
+      providers: {
+        alibaba: {
+          type: "anthropic",
+          credential: "REPLACE_ME",
+          auth: "x-api-key",
+          countTokens: true,
+          regions: {
+            "eu-central-1": {
+              hostTemplate: "{workspaceId}.eu-central-1.maas.aliyuncs.com",
+              workspaceId: "ws-1",
+              region: "eu-central-1",
+              modelsUrl: "https://ws-1.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/models",
+            },
+          },
+        },
+      },
+    });
+    const lines = configDiagnostics(cfg);
+    expect(
+      lines.some(
+        (l) => l.level === "warn" && l.line.includes("alibaba:eu-central-1: skipped — credential"),
+      ),
+    ).toBe(true);
+  });
 });
 
 describe("resolveSoundPlayer (ping watcher)", () => {

@@ -155,6 +155,19 @@ describe("irToAnthropicResponse", () => {
     expect(String(out.id).startsWith("msg_")).toBe(true);
   });
 
+  test("serializes a url-source IR image as an Anthropic url source", () => {
+    const ir: IRResponse = {
+      role: "assistant",
+      content: [{ type: "image", mediaType: "image/png", url: "https://example.com/img.png" }],
+      stopReason: "end_turn",
+      usage: { inputTokens: 1, outputTokens: 1 },
+    };
+    const out = irToAnthropicResponse(ir, "m");
+    expect(out.content).toEqual([
+      { type: "image", source: { type: "url", url: "https://example.com/img.png" } },
+    ]);
+  });
+
   test("SR9: emits stop_sequence from the IR when present, else null", () => {
     const base: IRResponse = {
       role: "assistant",
@@ -520,6 +533,23 @@ describe("readBodyWithLimit (SEC-1)", () => {
     };
     await expect(readBodyWithLimit(req, 1024)).rejects.toThrow(PayloadTooLargeError);
     await expect(readBodyWithLimit(req, 1024)).rejects.toThrow(/exceeds the 1024-byte limit/);
+  });
+
+  test("swallows a releaseLock throw from an already-released reader", async () => {
+    const req = {
+      headers: { get: () => null },
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: true, value: undefined }),
+          releaseLock: () => {
+            throw new Error("already released");
+          },
+          cancel: async () => {},
+        }),
+      },
+      text: async () => "unused",
+    };
+    expect(await readBodyWithLimit(req as never, 1024)).toEqual({ text: "", bytes: 0 });
   });
 
   test("streamed cap: aborts a chunked body that exceeds the limit (413)", async () => {

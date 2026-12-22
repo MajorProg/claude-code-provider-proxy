@@ -560,6 +560,16 @@ export function cmdStatus(root: string, mode: Mode, io: CliEnv = realCliEnv): vo
   info(`Registry: http://${bind || "127.0.0.1"}:${port}/  (local: http://127.0.0.1:${port}/)`);
 }
 
+/** OS-specific follow command for `cmdLogs` (pure seam for tests). */
+export function tailLogCommand(
+  log: string,
+  p: NodeJS.Platform = process.platform,
+): [string, string[]] {
+  return p === "win32"
+    ? ["powershell", ["-Command", `Get-Content -Wait -Tail 50 "${log}"`]]
+    : ["tail", ["-f", log]];
+}
+
 export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void {
   if (mode === "local") {
     const { log } = localPaths(root);
@@ -567,12 +577,8 @@ export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void
       warn("No local log file yet.");
       return;
     }
-    io.runInherit(
-      process.platform === "win32" ? "powershell" : "tail",
-      process.platform === "win32"
-        ? ["-Command", `Get-Content -Wait -Tail 50 "${log}"`]
-        : ["-f", log],
-    );
+    const [cmd, args] = tailLogCommand(log);
+    io.runInherit(cmd, args);
     return;
   }
   checkDocker(true, io);

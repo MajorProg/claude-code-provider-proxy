@@ -13,7 +13,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
-import { ProviderCooldownError } from "../src/errors.ts";
+import { ProviderCooldownError, UpstreamError } from "../src/errors.ts";
 import { CredentialCooldownStore } from "../src/failover.ts";
 import { LogStore } from "../src/logging/log-store.ts";
 import type { TurnMeta, TurnRecord } from "../src/logging/log-types.ts";
@@ -163,6 +163,25 @@ describe("ROUTES table: shells, matchers and auth gates", () => {
     expect(res.status).toBe(204);
   });
 
+  test("HEAD /api/hello skips an external provider with a blocked origin", async () => {
+    const config = validateConfig(
+      rawConfig({
+        providers: {
+          blocked: {
+            type: "openai",
+            credential: "k",
+            auth: "bearer",
+            baseUrl: "https://169.254.169.254/v1",
+            modelsUrl: "https://169.254.169.254/v1/models",
+          },
+        },
+      }),
+    );
+    const probe = handlerFor(runtimeFor(config, new Catalog([]), DISABLED_STORE));
+    const res = await probe(new Request(`${BASE}/api/hello`, { method: "HEAD" }));
+    expect(res.status).toBe(204);
+  });
+
   test("management GET requires the key; the CSRF-less POST is rejected", async () => {
     expect((await h()(get("/api/config", ""))).status).toBe(401);
     expect((await h()(get("/api/config"))).status).toBe(200);
@@ -198,6 +217,21 @@ describe("errorResponse", () => {
     const res = errorResponse(new BadRequestError("bad"));
     expect(res.status).toBe(400);
     expect(res.headers.get("retry-after")).toBeNull();
+  });
+
+  test("an UpstreamError with a very long body truncates it in the log line", async () => {
+    const longBody = "x".repeat(2500);
+    const res = errorResponse(
+      new UpstreamError(502, "Upstream error", { upstreamBody: longBody }),
+      {
+        requestId: "req-long",
+        method: "POST",
+        path: "/v1/messages",
+      },
+    );
+    expect(res.status).toBe(502);
+    const json = (await res.json()) as { error: { type: string } };
+    expect(json.error.type).toBe("api_error");
   });
 });
 
@@ -315,6 +349,30 @@ describe("POST /api/chat", () => {
     expect(res.status).toBe(404);
     const json = (await res.json()) as { error: string };
     expect(json.error).toBe("chat page disabled");
+  });
+
+  test("chat page enabled with capture inactive answers 200 without a prompt surface", async () => {
+    const config = validateConfig(
+      rawConfig({ providers: MANTLE_PROVIDERS, logging: { enabled: false } }),
+    );
+    const h = handlerFor(runtimeFor(config, new Catalog([]), DISABLED_STORE));
+    const mock = installFetchMock({ text: readFixtureText("openai-text.json") });
+    try {
+      const res = await h(
+        post(
+          "/api/chat",
+          {
+            model: "mistral.openai.global.mistral-small-latest",
+            messages: [{ role: "user", content: "hi" }],
+          },
+          KEY,
+          CSRF,
+        ),
+      );
+      expect(res.status).toBe(200);
+    } finally {
+      mock.restore();
+    }
   });
 
   test("chat page enabled + capture on records the turn and still answers 200", async () => {

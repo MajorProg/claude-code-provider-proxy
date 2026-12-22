@@ -111,6 +111,14 @@ describe("postJson", () => {
     );
     expect(calls).toBe(0);
   });
+
+  test("a non-Error abort reason still produces a clean abort error", async () => {
+    const ac = new AbortController();
+    ac.abort("plain-string-reason");
+    await expect(postJson("https://x.test/api", {}, "{}", { signal: ac.signal })).rejects.toThrow(
+      "Request aborted by client",
+    );
+  });
   test("PC3: honors a Retry-After header (delta-seconds) on a transient status then succeeds", async () => {
     let calls = 0;
     const start = Date.now();

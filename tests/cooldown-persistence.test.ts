@@ -91,3 +91,17 @@ describe("CredentialCooldownStore persistence", () => {
     expect(b.quotaSnapshot()).toEqual([]);
   });
 });
+
+describe("CredentialCooldownStore persist failure", () => {
+  test("an unwritable state path is swallowed once and the store keeps working", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-cooldown-unwritable-"));
+    dirs.push(dir);
+    const path = join(dir, "missing-parent", "cooldown-state.json");
+    const store = new CredentialCooldownStore({ statePath: path });
+    expect(() => store.mark("zai", "primary", undefined, () => 0)).not.toThrow();
+    expect(store.isDegraded("zai", "primary")).toBe(true);
+    // A second mark must not retry persistence (warned-once guard).
+    expect(() => store.mark("zai", "secondary", undefined, () => 0)).not.toThrow();
+    store.clear();
+  });
+});

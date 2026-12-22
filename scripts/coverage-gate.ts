@@ -67,8 +67,25 @@ const ALLOWLIST: readonly AllowEntry[] = [
       "local-header offset, so a separate 4GiB offset check can never fire.)",
   },
   {
+    file: "src/cli/claude.ts",
+    lines: "183,235",
+    reason:
+      "Best-effort chmodSync(0o600) calls on freshly written files — POSIX chmod on a file the " +
+      "process just created cannot fail in a hermetic test, and the catch exists only for " +
+      "non-POSIX filesystems where permissions are unsupported. The write itself is covered; " +
+      "the swallowed error arm is an OS-portability guard, not testable behaviour.",
+  },
+  {
+    file: "src/cli/env.ts",
+    lines: "92",
+    reason:
+      "Best-effort chmodSync(0o600) on the freshly written .env temp file — POSIX chmod on an " +
+      "owned temp file cannot fail hermetically; the catch exists only for non-POSIX " +
+      "filesystems where permissions are unsupported.",
+  },
+  {
     file: "src/cli/index.ts",
-    lines: "984",
+    lines: "1012",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +
@@ -86,13 +103,16 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/server.ts",
-    lines: "173,598,644,723,1656-1761,1766-1772",
+    lines: "173,598,599,644,723,1656-1761,1766-1772",
     funcs: 3,
     reason:
       "Lines 173 and 598 are bun lcov TERMINATOR ARTIFACTS, not code: 173 is the bare `);` " +
       "closing the Response.json(...) ternary whose line 172 executed 78x, and 598 is the " +
       "`}` closing the ZipLimitError catch whose throw on line 597 executed 43x — a line " +
       "carrying only a terminator cannot be reached independently, so no test can cover it. " +
+      "Line 599 is zipResponse's rethrow of a non-ZipLimitError from buildZip: buildZip's " +
+      "only typed failure is ZipLimitError, so this arm is a defensive pass-through for a " +
+      "programming error in the ZIP builder, not reachable with real inputs. " +
       "Line 644 is unreachable BY CONSTRUCTION: the enclosing branch needs mode.enabled with " +
       "the dev sentinel, which requires AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY present " +
       "(bedrock-mode.ts:71), and config validation guarantees primaryRegion matches a " +
@@ -107,12 +127,55 @@ const ALLOWLIST: readonly AllowEntry[] = [
       "reloadRuntime(), and the boot guard's .catch arrow — all inside this line range.",
   },
   {
+    file: "src/failover.ts",
+    lines: "627-630",
+    reason:
+      "executeWithFailover's fallback ProviderDisabledError after route() succeeds with an " +
+      "empty attempt plan. Unreachable BY CONSTRUCTION: buildAttempts only returns an empty " +
+      "plan when (a) every pool entry of a target was skipped as cooled — which also fills " +
+      "cooledProviders and takes the ProviderCooldownError branch above — or (b) the virtual " +
+      "tier produced zero routable targets, in which case the route() call on line 623 itself " +
+      "throws ModelNotFoundError before this throw. Kept as an actionable-404 safety net for " +
+      "a future change to buildAttempts.",
+  },
+  {
     file: "src/paths/converse.ts",
-    lines: "109,113",
+    lines: "109,110,113",
     reason:
       'The type-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "It is unreachable BY CONSTRUCTION — the switch is exhaustive over AnthropicBlock, so " +
       "a new union variant turns this into a compile error rather than a runtime path.",
+  },
+  {
+    file: "src/paths/mantle.ts",
+    lines: "439,443",
+    reason:
+      'The content-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
+      "Unreachable BY CONSTRUCTION — validateInboundBlock rejects unknown types with a 400 " +
+      "first, and the switch is exhaustive over AnthropicBlock, so a new union variant is a " +
+      "compile error rather than a runtime path.",
+  },
+  {
+    file: "src/logging/index-db.ts",
+    lines: "985-986,1187",
+    reason:
+      "Two defensive SQLite failure guards. Lines 985-986 catch a throw from " +
+      "Statement.finalize() during IndexDb.close(): clean cached statements on a live handle " +
+      "finalize without throwing, and close() is idempotent (#closed), so reaching it needs a " +
+      "corrupted native sqlite handle rather than any public-API input. Line 1187 catches a " +
+      "ROLLBACK failure inside the transaction catch after the original error already occurred " +
+      "— a double-failure guard whose original error is rethrown; triggering it hermetically " +
+      "would require fault-injecting the class's #private statement cache. Both keep " +
+      "logging best-effort rather than crashing the process.",
+  },
+  {
+    file: "src/logging/writer.ts",
+    lines: "1025",
+    reason:
+      "WorkerWriter #request's not-ready error response. Every public caller (flush, " +
+      "pruneBodies, close) checks #ready and #worker before requesting a control round-trip, " +
+      "and JavaScript is single-threaded so no worker event can flip readiness between the " +
+      "check and #request. It is a defensive return for a future caller that omits the guard.",
   },
   {
     file: "src/logging/writer-worker.ts",
@@ -124,14 +187,32 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/model/catalog.ts",
+    lines: "775,779-781",
     funcs: 1,
     reason:
-      "The IMPLICIT constructor of class SourceBackoff (declared at line 57 with fields and " +
+      "CatalogManager.refresh()'s catch block (lines 775-781): discoverCatalog is documented " +
+      "and tested to NEVER throw — every bedrock region and external provider failure is " +
+      "caught inside discovery and degraded to a SourceStatus. The catch is a defensive guard " +
+      "that keeps the last good catalog if that contract is ever broken; it cannot be " +
+      "reached through the public API without violating the contract. " +
+      "The 1 permitted uncovered function is the IMPLICIT constructor of class SourceBackoff " +
+      "(declared at line 57 with fields and " +
       "methods but no explicit constructor). Bun counts an implicit class constructor as a " +
       "function it can never mark covered, so this is a tooling blind spot, not untested " +
       "code — there is no function body in the source to exercise. Verified by minimal " +
       "reproduction: adding only `constructor() {}` moves the file from 51/52 to 52/52 with " +
       "no other change. Any REAL uncovered function here raises the count and fails the gate.",
+  },
+  {
+    file: "src/stream/keepalive-tee.ts",
+    lines: "67",
+    reason:
+      "The idle-ping timer's catch around controller.enqueue. JavaScript is single-threaded " +
+      "and the desiredSize<=0 backpressure check inside the same try runs immediately before " +
+      "enqueue on the real ReadableStream controller, while cancel() sets closed=true before " +
+      "the timer can fire — so the guard is only reachable if the consumer disappears between " +
+      "the synchronous check and enqueue, which cannot happen in-process. Kept as a " +
+      "defense-in-depth teardown for a hostile/errored controller.",
   },
   {
     file: "src/stream/converse-events.ts",

@@ -406,3 +406,54 @@ describe("discovery credential pools", () => {
     expect(r.models.map((x) => x.nativeModelId)).toEqual(["qwen3-max"]);
   });
 });
+
+describe("multi-region discovery error paths", () => {
+  function regionConfig(providerCredential: string): ProxyConfig {
+    return makeConfig({
+      external: {
+        alibaba: {
+          type: "anthropic",
+          credential: providerCredential,
+          auth: "x-api-key",
+          countTokens: true,
+          regions: {
+            "ap-southeast-1": {
+              hostTemplate: "dashscope-intl.aliyuncs.com",
+              basePath: "/apps/anthropic",
+              modelsUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+            },
+          },
+        },
+      },
+    });
+  }
+
+  test("a region with no usable inherited credential is skipped without a fetch", async () => {
+    const config = regionConfig("REPLACE_ME");
+    const m = useMock([{ status: 200, json: { data: [{ id: "qwen3-max" }] } }]);
+    const r = await discoverExternalCatalog(config);
+    expect(m.requests).toEqual([]);
+    const status = r.statuses.find((s) => s.source === "alibaba:ap-southeast-1");
+    expect(status?.state).toBe("skipped");
+    expect(status?.detail).toBe("credential unset or placeholder for region");
+  });
+
+  test("a region whose discovery returns non-ok records an error status", async () => {
+    const config = regionConfig("sk-live");
+    const m = useMock([{ status: 503, json: {} }]);
+    const r = await discoverExternalCatalog(config);
+    expect(m.requests).toHaveLength(1);
+    const status = r.statuses.find((s) => s.source === "alibaba:ap-southeast-1");
+    expect(status?.state).toBe("error");
+    expect(status?.detail).toBe("discovery returned HTTP 503");
+    expect(r.models).toEqual([]);
+  });
+
+  test("a region normalizes a models/ prefixed model id", async () => {
+    const config = regionConfig("sk-live");
+    const m = useMock([{ status: 200, json: { data: [{ id: "models/qwen3-max" }] } }]);
+    const r = await discoverExternalCatalog(config);
+    expect(m.requests).toHaveLength(1);
+    expect(r.models.map((x) => x.nativeModelId)).toEqual(["qwen3-max"]);
+  });
+});

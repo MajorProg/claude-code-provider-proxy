@@ -1296,3 +1296,97 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
     store.clear();
   });
 });
+
+describe("failover plan edge cases", () => {
+  test("maxFailoverAttempts truncates a pool-less (bedrock) plan", async () => {
+    const { executeWithFailover } = await import("../src/failover.ts");
+    const { parseCanonicalId } = await import("../src/model/canonical-id.ts");
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-key",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+      },
+      virtualModels: {
+        "tier-x": ["bedrock.converse.us.model-a", "bedrock.mantle.us.model-b"],
+      },
+      maxFailoverAttempts: 1,
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    const base = {
+      provider: "bedrock",
+      awsRegion: "us-east-1",
+      regionKey: "us",
+      isAnthropic: false,
+      supportsOnDemand: true,
+      profiles: [],
+      streaming: true,
+    };
+    const catalog = new Catalog([
+      { ...base, backend: "converse", nativeModelId: "model-a" },
+      { ...base, backend: "mantle", nativeModelId: "model-b" },
+    ]);
+    let calls = 0;
+    const outcome = await executeWithFailover({
+      config,
+      catalog,
+      tokenProvider: null,
+      canonicalId: parseCanonicalId("virtual.anthropic.global.tier-x"),
+      exec: async () => {
+        calls++;
+        return new Response("ok", { status: 200 });
+      },
+    });
+    expect(outcome.attempts).toBe(1);
+    expect(calls).toBe(1);
+  });
+
+  test("a tier with no routable candidate rethrows the router's descriptive error", async () => {
+    const { executeWithFailover } = await import("../src/failover.ts");
+    const { parseCanonicalId } = await import("../src/model/canonical-id.ts");
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-key",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+      },
+      virtualModels: { "empty-tier": ["bedrock.converse.us.missing-model"] },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    await expect(
+      executeWithFailover({
+        config,
+        catalog: new Catalog([]),
+        tokenProvider: null,
+        canonicalId: parseCanonicalId("virtual.anthropic.global.empty-tier"),
+        exec: async () => new Response("never", { status: 200 }),
+      }),
+    ).rejects.toThrow(/no available candidate/);
+  });
+});

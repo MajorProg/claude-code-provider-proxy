@@ -60,11 +60,13 @@ import {
   resolveBindIp,
   resolveSoundPlayer,
   setExitCode,
+  tailLogCommand,
   usage,
 } from "../src/cli/index.ts";
 import {
   bold,
   commandExists,
+  currentPlatform,
   die,
   err,
   info,
@@ -968,6 +970,31 @@ describe("index: command bodies (injected boundary)", () => {
     expect(io.inherits[0]?.args).toEqual(["-f", log]);
   });
 
+  test("tailLogCommand picks powershell on Windows and tail elsewhere", () => {
+    expect(tailLogCommand("C:\\x\\proxy.log", "win32")).toEqual([
+      "powershell",
+      ["-Command", 'Get-Content -Wait -Tail 50 "C:\\x\\proxy.log"'],
+    ]);
+    expect(tailLogCommand("/tmp/proxy.log", "darwin")).toEqual(["tail", ["-f", "/tmp/proxy.log"]]);
+    expect(tailLogCommand("/tmp/proxy.log", "linux")).toEqual(["tail", ["-f", "/tmp/proxy.log"]]);
+  });
+
+  test("currentPlatform maps all three host buckets", () => {
+    expect(currentPlatform("win32")).toBe("windows");
+    expect(currentPlatform("darwin")).toBe("macos");
+    expect(currentPlatform("linux")).toBe("linux");
+  });
+
+  test("cmdDown --docker dies when neither compose plugin nor docker-compose exists", () => {
+    const io = makeIo({
+      commandExists: (c) => c === "docker",
+      runCapture: (_cmd, args) => (args[0] === "compose" ? null : "Server: Docker Engine"),
+    });
+    const { code, stderr } = runTrappingExit(() => cmdDown(dir, "docker", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("neither 'docker compose' nor 'docker-compose' is available.");
+  });
+
   test("cmdLogs --docker composes the proxy logs", () => {
     const io = dockerIo();
     captureOutput(() => cmdLogs(dir, "docker", io));
@@ -1028,6 +1055,9 @@ describe("index: command bodies (injected boundary)", () => {
         "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
         "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME=Opus tier",
         "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES=thinking,effort",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION=virtual.anthropic.global.opus-like",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME=Opus-like tier",
+        "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION=Heavy tier",
         "",
       ].join("\n"),
     );
@@ -1042,6 +1072,8 @@ describe("index: command bodies (injected boundary)", () => {
     expect(parsed.env.ANTHROPIC_MODEL).toBe("virtual.anthropic.global.sonnet-like");
     expect(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBe("Opus tier");
     expect(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES).toBe("thinking,effort");
+    expect(parsed.env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME).toBe("Opus-like tier");
+    expect(parsed.env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION).toBe("Heavy tier");
   });
 
   test("cmdConfigClaude dies when .env carries no inbound key", () => {
@@ -1129,6 +1161,39 @@ describe("index: command bodies (injected boundary)", () => {
     const io = makeIo({ commandExists: (c) => c === "bun" });
     const { stdout } = await captureOutputAsync(() => cmdDoctor(dir, "local", io));
     expect(stdout).toContain("No external providers configured");
+  });
+
+  test("cmdDoctor prints warn-level provider diagnostics", async () => {
+    writeFileSync(
+      join(dir, ".env"),
+      "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\nANTHROPIC_DEFAULT_HAIKU_MODEL=x\n",
+    );
+    writeFileSync(
+      join(dir, "config.local.jsonc"),
+      `${JSON.stringify({
+        ...VALID_CONFIG,
+        inboundAuth: { keys: ["k"] },
+        providers: {
+          zai: {
+            type: "anthropic",
+            auth: "bearer",
+            credential: "zai-key",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+          empty: {
+            type: "openai",
+            auth: "bearer",
+            credential: "",
+            baseUrl: "https://example.com/v1",
+            modelsUrl: "https://example.com/v1/models",
+          },
+        },
+      })}\n`,
+    );
+    const io = makeIo({ commandExists: (c) => c === "bun" });
+    const { stdout } = await captureOutputAsync(() => cmdDoctor(dir, "local", io));
+    expect(stdout).toContain("empty: inactive —");
   });
 
   test("usage prints the command banner and the mode/flag reference", () => {

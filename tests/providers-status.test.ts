@@ -137,4 +137,58 @@ describe("GET /api/providers/status", () => {
     expect(raw.includes("sk-deepseek-secret")).toBe(false);
     store.clear();
   });
+
+  test("a blind (no reset stamp) 429 surfaces a cooldown without a quota reset date", async () => {
+    const store = new CredentialCooldownStore();
+    const h = createFetchHandler(
+      () => makeRuntime(makeConfig(), store),
+      async () => undefined,
+    );
+    store.mark("zai", "primary", undefined, () => 0);
+    const res = await h(get("/api/providers/status"));
+    const body = (await res.json()) as {
+      providers: Array<{
+        key: string;
+        keys: Array<{ label: string; status: string; last429At?: number; quotaResetAt?: number }>;
+      }>;
+    };
+    const primary = body.providers
+      .find((p) => p.key === "zai")
+      ?.keys.find((k) => k.label === "primary");
+    expect(primary?.status).toBe("cooldown");
+    expect(primary?.last429At).toBeGreaterThan(0);
+    expect("quotaResetAt" in (primary ?? {})).toBe(false);
+    store.clear();
+  });
+
+  test("reports Bedrock enabled when a long-term credential is configured", async () => {
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-key",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+      },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    const h = createFetchHandler(
+      () => makeRuntime(config, new CredentialCooldownStore()),
+      async () => undefined,
+    );
+    const res = await h(get("/api/providers/status"));
+    const body = (await res.json()) as { bedrock: { enabled: boolean } };
+    expect(body.bedrock.enabled).toBe(true);
+  });
 });

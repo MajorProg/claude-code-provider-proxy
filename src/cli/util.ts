@@ -12,8 +12,7 @@ import { platform } from "node:os";
 export type Platform = "windows" | "macos" | "linux";
 
 /** Detect the host OS in the three buckets the CLI cares about. */
-export function currentPlatform(): Platform {
-  const p = platform();
+export function currentPlatform(p: NodeJS.Platform = platform()): Platform {
   if (p === "win32") return "windows";
   if (p === "darwin") return "macos";
   return "linux";

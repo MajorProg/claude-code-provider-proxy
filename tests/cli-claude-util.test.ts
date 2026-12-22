@@ -159,6 +159,7 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
         maxContextTokens: "1000000",
         customModelOption: "virtual.anthropic.global.opus-like",
         customModelOptionName: "Opus-like",
+        customModelOptionDescription: "Heavy tier",
         aliasMeta: {
           opus: { name: "Opus tier", capabilities: "thinking,effort" },
           fable: { name: "Fable tier", description: "GLM-first" },
@@ -169,6 +170,7 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect(full.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("1000000");
     expect(full.ANTHROPIC_CUSTOM_MODEL_OPTION).toBe("virtual.anthropic.global.opus-like");
     expect(full.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME).toBe("Opus-like");
+    expect(full.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION).toBe("Heavy tier");
     expect(full.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME).toBe("Opus tier");
     expect(full.ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES).toBe("thinking,effort");
     expect(full.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME).toBe("Fable tier");
