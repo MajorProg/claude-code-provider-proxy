@@ -157,6 +157,11 @@ export function errorResponse(
       ...(err instanceof UpstreamError && err.upstreamBody
         ? { upstreamBody: truncateForLog(err.upstreamBody) }
         : {}),
+      // Stable slug for a known upstream rejection class (e.g.
+      // `reasoning_disabled_unsupported`) so the class is filterable in logs.
+      ...(err instanceof UpstreamError && err.upstreamErrorClass
+        ? { upstreamErrorClass: err.upstreamErrorClass }
+        : {}),
     };
     if (err.status >= 500) {
       // Server-side failures (config, upstream 5xx) — error level + full cause.
@@ -381,6 +386,8 @@ async function runInference(
   response: Response;
   canonicalId: ReturnType<typeof parseCanonicalId>;
   target: ReturnType<typeof route>;
+  /** Canonical id of the candidate that actually served (after failover). */
+  servedModel: string;
   keyLabel?: string;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
@@ -429,6 +436,7 @@ async function runInference(
     response: outcome.response,
     canonicalId,
     target: outcome.target,
+    servedModel: outcome.servedModel,
     ...(outcome.keyLabel ? { keyLabel: outcome.keyLabel } : {}),
   };
 }
@@ -452,7 +460,7 @@ async function dispatchMessages(
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
-  const { response, canonicalId, target, keyLabel } = await runInference(
+  const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
     config,
     catalog,
     tokenProvider,
@@ -496,6 +504,7 @@ async function dispatchMessages(
       ...(promptSurface ? { promptSurface } : {}),
       ...(toolTrace ? { tools: toolTrace } : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+      modelServed: servedModel,
       requestedAt,
     },
     req.signal,
@@ -542,7 +551,7 @@ async function dispatchChat(
     stream: raw.stream === true,
   };
   const noHeaders = { get: () => null };
-  const { response, canonicalId, target, keyLabel } = await runInference(
+  const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
     config,
     catalog,
     tokenProvider,
@@ -575,6 +584,7 @@ async function dispatchChat(
           }
         : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+      modelServed: servedModel,
       requestedAt,
     },
     req.signal,

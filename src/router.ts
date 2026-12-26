@@ -48,6 +48,18 @@ export interface RouteTarget {
   /** OpenAI strict function-calling opt-in (TC3); only set for external openai providers. */
   readonly strictTools?: boolean;
   /**
+   * Path P capability: forward the top-level `output_config` field instead of
+   * stripping it (only set for external anthropic providers that accept it —
+   * see ExternalProviderConfig.passthroughOutputConfig).
+   */
+  readonly passthroughOutputConfig?: boolean;
+  /**
+   * Path P capability: rewrite a client `thinking: {type: "disabled"}` to
+   * `output_config.effort: "low"` for endpoints that reject disabled
+   * reasoning (see ExternalProviderConfig.mapThinkingDisabledToLow).
+   */
+  readonly mapThinkingDisabledToLow?: boolean;
+  /**
    * True for a *third-party* Anthropic-compatible provider (an external
    * `type: "anthropic"` entry such as DeepSeek or z.ai), false/absent for the
    * native Anthropic and Bedrock passthrough targets. Path P uses this to
@@ -187,6 +199,8 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       invocationId: id.nativeModelId,
       isAnthropic: true,
       externalAnthropic: true,
+      ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+      ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
       credentials: usable,
     });
   }

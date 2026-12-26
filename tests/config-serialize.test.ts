@@ -424,6 +424,54 @@ describe("serializeConfig credential pools", () => {
     ).toThrow(/accountScoped must be a boolean/);
   });
 
+  test("passthroughOutputConfig / mapThinkingDisabledToLow round-trip; absent stays absent", () => {
+    const base = {
+      ...BASE,
+      providers: {
+        meta: {
+          type: "anthropic",
+          credential: ENV.PROXY_INBOUND_KEY,
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          countTokens: true,
+          passthroughOutputConfig: true,
+          mapThinkingDisabledToLow: true,
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+    };
+    const cfg = validateConfig(base);
+    expect(cfg.providers.external.meta?.passthroughOutputConfig).toBe(true);
+    expect(cfg.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+    const out = serializeConfig(cfg, ENV);
+    const meta = (out.providers as Record<string, Record<string, unknown>>).meta;
+    expect(meta?.passthroughOutputConfig).toBe(true);
+    expect(meta?.mapThinkingDisabledToLow).toBe(true);
+    // Re-validating the serialized output round-trips both flags.
+    const again = validateConfig(out);
+    expect(again.providers.external.meta?.passthroughOutputConfig).toBe(true);
+    expect(again.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+
+    // Absent flags stay absent (omit-if-false shape).
+    const absent = validateConfig({
+      ...BASE,
+      providers: {
+        meta: {
+          type: "anthropic",
+          credential: "k",
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          countTokens: true,
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+    });
+    const outAbsent = serializeConfig(absent, ENV);
+    const metaAbsent = (outAbsent.providers as Record<string, Record<string, unknown>>).meta;
+    expect("passthroughOutputConfig" in (metaAbsent ?? {})).toBe(false);
+    expect("mapThinkingDisabledToLow" in (metaAbsent ?? {})).toBe(false);
+  });
+
   test("a labeled or named singleton stays an array; an unlabeled one flattens", () => {
     const cfg = validateConfig({
       ...BASE,

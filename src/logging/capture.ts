@@ -97,6 +97,13 @@ export interface CaptureContext {
    * (VIRTUAL_MODELS.md cost attribution). The key VALUE never appears here.
    */
   readonly servingKeyLabel?: string;
+  /**
+   * Canonical id of the candidate that actually SERVED the turn (after any
+   * failover), e.g. `deepseek.anthropic.global.deepseek-flash`. Carries the
+   * provider prefix, so per-provider token reporting reads it straight from
+   * the turn index instead of mapping native model ids back to providers.
+   */
+  readonly modelServed?: string;
   readonly requestedAt: string;
 }
 
@@ -528,6 +535,7 @@ async function captureNonStreaming(
       ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
       ...(ctx.tools ? { tools: ctx.tools } : {}),
       ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
+      ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
       responseContent: stored,
       stopReason: body.stop_reason ?? null,
       usage: {
@@ -909,6 +917,7 @@ function captureStreaming(
         ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
         ...(ctx.tools ? { tools: ctx.tools } : {}),
         ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
+        ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
         responseContent: acc.content(),
         stopReason: acc.stopReason,
         usage: { inputTokens: acc.inputTokens, outputTokens: acc.outputTokens },

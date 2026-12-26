@@ -17,10 +17,15 @@ RUN bun install --frozen-lockfile --production
 FROM base AS runtime
 ENV NODE_ENV=production
 
-# Non-root user (the oven/bun image ships a "bun" user).
+# Copy files and make them readable by any UID. The NAS deployment overrides
+# the runtime user via `user: "1002:10"` in docker-compose.yml, which differs
+# from the image's bun user (UID 1000). World-readable files (644/755) let any
+# non-root UID the host injects read the app without needing a matching owner.
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json ./
 COPY src ./src
+RUN chmod -R a+rX /app
+
 # Config is mounted at runtime (see docker-compose.yml); not baked into the image.
 
 EXPOSE 8787

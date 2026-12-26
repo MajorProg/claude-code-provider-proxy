@@ -26,26 +26,48 @@ import {
  * Top-level request fields the native-Anthropic passthrough targets reject.
  *
  * These are Claude Code ↔ Anthropic-public-API extensions that Bedrock's
- * `/anthropic/v1/messages` route (and the external Anthropic-compatible
+ * `/anthropic/v1/messages` route (and most external Anthropic-compatible
  * providers) do not accept, failing with `400 <field>: Extra inputs are not
  * permitted`:
  *   - `context_management` — Anthropic's server-side context-editing/compaction
  *     config; unsupported upstream, dropping it just leaves context unmanaged
  *     server-side (Claude Code still manages the window client-side).
- *   - `output_config` — Anthropic structured-output/format config; unsupported
- *     upstream (rejected as `output_config.format`), dropping it falls back to
- *     normal free-form output.
+ *   - `output_config` — Anthropic structured-output/format config, unsupported
+ *     by Bedrock and most external providers (rejected as
+ *     `output_config.format`); dropping it falls back to normal free-form
+ *     output. EXCEPTION: a provider that live-verifies `output_config` support
+ *     (e.g. Meta Model API, where `output_config.effort` sets the reasoning
+ *     effort) opts in via `passthroughOutputConfig`; for those the field is
+ *     forwarded instead of stripped. Default = strip.
  *
  * Same rationale as the `anthropic-beta` header drop: unconditional removal
- * rather than a maintained allowlist, since none of the passthrough targets
- * implement these and the set drifts as Claude Code evolves. Add new offenders
- * here as they surface.
+ * rather than a maintained allowlist, since none of the default passthrough
+ * targets implement these and the set drifts as Claude Code evolves. Add new
+ * offenders here as they surface.
  */
-const UNSUPPORTED_TOP_LEVEL_FIELDS = ["context_management", "output_config"] as const;
+const ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS = ["context_management"] as const;
+const OUTPUT_CONFIG_FIELD = "output_config";
+
+/** Per-target request sanitization switches (from the route's provider capabilities). */
+export interface RequestSanitizeOptions {
+  /** Keep top-level `output_config` (provider accepts it) instead of stripping. */
+  readonly passthroughOutputConfig?: boolean;
+  /**
+   * Rewrite `thinking: {type: "disabled"}` to `output_config.effort: "low"`
+   * (the thinking field is dropped) for reasoning endpoints that reject
+   * disabled thinking with a 400.
+   */
+  readonly mapThinkingDisabledToLow?: boolean;
+}
 
 /** True for a plain (non-null, non-array) object. */
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** True when the inbound body explicitly disables reasoning (`thinking.type === "disabled"`). */
+function isThinkingDisabled(thinking: unknown): boolean {
+  return isPlainObject(thinking) && thinking.type === "disabled";
 }
 
 /**
@@ -72,10 +94,13 @@ function stripToolLoadingHints(tool: JsonObject): JsonObject {
 
 /**
  * Strip request fields the upstream native-Anthropic route rejects but that are
- * safe to omit.
+ * safe to omit, plus the opt-in capability rewrites.
  *
- * Two shapes are cleaned:
- *   - top-level extension fields (see `UNSUPPORTED_TOP_LEVEL_FIELDS`);
+ * Shapes cleaned:
+ *   - top-level extension fields (see `ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS`;
+ *     `output_config` is kept for `passthroughOutputConfig` targets);
+ *   - `thinking: {type: "disabled"}` → `output_config.effort: "low"` for
+ *     `mapThinkingDisabledToLow` targets;
  *   - `defer_loading` (deferred/lazy tool loading) — a Claude Code tool-schema
  *     field Bedrock rejects as `tools.N.custom.defer_loading`. Claude Code has
  *     placed it both at the tool top level and nested under `custom` across
@@ -85,15 +110,35 @@ function stripToolLoadingHints(tool: JsonObject): JsonObject {
  * Mirrors the header-side `anthropic-beta` drop: these are Claude Code ↔
  * Anthropic-public-API niceties that the passthrough targets do not implement.
  */
-function stripUnsupportedFields(body: Record<string, unknown>): Record<string, unknown> {
+function stripUnsupportedFields(
+  body: Record<string, unknown>,
+  options: RequestSanitizeOptions = {},
+): Record<string, unknown> {
   let next = body;
 
-  // Top-level extension fields.
-  for (const field of UNSUPPORTED_TOP_LEVEL_FIELDS) {
+  // Top-level extension fields. `output_config` is stripped unless the target
+  // opted in (provider accepts it — e.g. Meta Model API's effort control).
+  const strippedFields: readonly string[] = options.passthroughOutputConfig
+    ? ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS
+    : [...ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS, OUTPUT_CONFIG_FIELD];
+  for (const field of strippedFields) {
     if (field in next) {
       const { [field]: _dropped, ...rest } = next;
       next = rest;
     }
+  }
+
+  // Clients that disable thinking send `thinking: {type: "disabled"}`. Some
+  // reasoning endpoints reject disabled reasoning outright (Meta: 400
+  // "reasoning_effort 'none' is not supported"); for those (opt-in flag) map it
+  // to the lowest effort instead: drop `thinking` and set
+  // `output_config.effort: "low"` unless the client already chose an effort.
+  if (options.mapThinkingDisabledToLow && isThinkingDisabled(next.thinking)) {
+    const { thinking: _thinking, ...rest } = next;
+    const existingConfig = rest[OUTPUT_CONFIG_FIELD];
+    const baseConfig = isPlainObject(existingConfig) ? existingConfig : {};
+    const effort = typeof baseConfig.effort === "string" ? baseConfig.effort : "low";
+    next = { ...rest, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort } };
   }
 
   // Per-tool `defer_loading` (top level and nested under `custom`).
@@ -315,9 +360,9 @@ function normalizeExternalToolPatterns(body: JsonObject): JsonObject {
 export function withModel(
   body: Record<string, unknown>,
   invocationId: string,
-  options: { readonly externalAnthropic?: boolean } = {},
+  options: RequestSanitizeOptions & { readonly externalAnthropic?: boolean } = {},
 ): Record<string, unknown> {
-  let stripped = stripUnsupportedFields(body);
+  let stripped = stripUnsupportedFields(body, options);
   if (options.externalAnthropic) {
     // Hoist first, so definitions that arrived inline are repaired too.
     stripped = normalizeExternalToolPatterns(hoistInlineToolBlocks(stripped));

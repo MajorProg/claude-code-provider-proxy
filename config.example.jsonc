@@ -137,21 +137,53 @@
       "region": "ap-southeast-1",
       "countTokens": true,
       "modelsUrl": "https://${DASHSCOPE_WORKSPACE_ID_INTL:-}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/models"
-    }
+    },
     //
-    // OpenAI-compatible router (EU data residency). type "openai" → the proxy
-    // translates Anthropic <-> OpenAI and calls {baseUrl}/chat/completions:
-    // ,"eurouter": {
-    //   "type": "openai",
-    //   "credential": "${EUROUTER_API_KEY}",
-    //   "auth": "bearer",
-    //   "baseUrl": "https://api.eurouter.ai/v1",
-    //   "countTokens": false,
-    //   "modelsUrl": "https://api.eurouter.ai/v1/models"
-    // }
+    // EUrouter — OpenAI-compatible router (EU data residency). type "openai" →
+    // the proxy translates Anthropic <-> OpenAI and calls {baseUrl}/chat/completions.
+    // Inert until EUROUTER_API_KEY is set in .env.
+    "eurouter": {
+      "type": "openai",
+      "credential": "${EUROUTER_API_KEY:-}",
+      "auth": "bearer",
+      "baseUrl": "https://api.eurouter.ai/v1",
+      "countTokens": false,
+      "modelsUrl": "https://api.eurouter.ai/v1/models"
+    },
+    //
+    // Google Gemini — Google's OpenAI-compatible surface (v1beta/openai). No
+    // Anthropic count_tokens; discovery returns `models/…` ids, the prefix is
+    // stripped. Inert until GEMINI_API_KEY is set in .env.
+    "gemini": {
+      "type": "openai",
+      "credential": "${GEMINI_API_KEY:-}",
+      "auth": "bearer",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "countTokens": false,
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    },
+    //
+    // Meta Model API (dev.meta.ai; keys start `LLM_…`) — exposes an
+    // Anthropic-Messages-compatible endpoint, so it rides the passthrough path
+    // (type "anthropic") incl. count_tokens. It is the one passthrough target
+    // verified to accept `output_config` (effort low..max, default max):
+    // passthroughOutputConfig forwards it instead of stripping; the reasoning
+    // models cannot disable reasoning, so mapThinkingDisabledToLow rewrites
+    // a client `thinking:{type:"disabled"}` to `output_config.effort:"low"`.
+    // Inert until META_API_KEY is set.
+    "meta": {
+      "type": "anthropic",
+      "credential": "${META_API_KEY:-}",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "passthroughOutputConfig": true,
+      "mapThinkingDisabledToLow": true,
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    },
     //
     // Mistral (OpenAI-compatible):
-    ,"mistral": {
+    "mistral": {
       "type": "openai",
       "credential": "${MISTRAL_API_KEY:-}",
       "auth": "bearer",
@@ -225,20 +257,21 @@
   "virtualModels": {
     "sonnet-like": [
       "deepseek.anthropic.global.deepseek-flash",
-      "zai.anthropic.global.glm-5.4"
+      "meta.anthropic.global.muse-ember-1.1"
     ],
     "haiku-like": [
-      "deepseek.anthropic.global.deepseek-flash",
-      "zai.anthropic.global.glm-5.3-flash",
-      "mistral.openai.global.mistral-5-flash"
+      "meta.anthropic.global.muse-ember-1.1",
+      "deepseek.anthropic.global.deepseek-flash"
     ],
     "opus-like": [
       "zai.anthropic.global.glm-5.4",
-      "deepseek.anthropic.global.deepseek-v4-pro"
+      "deepseek.anthropic.global.deepseek-v4-pro",
+      "eurouter.openai.global.kimi-k3.1-pro"
     ],
     "fable-like": [
       "zai.anthropic.global.glm-5.4",
-      "deepseek.anthropic.global.deepseek-v4-pro"
+      "deepseek.anthropic.global.deepseek-v4-pro",
+      "eurouter.openai.global.kimi-k3.1-pro"
     ]
   },
 

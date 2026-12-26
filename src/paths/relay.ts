@@ -432,6 +432,31 @@ export function assertInboundLimits(
 }
 
 /**
+ * Known upstream rejection classes — a stable slug for a recognisable upstream
+ * 4xx body, so the error log line carries a filterable `upstreamErrorClass`
+ * instead of only raw text. Extensible: add patterns here as they surface.
+ */
+const UPSTREAM_ERROR_CLASS_PATTERNS: readonly { readonly cls: string; readonly re: RegExp }[] = [
+  {
+    // Meta Model API rejects `thinking: {type: "disabled"}` (reasoning_effort
+    // "none") on its reasoning models: `reasoning_effort 'none' is not
+    // supported for model '…'`. A client-side request-shape problem (not a
+    // proxy fault, not a 5xx): mark the class so it is visible in logs.
+    cls: "reasoning_disabled_unsupported",
+    re: /reasoning[_\s-]?effort\s+['"]none['"]\s+is not supported/i,
+  },
+];
+
+/** Classify an upstream error body into a known class slug, or undefined. */
+export function classifyUpstreamError(status: number, body: string): string | undefined {
+  if (status < 400 || status >= 500) return undefined;
+  for (const { cls, re } of UPSTREAM_ERROR_CLASS_PATTERNS) {
+    if (re.test(body)) return cls;
+  }
+  return undefined;
+}
+
+/**
  * Assert an upstream response is OK (and optionally has a body). On failure,
  * read the upstream body (best-effort) and throw a typed UpstreamError carrying
  * the route/model context for logs. Consolidates the 6 identical
@@ -447,9 +472,11 @@ export async function assertUpstreamOk(
   const bodyMissing = options?.requireBody === true && !upstream.body;
   if (upstream.ok && !bodyMissing) return;
   const errText = await upstream.text().catch(() => "");
+  const upstreamErrorClass = classifyUpstreamError(upstream.status, errText);
   throw new UpstreamError(upstream.status, `Upstream ${upstream.status}`, {
     upstreamBody: errText,
     context: { route: route.path, model: route.invocationId },
+    ...(upstreamErrorClass !== undefined ? { upstreamErrorClass } : {}),
   });
 }
 

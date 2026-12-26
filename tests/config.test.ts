@@ -846,6 +846,25 @@ describe("validateConfig — boolean provider flags fail fast on a non-boolean t
     );
   });
 
+  test("passthrough flags fail fast on non-boolean; true is kept, false omitted", () => {
+    expect(() => validateConfig(providerRaw({ passthroughOutputConfig: "true" }))).toThrow(
+      /passthroughOutputConfig must be a boolean/,
+    );
+    expect(() => validateConfig(providerRaw({ mapThinkingDisabledToLow: 1 }))).toThrow(
+      /mapThinkingDisabledToLow must be a boolean/,
+    );
+    const real = validateConfig(
+      providerRaw({ passthroughOutputConfig: true, mapThinkingDisabledToLow: true }),
+    );
+    expect(real.providers.external.zai?.passthroughOutputConfig).toBe(true);
+    expect(real.providers.external.zai?.mapThinkingDisabledToLow).toBe(true);
+    const falsy = validateConfig(
+      providerRaw({ passthroughOutputConfig: false, mapThinkingDisabledToLow: false }),
+    );
+    expect(falsy.providers.external.zai?.passthroughOutputConfig).toBeUndefined();
+    expect(falsy.providers.external.zai?.mapThinkingDisabledToLow).toBeUndefined();
+  });
+
   test("absent and real booleans still validate (strictTools omitted when falsy)", () => {
     const absent = validateConfig(providerRaw({}));
     expect(absent.providers.external.zai?.countTokens).toBe(false);
@@ -953,6 +972,37 @@ describe("loadConfig — misplaced per-type provider fields warn (non-fatal)", (
     expect(
       (cfg.loadWarnings ?? []).some((w) => w.includes("providers.anthropicp.strictTools")),
     ).toBe(true);
+  });
+
+  test('passthroughOutputConfig / mapThinkingDisabledToLow on type "openai" warn', async () => {
+    writeProviders(`"oa": {
+      "type": "openai",
+      "credential": "k",
+      "auth": "bearer",
+      "baseUrl": "https://api.example.com/v1",
+      "modelsUrl": "https://api.example.com/v1/models",
+      "passthroughOutputConfig": true,
+      "mapThinkingDisabledToLow": true
+    }`);
+    const cfg = await loadConfig(path, {});
+    const warnings = cfg.loadWarnings ?? [];
+    expect(warnings.some((w) => w.includes("providers.oa.passthroughOutputConfig"))).toBe(true);
+    expect(warnings.some((w) => w.includes("providers.oa.mapThinkingDisabledToLow"))).toBe(true);
+  });
+
+  test('both passthrough flags on type "anthropic" produce no warning', async () => {
+    writeProviders(`"meta": {
+      "type": "anthropic",
+      "credential": "k",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "passthroughOutputConfig": true,
+      "mapThinkingDisabledToLow": true,
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    }`);
+    const cfg = await loadConfig(path, {});
+    expect(cfg.loadWarnings).toBeUndefined();
   });
 
   test("a well-typed provider produces no warning (loadWarnings undefined)", async () => {

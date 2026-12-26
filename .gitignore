@@ -12,6 +12,8 @@ config.local.jsonc
 .env.*
 .env*
 !.env.example
+# NAS access credentials (scratch file, contains secrets)
+.nas
 
 # Logs / temp
 *.log

@@ -224,6 +224,44 @@ describe("captureTurn servingKeyLabel (docs/VIRTUAL_MODELS.md cost attribution)"
   });
 });
 
+describe("captureTurn modelServed (canonical served id for per-provider reporting)", () => {
+  const bytes = () => new TextEncoder().encode(readFixtureText("anthropic-stream.sse"));
+  const SERVED = "deepseek.anthropic.global.deepseek-flash";
+
+  test("streaming turn carries the canonical served id", async () => {
+    const { store, rec } = stubStore();
+    const out = captureTurn(store, { ...ctx(), modelServed: SERVED }, sseResponse(bytes()));
+    await out.text();
+    await flush();
+    expect(rec.turns[0]?.modelServed).toBe(SERVED);
+  });
+
+  test("non-streaming turn carries the canonical served id", async () => {
+    const { store, rec } = stubStore();
+    const body = {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "OK" }],
+      usage: { input_tokens: 1, output_tokens: 1 },
+    };
+    const resp = new Response(JSON.stringify(body), {
+      headers: { "content-type": "application/json" },
+    });
+    const out = captureTurn(store, { ...ctx(), modelServed: SERVED }, resp);
+    await out.text();
+    await flush();
+    expect(rec.turns[0]?.modelServed).toBe(SERVED);
+  });
+
+  test("omitted when absent (writer falls back to invocationModel)", async () => {
+    const { store, rec } = stubStore();
+    const out = captureTurn(store, ctx(), sseResponse(bytes()));
+    await out.text();
+    await flush();
+    expect("modelServed" in (rec.turns[0] ?? {})).toBe(false);
+  });
+});
+
 describe("captureTurn with chat-turn capture off (prompt library only)", () => {
   const surface = computePromptSurface({
     system: "You are helpful.",

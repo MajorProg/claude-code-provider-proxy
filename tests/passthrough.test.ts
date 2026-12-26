@@ -200,6 +200,93 @@ describe("withModel (PC6 targeted rewrite + TC9 no caller mutation)", () => {
   });
 });
 
+describe("withModel output_config capability + thinking-disabled mapping", () => {
+  const bodyWithConfig = {
+    model: "orig",
+    max_tokens: 10,
+    context_management: { edits: [] },
+    output_config: { effort: "max", format: { type: "json_schema", schema: {} } },
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  test("default (bedrock/other providers): output_config keeps being stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved");
+    expect("output_config" in out).toBe(false);
+    expect("context_management" in out).toBe(false);
+  });
+
+  test("passthroughOutputConfig: output_config is forwarded; context_management still stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved", { passthroughOutputConfig: true });
+    expect(out.output_config).toEqual({
+      effort: "max",
+      format: { type: "json_schema", schema: {} },
+    });
+    expect("context_management" in out).toBe(false);
+    expect(out.model).toBe("resolved");
+    // TC9: the caller's body is untouched.
+    expect("context_management" in bodyWithConfig).toBe(true);
+    expect(bodyWithConfig.model).toBe("orig");
+  });
+
+  test("mapThinkingDisabledToLow rewrites disabled thinking to effort low", () => {
+    const body = {
+      model: "orig",
+      max_tokens: 10,
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "low" });
+    expect(body.thinking).toEqual({ type: "disabled" }); // caller untouched
+  });
+
+  test("mapping keeps a client-chosen effort and drops only the thinking field", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      output_config: { effort: "high", format: { type: "text" } },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "high", format: { type: "text" } });
+  });
+
+  test("without the mapping flag, thinking disabled passes through verbatim", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", { passthroughOutputConfig: true });
+    expect(out.thinking).toEqual({ type: "disabled" });
+    expect("output_config" in out).toBe(false);
+  });
+
+  test("mapping ignores enabled/adaptive thinking and non-object thinking shapes", () => {
+    const enabled = withModel(
+      { model: "orig", thinking: { type: "enabled", budget_tokens: 2048 } },
+      "resolved",
+      { passthroughOutputConfig: true, mapThinkingDisabledToLow: true },
+    );
+    expect(enabled.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
+    expect("output_config" in enabled).toBe(false);
+
+    const weird = withModel({ model: "orig", thinking: "disabled" }, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect(weird.thinking).toBe("disabled");
+  });
+});
+
 /**
  * Claude Code's inline-tools beta delivers mid-conversation tool changes in a
  * synthetic `role: "system"` message. Third-party Anthropic-compatible providers

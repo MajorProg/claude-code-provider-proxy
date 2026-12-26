@@ -148,15 +148,30 @@ export class UpstreamError extends ProxyError {
   readonly upstreamBody: string | undefined;
   /** Route/model context for logs (never rendered to the client body). */
   readonly context: Record<string, unknown> | undefined;
+  /**
+   * Stable slug naming a KNOWN upstream rejection class (see
+   * `relay.ts::classifyUpstreamError`), e.g. `reasoning_disabled_unsupported`
+   * for a client `thinking: {type:"disabled"}` against a reasoning endpoint
+   * that cannot disable reasoning. Logged with the error line so operators can
+   * filter/alert on the class instead of grepping free-form upstream text.
+   * Never rendered in the client body.
+   */
+  readonly upstreamErrorClass: string | undefined;
 
   constructor(
     status: number,
     message: string,
-    options?: { upstreamBody?: string; context?: Record<string, unknown>; cause?: unknown },
+    options?: {
+      upstreamBody?: string;
+      context?: Record<string, unknown>;
+      upstreamErrorClass?: string;
+      cause?: unknown;
+    },
   ) {
     super(status, "api_error", message, { cause: options?.cause });
     this.upstreamBody = options?.upstreamBody;
     this.context = options?.context;
+    this.upstreamErrorClass = options?.upstreamErrorClass;
   }
 }
 

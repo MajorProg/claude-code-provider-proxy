@@ -49,6 +49,7 @@ services:
       DASHSCOPE_WORKSPACE_ID_EU: "${DASHSCOPE_WORKSPACE_ID_EU:-}"
       DASHSCOPE_WORKSPACE_ID_INTL: "${DASHSCOPE_WORKSPACE_ID_INTL:-}"
       EUROUTER_API_KEY: "${EUROUTER_API_KEY:-}"
+      META_API_KEY: "${META_API_KEY:-}"
       MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
       MOONSHOT_API_KEY: "${MOONSHOT_API_KEY:-}"
       # Optional: local-dev only. When the config credential is "dev", the proxy

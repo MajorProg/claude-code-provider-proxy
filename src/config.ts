@@ -276,6 +276,26 @@ export interface ExternalProviderConfig {
    */
   readonly strictTools?: boolean;
   /**
+   * Opt-in capability: the upstream Anthropic-compatible endpoint ACCEPTS the
+   * top-level `output_config` request field (e.g. Meta Model API, where
+   * `output_config.effort` selects the reasoning effort). Path P strips
+   * `output_config` by default because most passthrough targets (Bedrock,
+   * DeepSeek, z.ai, Mistral, …) reject it with a 400; set this only for a
+   * provider where the field is live-verified. Defaults false. Only meaningful
+   * for `type: "anthropic"`.
+   */
+  readonly passthroughOutputConfig?: boolean;
+  /**
+   * Opt-in workaround for reasoning models whose Anthropic-compatible endpoint
+   * cannot disable reasoning: a client `thinking: {type: "disabled"}` is
+   * rewritten to `output_config.effort: "low"` (the thinking field is
+   * dropped) instead of reaching the upstream and failing with a 400. The
+   * client's explicit `output_config.effort` is kept when present. Defaults
+   * false. Only meaningful for `type: "anthropic"` together with
+   * `passthroughOutputConfig`.
+   */
+  readonly mapThinkingDisabledToLow?: boolean;
+  /**
    * True when every key in this provider's pool belongs to the SAME upstream
    * account (e.g. one z.ai plan with several API keys). When set, a 429 whose
    * body proves an account-level block (a parsed quota-reset stamp — z.ai
@@ -1131,6 +1151,14 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     raw.strictTools === undefined || typeof raw.strictTools === "boolean",
     `${where}.strictTools must be a boolean`,
   );
+  assert(
+    raw.passthroughOutputConfig === undefined || typeof raw.passthroughOutputConfig === "boolean",
+    `${where}.passthroughOutputConfig must be a boolean`,
+  );
+  assert(
+    raw.mapThinkingDisabledToLow === undefined || typeof raw.mapThinkingDisabledToLow === "boolean",
+    `${where}.mapThinkingDisabledToLow must be a boolean`,
+  );
 
   const zaiWire =
     raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
@@ -1147,6 +1175,8 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(typeof raw.region === "string" ? { region: raw.region } : {}),
     countTokens: raw.countTokens === true,
     ...(raw.strictTools === true ? { strictTools: true } : {}),
+    ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
+    ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
     ...(raw.accountScoped === true ? { accountScoped: true } : {}),
     ...(zaiWire !== undefined ? { zaiWire } : {}),
     modelsUrl,
@@ -1444,6 +1474,16 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
         `providers.${key}.countTokens is set but ignored on a type "${p.type}" provider (countTokens is only read for type "anthropic")`,
       );
     }
+    if (p.type !== "anthropic" && p.passthroughOutputConfig === true) {
+      warnings.push(
+        `providers.${key}.passthroughOutputConfig is set but ignored on a type "${p.type}" provider (passthroughOutputConfig is only read for type "anthropic")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.mapThinkingDisabledToLow === true) {
+      warnings.push(
+        `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
+      );
+    }
   }
   return warnings;
 }
@@ -1724,6 +1764,8 @@ export function serializeConfig(
       ...(p.region !== undefined ? { region: p.region } : {}),
       countTokens: p.countTokens,
       ...(p.strictTools ? { strictTools: true } : {}),
+      ...(p.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+      ...(p.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
       ...(p.accountScoped ? { accountScoped: true } : {}),
       // zaiWire regex sources round-trip verbatim (model research, not a secret).
       ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
