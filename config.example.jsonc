@@ -247,6 +247,15 @@
   // placed in the HTML. Localhost-only.
   "chatPage": { "enabled": true },
 
+  // Optional inbound request-shape caps (SEC-4). Rejected with 400 before any
+  // translation runs. The values below are the built-in defaults; omit the
+  // block (or any field) to keep them.
+  "limits": {
+    "maxMessages": 100000,
+    "maxContentBlocksPerMessage": 10000,
+    "maxTools": 1000
+  },
+
   // Virtual model tiers (docs/VIRTUAL_MODELS.md): quality-tier aliases Claude Code
   // pins its env vars to (see .env.example). Each tier resolves to the FIRST
   // currently-available candidate; on 401/403/429 or connect failure before
