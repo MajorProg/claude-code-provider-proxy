@@ -216,38 +216,50 @@ const SQL_GET_TELEMETRY = `SELECT turn_id, thinking_tokens, effort, thinking_typ
   FROM turn_telemetry WHERE turn_id = ?`;
 
 /**
- * Analytics aggregation: day × requested tier × provider over the last N days.
+ * Analytics aggregation: day × requested tier × provider over the last N UTC
+ * calendar days (the window and the day buckets share the same UTC boundary —
+ * see {@link IndexDb.analytics}).
  *
  *   - day: `substr(requested_at, 1, 10)` (ISO date prefix).
- *   - tier: `model_requested` verbatim, EXCEPT virtual ids
+ *   - tier: `model_requested` trimmed, EXCEPT virtual ids
  *     (`virtual.<backend>.<profile>.<tier>`) which collapse to the tier name
  *     (the segment after the third dot) — the candidate that served varies,
- *     the tier the client asked for is the reporting dimension.
- *   - provider: first dot-segment of the canonical `model_served`. Legacy rows
- *     whose `model_served` is a BARE native id (`muse-ember-1.1`,
- *     `glm-5.4` — dots, but the second segment is not a known backend) report
- *     as `legacy:<native id>` instead of a bogus first segment; unknown/null
- *     served models report as `unknown`.
+ *     the tier the client asked for is the reporting dimension. NULL, empty
+ *     and whitespace-only requested ids (and a virtual id with an empty tier)
+ *     report as `unknown`.
+ *   - provider: first dot-segment of the canonical `model_served`, ONLY when
+ *     the id actually has the canonical `<provider>.<backend>.<profile>.<native>`
+ *     shape AND its SECOND segment is one of the known backends
+ *     (`anthropic|openai|converse|mantle`). Everything else — bare native ids,
+ *     unknown backends, empty/leading-dot ids — cannot be attributed to a
+ *     provider: empty/NULL/leading-dot report as `unknown`, and other
+ *     non-canonical ids report as `legacy:<id>` rather than a bogus first
+ *     segment.
  *   - errors: rows with a non-NULL `error_class`.
  *   - thinking/tool counts come from `turn_telemetry` (LEFT JOIN — legacy
  *     turns without a telemetry row contribute 0).
  */
 const ANALYTICS_TIER_EXPR = `CASE
-  WHEN t.model_requested IS NULL THEN 'unknown'
-  WHEN t.model_requested LIKE 'virtual.%.%.%' THEN
-    substr(
-      substr(substr(t.model_requested, 9), instr(substr(t.model_requested, 9), '.') + 1),
-      instr(substr(substr(t.model_requested, 9), instr(substr(t.model_requested, 9), '.') + 1), '.') + 1)
-  ELSE t.model_requested END`;
+  WHEN t.model_requested IS NULL OR trim(t.model_requested) = '' THEN 'unknown'
+  WHEN trim(t.model_requested) LIKE 'virtual.%.%.%' THEN
+    COALESCE(NULLIF(
+      substr(
+        substr(substr(trim(t.model_requested), 9), instr(substr(trim(t.model_requested), 9), '.') + 1),
+        instr(substr(substr(trim(t.model_requested), 9), instr(substr(trim(t.model_requested), 9), '.') + 1), '.') + 1),
+      ''
+    ), 'unknown')
+  ELSE trim(t.model_requested) END`;
 
 const ANALYTICS_PROVIDER_EXPR = `CASE
-  WHEN t.model_served IS NULL THEN 'unknown'
-  WHEN t.model_served LIKE '%.anthropic.%.%'
-    OR t.model_served LIKE '%.openai.%.%'
-    OR t.model_served LIKE '%.converse.%.%'
-    OR t.model_served LIKE '%.mantle.%.%'
-  THEN substr(t.model_served, 1, instr(t.model_served, '.') - 1)
-  ELSE 'legacy:' || t.model_served END`;
+  WHEN t.model_served IS NULL OR trim(t.model_served) = '' THEN 'unknown'
+  WHEN instr(trim(t.model_served), '.') > 1 AND (
+    substr(trim(t.model_served), instr(trim(t.model_served), '.') + 1) LIKE 'anthropic.%.%'
+    OR substr(trim(t.model_served), instr(trim(t.model_served), '.') + 1) LIKE 'openai.%.%'
+    OR substr(trim(t.model_served), instr(trim(t.model_served), '.') + 1) LIKE 'converse.%.%'
+    OR substr(trim(t.model_served), instr(trim(t.model_served), '.') + 1) LIKE 'mantle.%.%'
+  ) THEN substr(trim(t.model_served), 1, instr(trim(t.model_served), '.') - 1)
+  WHEN instr(trim(t.model_served), '.') = 1 THEN 'unknown'
+  ELSE 'legacy:' || trim(t.model_served) END`;
 
 const SQL_ANALYTICS = `SELECT substr(t.requested_at, 1, 10) AS day,
     ${ANALYTICS_TIER_EXPR} AS tier,
@@ -272,15 +284,22 @@ const SQL_ANALYTICS = `SELECT substr(t.requested_at, 1, 10) AS day,
  * written in the SAME transaction. NULLing the inline columns atomically with
  * inserting the content row is what keeps a mid-batch failure from blanking
  * content with the parts row absent. `created_at` is set once, on first insert,
- * and never touched on conflict.
+ * and never touched on conflict. `last_seen` and `seen_count` advance
+ * MONOTONICALLY (MAX against the existing row): a spool replay of an OLDER
+ * record (or of a batch that already landed once) must never regress the
+ * library's usage stats.
  */
 const SQL_UPSERT_PROMPT = `INSERT INTO prompt_versions (
   hash, created_at, last_seen, seen_count, system_json, tools_json, injected_json,
   system_bytes, tools_bytes
 ) VALUES (?, ?, ?, ?, NULL, NULL, NULL, ?, ?)
 ON CONFLICT(hash) DO UPDATE SET
-  last_seen = excluded.last_seen,
-  seen_count = excluded.seen_count,
+  last_seen = CASE
+    WHEN prompt_versions.last_seen IS NULL THEN excluded.last_seen
+    WHEN excluded.last_seen IS NULL THEN prompt_versions.last_seen
+    WHEN excluded.last_seen > prompt_versions.last_seen THEN excluded.last_seen
+    ELSE prompt_versions.last_seen END,
+  seen_count = MAX(COALESCE(prompt_versions.seen_count, 0), COALESCE(excluded.seen_count, 0)),
   system_json = NULL,
   tools_json = NULL,
   injected_json = NULL,
@@ -412,6 +431,16 @@ const SQL_SELECT_PRUNABLE = `SELECT turn_id AS turnId, body_file AS bodyFile
 
 const SQL_MARK_PRUNED = `UPDATE turns SET body_state = 'pruned' WHERE turn_id = ?`;
 
+/**
+ * Every body file still referenced by a turn row (any state, including
+ * `pruned`: a crash between the marking transaction and the caller's unlink
+ * leaves the file on disk with its row still naming it). The writer's orphan
+ * sweep compares this set with the files on disk so a crash-window orphan is
+ * reclaimed on the next retention pass.
+ */
+const SQL_LIST_BODY_FILES = `SELECT DISTINCT body_file AS bodyFile
+  FROM turns WHERE body_file IS NOT NULL`;
+
 /* ------------------------------------------------------------------ *
  * Public input/result types
  * ------------------------------------------------------------------ */
@@ -538,7 +567,7 @@ interface TurnDbRow {
   output_tokens: number | null;
   cache_read_tokens: number | null;
   latency_ms: number | null;
-  failover: number;
+  failover: number | null;
   error_class: string | null;
   body_file: string | null;
   body_bytes: number | null;
@@ -646,7 +675,8 @@ function toTurnMeta(r: TurnDbRow): TurnMeta {
     outputTokens: r.output_tokens,
     cacheReadTokens: r.cache_read_tokens,
     latencyMs: r.latency_ms,
-    failover: r.failover !== 0,
+    // Legacy rows can have `failover IS NULL`; only the explicit 1 is true.
+    failover: r.failover === 1,
     errorClass: asErrorClass(r.error_class),
     bodyFile: r.body_file,
     bodyBytes: r.body_bytes,
@@ -906,16 +936,23 @@ export class IndexDb {
   }
 
   /**
-   * Per-day × tier × provider aggregates over the last `days` days (window:
-   * `requested_at >= now - days`), computed in SQL over `turns` LEFT JOIN
-   * `turn_telemetry`. See SQL_ANALYTICS for the tier/provider derivation
-   * (virtual tiers collapse to the tier name; bare legacy native ids report
-   * as `legacy:<id>`). `avgLatencyMs` is 0 for a bucket with no latency data.
-   * Read-only; safe to call on the reader connection while the writer commits.
+   * Per-day × tier × provider aggregates over the last `days` UTC calendar
+   * days, computed in SQL over `turns` LEFT JOIN `turn_telemetry`. The window
+   * is aligned to the UTC day boundary so it covers exactly `days` buckets
+   * (including today's UTC day) — a rolling `now - days` cutoff would disagree
+   * with the `substr(requested_at, 1, 10)` day buckets. `days` is clamped to
+   * 1..90 (non-finite → 7). See SQL_ANALYTICS for the tier/provider derivation
+   * (virtual tiers collapse to the tier name; non-canonical ids report as
+   * `legacy:<id>`, empty/NULL as `unknown`). `avgLatencyMs` is 0 for a bucket
+   * with no latency data. Read-only; safe to call on the reader connection
+   * while the writer commits.
    */
   analytics(days: number, now: Date = new Date()): AnalyticsRow[] {
     const bounded = Number.isFinite(days) ? Math.min(90, Math.max(1, Math.floor(days))) : 7;
-    const cutoff = new Date(now.getTime() - bounded * MS_PER_DAY).toISOString();
+    const nowMs = now.getTime();
+    const ref = Number.isFinite(nowMs) ? now : new Date();
+    const utcDayStart = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate());
+    const cutoff = new Date(utcDayStart - (bounded - 1) * MS_PER_DAY).toISOString();
     const rows = this.#prep(SQL_ANALYTICS).all(cutoff) as AnalyticsDbRow[];
     return rows.map((r) => ({
       day: r.day,
@@ -1055,6 +1092,20 @@ export class IndexDb {
     });
   }
 
+  /**
+   * Every `body_file` path still referenced by a `turns` row (any `body_state`).
+   * The writer uses this as the reference set for its orphan-body sweep:
+   * `pruneBodiesOlderThan` marks rows in SQLite and returns the files to
+   * delete, so a crash between commit and unlink leaves an unreferenced-by-
+   * cleanup file behind. Comparing on-disk session bodies against this list on
+   * the next retention pass reclaims those orphans (including files whose row
+   * is already `pruned` and whose original result was lost).
+   */
+  listReferencedBodyFiles(): string[] {
+    const rows = this.#prep(SQL_LIST_BODY_FILES).all() as { bodyFile: string }[];
+    return rows.map((r) => r.bodyFile);
+  }
+
   /* -------------------------------- spool ------------------------------- */
 
   /**
@@ -1109,12 +1160,31 @@ export class IndexDb {
       // turn insert failed could still have landed a rollup computed without those
       // turns. Re-derive it for every session this replay just restored, so
       // `listSessions().turnCount` cannot under-count after a spill.
+      //
+      // Run the THROWING repair path here (never the public `upsertSessions`,
+      // which catches and appends a new `sessions` entry to the spool file):
+      // if the repair fails, that entry must survive as a failed entry so
+      // `#rewriteSpool` keeps it — calling `#clearSpool()` next would delete the
+      // just-appended repair record along with the rest of the spool.
       const touched = new Set<string>();
       for (const entry of pending) {
         if (entry.kind !== "turns") continue;
         for (const row of entry.rows) touched.add(row.sessionId);
       }
-      if (touched.size > 0) this.upsertSessions([...touched]);
+      if (touched.size > 0) {
+        const sessionIds = [...touched];
+        try {
+          this.#upsertSessions(sessionIds);
+        } catch (err) {
+          failed.push({ kind: "sessions", sessionIds });
+          logger.warn("logging index spool replay deferred a batch", {
+            kind: "sessions",
+            error: errorMessage(err),
+          });
+        }
+      }
+    }
+    if (failed.length === 0) {
       this.#clearSpool();
       if (pending.length > 0) {
         logger.info("logging index spool replayed", { batches: pending.length });

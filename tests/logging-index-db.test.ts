@@ -360,17 +360,94 @@ describe("read queries", () => {
       promptRecord({
         seenCount: 5,
         createdAt: "2026-01-01T00:00:00.000Z",
-        lastSeen: "2026-02-01T00:00:00.000Z",
+        lastSeen: "2026-10-01T00:00:00.000Z",
         systemJson: '"new sys"',
       }),
     ]);
     const rec = index.getPromptVersion("H1");
     expect(rec?.seenCount).toBe(5);
     expect(rec?.createdAt).toBe("2026-01-01T00:00:00.000Z");
-    expect(rec?.lastSeen).toBe("2026-02-01T00:00:00.000Z");
+    expect(rec?.lastSeen).toBe("2026-10-01T00:00:00.000Z");
     expect(rec?.systemJson).toBe('"new sys"');
     expect(index.listPromptVersions().map((r) => r.hash)).toEqual(["H1"]);
     expect(index.getPromptVersion("missing")).toBeNull();
+  });
+
+  test("prompt version upsert is MONOTONIC: an older/stale record never regresses stats", () => {
+    // The regression a spool replay caused: a batch that failed earlier then
+    // replayed AFTER a newer batch had already landed overwrote last_seen /
+    // seen_count with stale values. MAX against the existing row prevents it.
+    const index = db();
+    index.upsertPromptVersions([
+      promptRecord({
+        seenCount: 12,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastSeen: "2026-10-01T00:00:00.000Z",
+      }),
+    ]);
+    // Stale older record (same hash, lower count, older last_seen).
+    index.upsertPromptVersions([
+      promptRecord({
+        seenCount: 3,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastSeen: "2026-02-01T00:00:00.000Z",
+      }),
+    ]);
+    let rec = index.getPromptVersion("H1");
+    expect(rec?.seenCount).toBe(12);
+    expect(rec?.lastSeen).toBe("2026-10-01T00:00:00.000Z");
+    // A NEWER record still advances both fields.
+    index.upsertPromptVersions([
+      promptRecord({
+        seenCount: 15,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastSeen: "2026-11-01T00:00:00.000Z",
+      }),
+    ]);
+    rec = index.getPromptVersion("H1");
+    expect(rec?.seenCount).toBe(15);
+    expect(rec?.lastSeen).toBe("2026-11-01T00:00:00.000Z");
+    // Equal timestamps are a no-op (the `>` branch falls back to existing).
+    index.upsertPromptVersions([
+      promptRecord({
+        seenCount: 15,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastSeen: "2026-11-01T00:00:00.000Z",
+      }),
+    ]);
+    expect(index.getPromptVersion("H1")?.lastSeen).toBe("2026-11-01T00:00:00.000Z");
+  });
+
+  test("prompt version upsert fills a legacy NULL last_seen/seen_count from the new record", () => {
+    const index = db();
+    index.upsertPromptVersions([promptRecord({ hash: "LEG", seenCount: 4 })]);
+    const probe = new Database(indexPath);
+    probe.run("UPDATE prompt_versions SET last_seen = NULL, seen_count = NULL WHERE hash = ?", [
+      "LEG",
+    ]);
+    probe.close();
+    index.upsertPromptVersions([
+      promptRecord({ hash: "LEG", seenCount: 2, lastSeen: "2026-03-01T00:00:00.000Z" }),
+    ]);
+    const rec = index.getPromptVersion("LEG");
+    expect(rec?.seenCount).toBe(2);
+    expect(rec?.lastSeen).toBe("2026-03-01T00:00:00.000Z");
+  });
+
+  test("a legacy turn row with failover IS NULL reads back as failover=false", () => {
+    const index = db();
+    index.insertTurnRows([row("s1", 1)]);
+    // Simulate a pre-NOT-NULL legacy row (and the old-schema default of NULL).
+    const probe = new Database(indexPath);
+    probe.run("UPDATE turns SET failover = NULL WHERE session_id = 's1'");
+    probe.close();
+    expect(index.getTurn("s1", 1)?.failover).toBe(false);
+    expect(index.listTurns("s1")[0]?.failover).toBe(false);
+    // Explicit 1 is still true; explicit 0 false.
+    const index2 = db();
+    index2.insertTurnRows([row("s2", 1, { failover: true }), row("s2", 2, { failover: false })]);
+    expect(index2.getTurn("s2", 1)?.failover).toBe(true);
+    expect(index2.getTurn("s2", 2)?.failover).toBe(false);
   });
 });
 
@@ -618,6 +695,31 @@ describe("retention marking", () => {
     expect(index.getPromptVersion("H1")?.toolsJson).toBe('[{"name":"Read"}]');
   });
 
+  test("listReferencedBodyFiles returns every referenced body path (incl. pruned)", () => {
+    const index = db();
+    index.insertTurnRows([
+      row("s1", 1, {
+        requestedAt: "2026-01-01T00:00:00.000Z",
+        bodyFile: "sessions/s1/old.json.zst",
+        bodyState: "full",
+      }),
+      row("s1", 2, {
+        requestedAt: "2026-10-14T00:00:00.000Z",
+        bodyFile: "sessions/s1/new.json.zst",
+        bodyState: "full",
+      }),
+      row("s1", 3, { bodyFile: null, bodyState: null }),
+    ]);
+    index.pruneBodiesOlderThan(30, new Date("2026-10-15T00:00:00.000Z"));
+    // `old` is marked pruned but its row still names the file (a crash before
+    // unlink would orphan it) — the sweep set must include it so orphan cleanup
+    // only deletes files NO row references.
+    expect(index.listReferencedBodyFiles().sort()).toEqual([
+      "sessions/s1/new.json.zst",
+      "sessions/s1/old.json.zst",
+    ]);
+  });
+
   test("pruneBodiesOlderThan(0) is a no-op (retention off keeps bodies forever)", () => {
     const index = db();
     index.insertTurnRows([
@@ -735,6 +837,109 @@ describe("durable metadata (spool + replay)", () => {
     const index = db();
     expect(index.listTurns("s1").map((t) => t.seq)).toEqual([1]);
     expect(existsSync(spoolPath)).toBe(false);
+  });
+
+  test("replaying an older prompt_versions spool entry never regresses seen_count/last_seen", () => {
+    const index = db();
+    index.upsertPromptVersions([
+      promptRecord({
+        seenCount: 5,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        lastSeen: "2026-10-01T00:00:00.000Z",
+      }),
+    ]);
+    // An old spooled batch (lower count, older last_seen) replayed after the
+    // newer state already landed: monotonic upsert keeps the newer values.
+    const older = promptRecord({
+      seenCount: 2,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastSeen: "2026-01-15T00:00:00.000Z",
+    });
+    const newer = promptRecord({
+      seenCount: 9,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      lastSeen: "2026-12-01T00:00:00.000Z",
+    });
+    writeFileSync(
+      spoolPath,
+      `${JSON.stringify({ kind: "prompt_versions", payload: [older] })}\n` +
+        `${JSON.stringify({ kind: "prompt_versions", payload: [newer] })}\n`,
+    );
+    index.replaySpool();
+    const rec = index.getPromptVersionMeta("H1");
+    expect(rec?.seenCount).toBe(9);
+    expect(rec?.lastSeen).toBe("2026-12-01T00:00:00.000Z");
+    expect(existsSync(spoolPath)).toBe(false);
+  });
+
+  test("a failed session rollup repair during replay keeps the repair entry in the spool", () => {
+    const first = db();
+    first.insertTurnRows([
+      row("s1", 1, {
+        requestedAt: "2026-09-11T00:00:00.000Z",
+        respondedAt: "2026-09-11T00:00:00.500Z",
+      }),
+    ]);
+    first.close();
+
+    // Fault injection: reject ONLY the derived repair upsert (whose insert
+    // candidate carries the session's earliest timestamp). The incremental
+    // flush upsert during turn replay carries the new row's timestamp, so it
+    // passes; the follow-up re-derive then hits this trigger.
+    const raw = new Database(indexPath);
+    raw.run(`CREATE TRIGGER fail_repair BEFORE INSERT ON sessions
+      WHEN NEW.first_seen = '2026-09-11T00:00:00.000Z'
+      BEGIN SELECT RAISE(ABORT, 'repair-fail'); END`);
+    raw.close();
+    writeFileSync(
+      spoolPath,
+      `${JSON.stringify({
+        kind: "turns",
+        payload: [
+          row("s1", 2, {
+            requestedAt: "2026-09-12T00:00:00.000Z",
+            respondedAt: "2026-09-12T00:00:00.500Z",
+          }),
+        ],
+      })}\n`,
+    );
+
+    const second = db();
+    // The turn row landed...
+    expect(second.listTurns("s1").map((t) => t.seq)).toEqual([1, 2]);
+    // ...the repair failure was deferred (NOT cleared away with the spool).
+    expect(existsSync(spoolPath)).toBe(true);
+    const kept = JSON.parse(readFileSync(spoolPath, "utf8").trim()) as {
+      kind: string;
+      payload: unknown;
+    };
+    expect(kept.kind).toBe("sessions");
+    expect(kept.payload).toEqual(["s1"]);
+    second.close();
+
+    // Once the failure clears, the retained repair entry replays and clears spool.
+    const fix = new Database(indexPath);
+    fix.run("DROP TRIGGER fail_repair");
+    fix.close();
+    const third = db();
+    expect(third.listSessions().find((s) => s.id === "s1")?.turnCount).toBe(2);
+    expect(existsSync(spoolPath)).toBe(false);
+  });
+
+  test("SQLite auto-rollback (RAISE(ROLLBACK)) still surfaces the error and spools the batch", () => {
+    db().close();
+    const raw = new Database(indexPath);
+    raw.run(`CREATE TRIGGER abort_tx BEFORE INSERT ON turns WHEN NEW.seq = 99
+      BEGIN SELECT RAISE(ROLLBACK, 'abort-tx'); END`);
+    raw.close();
+
+    const index = db();
+    const result = index.insertTurnRows([row("s1", 1), row("s1", 99)]);
+    expect(result.ids).toEqual([]);
+    expect(index.listTurns("s1")).toEqual([]);
+    // The transaction had already been rolled back by SQLite, so the catch's
+    // own ROLLBACK fails and is swallowed; the original error reached #spool.
+    expect(existsSync(spoolPath)).toBe(true);
   });
 });
 

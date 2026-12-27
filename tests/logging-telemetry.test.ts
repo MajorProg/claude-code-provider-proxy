@@ -27,7 +27,11 @@ import {
 } from "../src/logging/capture.ts";
 import { IndexDb, type TurnRow } from "../src/logging/index-db.ts";
 import { LogStore, type TurnRecord } from "../src/logging/log-store.ts";
-import { MetricsRegistry, resetMetricsRegistryForTests } from "../src/logging/metrics.ts";
+import {
+  MAX_MODEL_LABELS,
+  MetricsRegistry,
+  resetMetricsRegistryForTests,
+} from "../src/logging/metrics.ts";
 import { readFixtureText, streamOf } from "./helpers/fetch-mock.ts";
 
 const flush = () => new Promise((r) => setTimeout(r, 50));
@@ -386,6 +390,119 @@ describe("IndexDb.analytics", () => {
     expect(handle.analytics(9999, sameDay)).toHaveLength(1); // clamped to 90 days
     expect(handle.analytics(Number.NaN, new Date("2030-01-01T00:00:00.000Z"))).toEqual([]);
   });
+
+  test("window aligns to UTC day boundaries matching the day buckets", () => {
+    const handle = db();
+    handle.insertTurnRows([
+      row("s1", 1, { requestedAt: "2026-09-06T23:59:59.999Z" }), // just before window
+      row("s1", 2, { requestedAt: "2026-09-07T00:00:00.000Z" }), // first included instant
+      row("s1", 3, { requestedAt: "2026-09-13T11:59:59.000Z" }),
+    ]);
+    // 7 days at 2026-09-13 => UTC days 09-07 .. 09-13 inclusive.
+    const rows = handle.analytics(7, new Date("2026-09-13T23:30:00.000Z"));
+    expect(rows.map((r) => r.day)).toEqual(["2026-09-07", "2026-09-13"]);
+    // 1 day at 00:30Z covers the whole current UTC day, not now-24h.
+    const today = handle.analytics(1, new Date("2026-09-13T00:30:00.000Z"));
+    expect(today.map((r) => r.day)).toEqual(["2026-09-13"]);
+    // Invalid `now` falls back to the clock instead of throwing.
+    expect(handle.analytics(1, new Date("not-a-date"))).toBeInstanceOf(Array);
+  });
+
+  test("empty ids are unknown; canonical providers require a known second-segment backend", () => {
+    const handle = db();
+    const day = "2026-09-12";
+    handle.insertTurnRows([
+      row("s1", 1, {
+        modelRequested: "",
+        modelServed: "",
+        requestedAt: `${day}T10:00:01.000Z`,
+      }),
+      row("s1", 2, {
+        modelRequested: "   ",
+        modelServed: "   ",
+        requestedAt: `${day}T10:00:02.000Z`,
+      }),
+      row("s1", 3, {
+        modelRequested: null,
+        modelServed: null,
+        requestedAt: `${day}T10:00:03.000Z`,
+      }),
+      // virtual id with an empty tier -> tier unknown
+      row("s1", 4, {
+        modelRequested: "virtual.anthropic.global.",
+        modelServed: "meta.anthropic.global.muse",
+        requestedAt: `${day}T10:00:04.000Z`,
+      }),
+      // every accepted canonical backend maps to its provider
+      row("s1", 5, {
+        modelRequested: "req-openai",
+        modelServed: "prov.openai.global.x",
+        requestedAt: `${day}T10:00:05.000Z`,
+      }),
+      row("s1", 6, {
+        modelRequested: "req-converse",
+        modelServed: "prov.converse.global.x",
+        requestedAt: `${day}T10:00:06.000Z`,
+      }),
+      row("s1", 7, {
+        modelRequested: "req-mantle",
+        modelServed: "prov.mantle.global.x",
+        requestedAt: `${day}T10:00:07.000Z`,
+      }),
+      // unknown backend in the second segment -> legacy, not a bogus provider
+      row("s1", 8, {
+        modelRequested: "req-badbackend",
+        modelServed: "foo.unknown.global.x",
+        requestedAt: `${day}T10:00:08.000Z`,
+      }),
+      // backend token in a LATER segment does not qualify
+      row("s1", 9, {
+        modelRequested: "req-lateseg",
+        modelServed: "foo.bar.anthropic.x",
+        requestedAt: `${day}T10:00:09.000Z`,
+      }),
+      // leading dot (empty provider) -> unknown
+      row("s1", 10, {
+        modelRequested: "req-leadingdot",
+        modelServed: ".anthropic.global.x",
+        requestedAt: `${day}T10:00:10.000Z`,
+      }),
+      // too few segments for the canonical shape -> legacy
+      row("s1", 11, {
+        modelRequested: "req-short",
+        modelServed: "prov.anthropic.global",
+        requestedAt: `${day}T10:00:11.000Z`,
+      }),
+      // bare legacy native id
+      row("s1", 12, {
+        modelRequested: "req-legacy",
+        modelServed: "muse-ember-1.1",
+        requestedAt: `${day}T10:00:12.000Z`,
+      }),
+      // a failed turn (error_class set) is counted in errors
+      row("s1", 13, {
+        modelRequested: "req-failed",
+        modelServed: "prov.anthropic.global.m",
+        errorClass: "rate_limit",
+        requestedAt: `${day}T10:00:13.000Z`,
+      }),
+    ]);
+    const rows = handle.analytics(7, new Date("2026-09-13T12:00:00.000Z"));
+    const find = (tier: string, provider: string) =>
+      rows.find((r) => r.tier === tier && r.provider === provider);
+    // empty, whitespace-only and NULL requested/served collapse into one bucket
+    expect(find("unknown", "unknown")).toMatchObject({ requests: 3, errors: 0 });
+    expect(find("unknown", "meta")).toMatchObject({ requests: 1 });
+    expect(find("req-openai", "prov")?.requests).toBe(1);
+    expect(find("req-converse", "prov")?.requests).toBe(1);
+    expect(find("req-mantle", "prov")?.requests).toBe(1);
+    expect(find("req-badbackend", "legacy:foo.unknown.global.x")?.requests).toBe(1);
+    expect(find("req-lateseg", "legacy:foo.bar.anthropic.x")?.requests).toBe(1);
+    expect(find("req-leadingdot", "unknown")?.requests).toBe(1);
+    expect(find("req-short", "legacy:prov.anthropic.global")?.requests).toBe(1);
+    expect(find("req-legacy", "legacy:muse-ember-1.1")?.requests).toBe(1);
+    expect(find("req-failed", "prov")).toMatchObject({ requests: 1, errors: 1 });
+  });
 });
 
 /* ------------------------------- metrics ------------------------------- */
@@ -433,6 +550,73 @@ describe("MetricsRegistry", () => {
     registry.reset();
     expect(registry.render()).not.toContain('status="500"');
     expect(registry.render()).toContain("ccpp_request_latency_ms_count 0");
+  });
+
+  test("latency count/sum skip absent, non-finite and negative latencies", () => {
+    const registry = new MetricsRegistry();
+    registry.observeRequest({ provider: "p", model: "m", status: 500 });
+    registry.observeRequest({ provider: "p", model: "m", status: 500, latencyMs: Number.NaN });
+    registry.observeRequest({ provider: "p", model: "m", status: 500, latencyMs: -5 });
+    let text = registry.render();
+    expect(text).toContain("ccpp_request_latency_ms_sum 0");
+    expect(text).toContain("ccpp_request_latency_ms_count 0");
+    // A real 0ms observation IS counted; subsequent observations accumulate.
+    registry.observeRequest({ provider: "p", model: "m", status: 200, latencyMs: 0 });
+    registry.observeRequest({ provider: "p", model: "m", status: 200, latencyMs: 12.5 });
+    text = registry.render();
+    expect(text).toContain("ccpp_request_latency_ms_sum 12.5");
+    expect(text).toContain("ccpp_request_latency_ms_count 2");
+  });
+
+  test("caps distinct label tuples; overflow collapses to the 'other' bucket", () => {
+    const registry = new MetricsRegistry();
+    const total = MAX_MODEL_LABELS + 50;
+    for (let i = 0; i < total; i++) {
+      registry.observeTurn({
+        provider: `prov-${i}`,
+        model: `model-${i}`,
+        status: 404,
+        inputTokens: 1,
+        outputTokens: 1,
+        failoverAttempts: 1,
+      });
+    }
+    // An already-admitted pair keeps its own label after the cap is reached.
+    registry.observeRequest({ provider: "prov-0", model: "model-0", status: 404 });
+    const text = registry.render();
+    const requestLines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
+    expect(requestLines).toHaveLength(MAX_MODEL_LABELS);
+    expect(requestLines).toContain(
+      'ccpp_requests_total{provider="prov-0",model="model-0",status="404"} 2',
+    );
+    const overflowCount = total - (MAX_MODEL_LABELS - 1);
+    const overflowLine = requestLines.find((l) => l.includes('model="other"'));
+    expect(overflowLine).toBe(
+      `ccpp_requests_total{provider="other",model="other",status="404"} ${overflowCount}`,
+    );
+    // Token and failover families share the same admission decision/cap.
+    expect(text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"))).toHaveLength(
+      MAX_MODEL_LABELS,
+    );
+    expect(
+      text.split("\n").filter((l) => l.startsWith("ccpp_failover_attempts_total{")),
+    ).toHaveLength(MAX_MODEL_LABELS);
+    // reset clears the admitted-label set too.
+    registry.reset();
+    registry.observeTurn({ provider: "p", model: "m", status: 200 });
+    expect(registry.render()).not.toContain('model="other"');
+  });
+
+  test("sanitizes control characters and bounds label length; statuses normalize", () => {
+    const registry = new MetricsRegistry();
+    registry.observeRequest({ provider: "p\n", model: "m".repeat(300), status: 200 });
+    registry.observeRequest({ status: -1 });
+    const text = registry.render();
+    const line = text.split("\n").find((l) => l.startsWith("ccpp_requests_total{")) ?? "";
+    expect(line).toContain('provider="p_"');
+    const modelMatch = /model="([^"]*)"/.exec(line);
+    expect(modelMatch?.[1]?.length).toBe(128);
+    expect(text).toContain('ccpp_requests_total{provider="unknown",model="unknown",status="0"} 1');
   });
 
   test("captured turns feed the process registry (capture seam)", async () => {
