@@ -411,9 +411,11 @@ when wiring or debugging a provider.
   weights drop at load with a warning (structural type errors fail fast).
   **Context-window guard**: a provider may set `contextWindows`
   (`[{pattern, tokens}]`, external only) — candidates whose matching window
-  is smaller than the byte-based estimate (`ceil(bytes/4) × 1.1`, a
-  conservative heuristic) are skipped, and when none fits the answer is a
-  clean 413 naming the estimate.
+  is smaller than the byte-based estimate (`ceil(bytes/2) × 1.1`, the ONE
+  shared calibrated estimate — 2 bytes/token measured on production
+  JSON/code/base64 traffic, +10% margin, see `estimateInputTokensFromBytes`
+  in src/failover.ts) are skipped, and when none fits the answer is a clean
+  413 naming the estimate.
   The serving key's LABEL is logged + stored in
   `TurnRecord.servingKeyLabel` — never the key value. `servingChangePing`
   (config, default off) additionally emits a terminal BEL + marked warn line
@@ -439,13 +441,27 @@ when wiring or debugging a provider.
   off):** threshold-triggered deterministic context pruning
   (`src/paths/context-optimizer.ts`) on the message path only (never
   `count_tokens`; turn capture still records the original). Below
-  `compactAboveTokens` (cheap estimate: JSON bytes/4 over the whole body) the
-  body is forwarded untouched so the ~200k-token prompt-cache prefix stays
-  stable. Above it: old assistant turns (all but the last
+  `compactAboveTokens` (the ONE shared calibrated estimate
+  `estimateInputTokensFromBytes`: `ceil(JSON bytes / 2) × 1.1` — 2
+  bytes/token measured on production JSON/code/base64 traffic, +10% margin,
+  so the threshold fires ~10% early in real tokens; the default 150k ≈ 273 KB
+  of JSON) the body is forwarded untouched so the ~200k-token prompt-cache
+  prefix stays stable. Above it: old assistant turns (all but the last
   `keepRecentAssistantTurns`) lose `thinking`/`redacted_thinking` blocks, and
   oversized old `tool_result` contents are replaced by a deterministic
   `[ccpp-pruned <bytes> bytes sha256:<8>]` head+tail placeholder (string or
   text-block-array shape preserved; tool_use pairing never touched; idempotent).
+  Per-turn telemetry (the SERVING attempt's arm/triggered/byte sizes/block
+  counts) is persisted in the `turn_optimizer` table (a NEW table, no column
+  migration; a row only while enabled — disabled writes nothing), exposed via
+  `LogStore.getTurnOptimizer` and the additive `optimizer` member of
+  `/api/logs/analytics`. **A/B experiment** (`experimentActiveWeight` /
+  `experimentControlWeight`, non-negative ints; absent = no experiment): the
+  arm for `(scope "token-optimizer", sessionId)` is the same keyed HMAC bucket
+  as the tier experiments (`selectOptimizerArm`); `active` runs the optimizer,
+  `control` forwards the ORIGINAL body and records `triggered: false`. No
+  session id → active; a zero weight never arms; all-zero weights warn at load
+  and fall back to active; set-while-disabled warns at load.
 - **Discovery always uses bearer.** External-provider `/models` discovery sends
   `Authorization: Bearer` regardless of the provider's message-path `auth` —
   some providers reject `x-api-key` on `/models` (`401`), but the OpenAI

@@ -80,13 +80,35 @@ const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 /** Safety margin past a parsed reset time (clock skew, second-granularity). */
 const RESET_MARGIN_MS = 60 * 1000;
 
-/** Safety margin on the byte-based input estimate (tokenizer variance). */
-export const CONTEXT_TOKEN_ESTIMATE_MARGIN = 1.1;
+/**
+ * Calibrated bytes-per-token ratio for a serialized inbound Messages body.
+ *
+ * Production measurements on this proxy's traffic (JSON scaffolding, source
+ * code, base64 image payloads) land at ~1.85–2.2 bytes per token, so the
+ * textbook ~4-bytes-per-token English-prose heuristic UNDERCOUNTED the prompt
+ * by ~2.2x (the token-optimizer threshold fired at ~330k real tokens for a
+ * nominal 150k). 2 bytes/token is the calibrated, slightly conservative ratio
+ * at the upper end of the measured band's midpoint — and it is the ONE
+ * documented estimate shared by the context-window guard here and the
+ * token-optimizer threshold (src/paths/context-optimizer.ts), so "fits the
+ * window" and "over the compaction threshold" are measured with one ruler.
+ */
+export const INPUT_BYTES_PER_TOKEN = 2;
+
+/** Safety margin on the byte-based input estimate, in percent (tokenizer variance). */
+export const CONTEXT_TOKEN_ESTIMATE_MARGIN_PCT = 10;
 
 /**
- * Cheap, deliberately conservative input-size estimate for the context-window
- * guard: `ceil(bytes / 4)` scaled by a 10% safety margin. Bytes are the raw
- * inbound JSON body length (already measured at the trust boundary).
+ * The shared cheap input-size estimate:
+ * `ceil(bytes / INPUT_BYTES_PER_TOKEN × (1 + 10%))` (= `ceil(bytes × 0.55)`),
+ * evaluated in integer arithmetic so a round byte length stays exact (100
+ * bytes → 55, not 56). Bytes are the raw inbound JSON body length (already
+ * measured at the trust boundary). Deliberately conservative in the direction
+ * that is cheap for BOTH consumers: the context-window guard skips a
+ * candidate that might have fit (a reorder) instead of burning a billed
+ * generation the upstream rejects as too long, and the optimizer threshold
+ * fires ~10% early in real tokens (slightly more cache churn) instead of only
+ * once the window is already at risk.
  *
  * Limits (documented, accepted): this counts JSON scaffolding, tool schemas
  * and base64 image payloads as if they were text, so it OVERestimates for
@@ -99,7 +121,9 @@ export const CONTEXT_TOKEN_ESTIMATE_MARGIN = 1.1;
  * upstream would reject as too long.
  */
 export function estimateInputTokensFromBytes(byteLength: number): number {
-  return Math.ceil((byteLength / 4) * CONTEXT_TOKEN_ESTIMATE_MARGIN);
+  return Math.ceil(
+    (byteLength * (100 + CONTEXT_TOKEN_ESTIMATE_MARGIN_PCT)) / (INPUT_BYTES_PER_TOKEN * 100),
+  );
 }
 
 /**

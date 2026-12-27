@@ -366,7 +366,8 @@ export interface ExternalProviderRegion {
  * providers only): a model whose id matches `pattern` (JS RegExp syntax,
  * matched as written) is skipped for a request whose estimated input size
  * exceeds `tokens`. See `estimateInputTokensFromBytes` in src/failover.ts
- * for the (heuristic, deliberately conservative) size estimate.
+ * for the (calibrated 2 bytes/token + 10% margin, deliberately conservative)
+ * size estimate shared with the token-optimizer threshold.
  */
 export interface ContextWindowRule {
   readonly pattern: string;
@@ -791,7 +792,16 @@ export interface InboundAuthConfig {
  */
 export interface TokenOptimizationConfig {
   readonly enabled: boolean;
-  /** Estimated-token threshold (JSON bytes / 4 heuristic) above which pruning runs. */
+  /**
+   * Estimated-token threshold above which pruning runs. The estimate is the
+   * ONE shared ruler `estimateInputTokensFromBytes` (src/failover.ts):
+   * `ceil(JSON utf8 bytes / 2) × 1.1` — 2 bytes/token is CALIBRATED on
+   * production traffic (JSON/code/base64 measure ~1.85–2.2 bytes/token, so
+   * the old `bytes / 4` prose heuristic undercounted ~2.2x), with a 10%
+   * safety margin so the threshold fires ~10% early in real tokens rather
+   * than after the window is at risk. The default 150,000 therefore trips at
+   * roughly 273 KB of request JSON (~136–148k real tokens).
+   */
   readonly compactAboveTokens: number;
   /** How many of the most-recent assistant turns keep their thinking blocks (and the tool results after them). */
   readonly keepRecentAssistantTurns: number;
@@ -801,6 +811,21 @@ export interface TokenOptimizationConfig {
   readonly maxOldToolResultChars: number;
   /** Remove `thinking`/`redacted_thinking` blocks from old assistant messages. */
   readonly stripOldThinking: boolean;
+  /**
+   * Opt-in A/B experiment, only meaningful while `enabled`: a session's arm
+   * is the keyed HMAC bucket of (`"token-optimizer"`, sessionId) over these
+   * two non-negative integer weights (src/session-affinity.ts
+   * `selectOptimizerArm`; same salt/keying as the tier experiments). The
+   * `active` arm runs the optimizer; the `control` arm forwards the ORIGINAL
+   * body (no pruning) and still records a per-turn `turn_optimizer` row, so
+   * the arms can be compared in `/api/logs/analytics` `optimizer`. Rules
+   * mirror `experiments`: both absent = no experiment (every session
+   * active); a zero weight never arms; all-zero weights warn at load and fall
+   * back to active; no session id = active. Absent fields stay absent on
+   * serialize; set-but-disabled earns a load warning.
+   */
+  readonly experimentActiveWeight?: number;
+  readonly experimentControlWeight?: number;
 }
 
 /** Defaults applied when the `tokenOptimization` block (or a field) is absent. */
@@ -1648,7 +1673,11 @@ function validateMaxFailoverAttempts(raw: unknown): number {
  * Validate the optional `tokenOptimization` block. Absent block → undefined
  * (disabled, nothing serialized). A present block is normalized over
  * {@link DEFAULT_TOKEN_OPTIMIZATION}; wrong types / non-integer or negative
- * numbers are STRUCTURAL errors and fail fast.
+ * numbers are STRUCTURAL errors and fail fast. The A/B experiment weights
+ * (`experimentActiveWeight` / `experimentControlWeight`) are optional
+ * non-negative integers: absent stays absent (no experiment, byte-identical
+ * round-trip); zero is kept and never arms; the all-zero / set-but-disabled
+ * cases degrade with a load warning (see {@link tokenOptimizationWarnings}).
  */
 function validateTokenOptimization(raw: unknown): TokenOptimizationConfig | undefined {
   if (raw === undefined) return undefined;
@@ -1670,6 +1699,17 @@ function validateTokenOptimization(raw: unknown): TokenOptimizationConfig | unde
     );
     return v;
   };
+  const weightField = (name: string): number | undefined => {
+    const v = (raw as Record<string, unknown>)[name];
+    if (v === undefined) return undefined;
+    assert(
+      typeof v === "number" && Number.isInteger(v) && v >= 0,
+      `config.tokenOptimization.${name} must be a non-negative integer`,
+    );
+    return v;
+  };
+  const experimentActiveWeight = weightField("experimentActiveWeight");
+  const experimentControlWeight = weightField("experimentControlWeight");
   return {
     enabled: boolField("enabled", DEFAULT_TOKEN_OPTIMIZATION.enabled),
     compactAboveTokens: intField(
@@ -1692,7 +1732,39 @@ function validateTokenOptimization(raw: unknown): TokenOptimizationConfig | unde
       0,
     ),
     stripOldThinking: boolField("stripOldThinking", DEFAULT_TOKEN_OPTIMIZATION.stripOldThinking),
+    ...(experimentActiveWeight !== undefined ? { experimentActiveWeight } : {}),
+    ...(experimentControlWeight !== undefined ? { experimentControlWeight } : {}),
   };
+}
+
+/**
+ * Load warnings for the token-optimizer A/B knobs (non-fatal; surfaced in
+ * `loadWarnings` like {@link droppedExperimentWarnings}): weights set while
+ * the optimizer is `enabled: false` are never read, and an experiment whose
+ * weights are all zero can never draw a control arm (every session runs
+ * active) — both are reported so an operator does not believe an experiment
+ * is running when it is not.
+ */
+function tokenOptimizationWarnings(config: ProxyConfig): string[] {
+  const block = config.tokenOptimization;
+  if (block === undefined) return [];
+  const set = [
+    block.experimentActiveWeight !== undefined ? "experimentActiveWeight" : null,
+    block.experimentControlWeight !== undefined ? "experimentControlWeight" : null,
+  ].filter((name): name is string => name !== null);
+  if (set.length === 0) return [];
+  const warnings: string[] = [];
+  if (!block.enabled) {
+    warnings.push(
+      `tokenOptimization.${set.join("/")} is set but ignored while tokenOptimization.enabled is false (the A/B experiment is only read when the optimizer is enabled)`,
+    );
+  }
+  if ((block.experimentActiveWeight ?? 0) === 0 && (block.experimentControlWeight ?? 0) === 0) {
+    warnings.push(
+      "tokenOptimization experiment weights are all zero — no arm can be selected; the optimizer runs active for every session",
+    );
+  }
+  return warnings;
 }
 
 /** Validate a parsed object into a typed, frozen ProxyConfig. */
@@ -1854,6 +1926,8 @@ async function configFromText(
   for (const w of misplaced) console.warn(`config: ${w}`);
   const expWarnings = droppedExperimentWarnings(parsed, validated);
   for (const w of expWarnings) console.warn(`config: ${w}`);
+  const optimizerWarnings = tokenOptimizationWarnings(validated);
+  for (const w of optimizerWarnings) console.warn(`config: ${w}`);
   // The 0.0.0.0 bind warning was already logged by validateServer; it is
   // surfaced here too so /status.json, /api/config/status, and doctor see it.
   const hostWarnings = serverHostWarnings(validated);
@@ -1862,6 +1936,7 @@ async function configFromText(
     ...hostWarnings,
     ...misplaced,
     ...expWarnings,
+    ...optimizerWarnings,
     ...vmWarnings,
   ];
   if (missing.size > 0) {

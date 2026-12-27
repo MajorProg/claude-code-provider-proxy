@@ -41,12 +41,14 @@ import type { LoggingConfig } from "../config.ts";
 import { IndexDb, type ListTurnsOptions } from "./index-db.ts";
 import type {
   AnalyticsRow,
+  OptimizerAnalytics,
   PromptSurface,
   PromptVersionMeta,
   PromptVersionRecord,
   PromptVersionStats,
   SessionSummary,
   TurnMeta,
+  TurnOptimizerRecord,
   TurnRecord,
   TurnTelemetryRecord,
   WriterConfig,
@@ -542,6 +544,39 @@ export class LogStore {
     } catch (err) {
       logger.warn("log-store failed to compute analytics", { message: errorMessage(err) });
       return [];
+    }
+  }
+
+  /** Token-optimizer summary for one turn by `turn_id`, or null when absent/disabled. */
+  async getTurnOptimizer(turnId: number): Promise<TurnOptimizerRecord | null> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return null;
+    try {
+      return reader.getTurnOptimizer(turnId);
+    } catch (err) {
+      logger.warn("log-store failed to read turn optimizer summary", {
+        turnId,
+        message: errorMessage(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Per-arm token-optimizer A/B readout over the same window as
+   * {@link analytics} (served by the reader connection). `{ arms: [] }` when
+   * disabled or when no turn in the window carries an optimizer row.
+   */
+  async optimizerAnalytics(days: number, now: Date = new Date()): Promise<OptimizerAnalytics> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return { arms: [] };
+    try {
+      return reader.optimizerAnalytics(days, now);
+    } catch (err) {
+      logger.warn("log-store failed to compute optimizer analytics", {
+        message: errorMessage(err),
+      });
+      return { arms: [] };
     }
   }
 

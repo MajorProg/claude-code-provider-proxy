@@ -24,8 +24,10 @@ import { Catalog } from "../src/model/catalog.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
 import {
   experimentArmBucket,
+  OPTIMIZER_ARM_SCOPE,
   SessionAffinityStore,
   selectExperimentArm,
+  selectOptimizerArm,
 } from "../src/session-affinity.ts";
 import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
 
@@ -232,6 +234,84 @@ describe("experimentArmBucket + selectExperimentArm", () => {
   });
 });
 
+describe("selectOptimizerArm (token-optimizer A/B arm)", () => {
+  test("deterministic per (session, salt); reuses the keyed bucket under its own scope", () => {
+    const a1 = selectOptimizerArm("sess-1", 1, 1, "salt-a");
+    expect(selectOptimizerArm("sess-1", 1, 1, "salt-a")).toBe(a1);
+    // The SAME HMAC machinery as the tier arms, over the namespaced scope —
+    // so a (tier, session) experiment and the optimizer experiment can never
+    // share a bucket input.
+    const expected = selectExperimentArm(
+      OPTIMIZER_ARM_SCOPE,
+      "sess-1",
+      ["active", "control"],
+      {
+        active: 1,
+        control: 1,
+      },
+      "salt-a",
+    );
+    expect(a1).toBe(expected === "control" ? "control" : "active");
+    expect(OPTIMIZER_ARM_SCOPE).not.toBe("sonnet-like");
+    expect(
+      selectExperimentArm(
+        OPTIMIZER_ARM_SCOPE,
+        "sess-1",
+        ["active", "control"],
+        {
+          active: 1,
+          control: 1,
+        },
+        "salt-a",
+      ),
+    ).toBe(
+      experimentArmBucket(OPTIMIZER_ARM_SCOPE, "sess-1", "salt-a") % 2 === 0 ? "active" : "control",
+    );
+  });
+
+  test("no session id ⇒ active (chat page / header-less clients never land in control)", () => {
+    expect(selectOptimizerArm(undefined, 1, 1)).toBe("active");
+    expect(selectOptimizerArm("", 0, 99)).toBe("active");
+  });
+
+  test("no experiment (0/0 or absent) ⇒ active for every session; all-zero falls back to active", () => {
+    for (let i = 0; i < 50; i++) {
+      expect(selectOptimizerArm(`s-${i}`, 0, 0, "k")).toBe("active");
+    }
+  });
+
+  test("zero-weight rules: a zero control weight never arms control; a zero active weight is always control", () => {
+    for (let i = 0; i < 100; i++) {
+      expect(selectOptimizerArm(`s-${i}`, 5, 0, "k")).toBe("active");
+      expect(selectOptimizerArm(`s-${i}`, 0, 5, "k")).toBe("control");
+    }
+  });
+
+  test("distribution over many sessions tracks the weights (3:1 ≈ 75/25)", () => {
+    const n = 4000;
+    let control = 0;
+    for (let i = 0; i < n; i++) {
+      if (selectOptimizerArm(`session-${i}`, 3, 1, "salt-dist") === "control") control++;
+    }
+    const share = control / n;
+    expect(share).toBeGreaterThan(0.18);
+    expect(share).toBeLessThan(0.32);
+  });
+
+  test("the salt re-keys the assignment (unpredictable without it)", () => {
+    let differences = 0;
+    for (let i = 0; i < 20; i++) {
+      if (
+        selectOptimizerArm(`s-${i}`, 1, 1, "salt-a") !==
+        selectOptimizerArm(`s-${i}`, 1, 1, "salt-b")
+      ) {
+        differences++;
+      }
+    }
+    expect(differences).toBeGreaterThan(0);
+  });
+});
+
 // ── Engine: sticky ordering ───────────────────────────────────────────────────
 
 describe("sticky affinity in the failover engine", () => {
@@ -374,10 +454,17 @@ describe("experiment arms in the failover engine", () => {
 // ── Engine: context-window guard ──────────────────────────────────────────────
 
 describe("context-window guard in the failover engine", () => {
-  test("estimateInputTokensFromBytes: ceil(bytes/4 × 1.1)", () => {
+  test("estimateInputTokensFromBytes: ceil(bytes/2 × 1.1) — the calibrated shared estimate", () => {
     expect(estimateInputTokensFromBytes(0)).toBe(0);
-    expect(estimateInputTokensFromBytes(4000)).toBe(1100);
+    // 4,000 bytes: the OLD bytes/4 ruler said 1,100; calibrated at 2 bytes/token
+    // (production JSON/code/base64 traffic measures ~1.85–2.2) it is 2,200 —
+    // ~2.2x, the undercount the Opus review flagged for the optimizer threshold.
+    expect(estimateInputTokensFromBytes(4000)).toBe(2200);
     expect(estimateInputTokensFromBytes(1)).toBe(1);
+    expect(estimateInputTokensFromBytes(200_000)).toBe(110_000); // exact, no FP drift
+    // The documented default threshold (150k) trips at ~273 KB of request JSON.
+    expect(estimateInputTokensFromBytes(272_727)).toBeLessThanOrEqual(150_000);
+    expect(estimateInputTokensFromBytes(272_728)).toBeGreaterThan(150_000);
   });
 
   test("a candidate whose window is below the estimate is skipped; the next serves", async () => {

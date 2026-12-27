@@ -188,7 +188,9 @@ sticky-affinity ordering, and best-effort persistence of cooldowns to
 `(sessionId, tier) → servedModel` used to keep a session's prompt-cache prefix
 warm. Also exports `experimentArmBucket` / `selectExperimentArm`: keyed
 HMAC-SHA256 (salt from `CCPP_EXPERIMENT_ARM_SALT`, else a per-process random
-salt) bucket selection over per-tier candidate weights.
+salt) bucket selection over per-tier candidate weights — plus
+`selectOptimizerArm`, the token-optimizer A/B arm reusing the same bucket
+under the `token-optimizer` scope.
 
 ---
 
@@ -412,7 +414,8 @@ Turn capture also records prompt surfaces and feeds metrics
 - `log-types.ts` — shared record/job/config types (`TurnRecord`,
   `SystemPromptMeta`, `WriterConfig`, `WriterJob`, telemetry).
 - `index-db.ts` — SQLite turn index (schema, `turn_telemetry`,
-  `prompt_versions`, deferred spool replay, analytics aggregation, retention).
+  `turn_optimizer`, `prompt_versions`, deferred spool replay, analytics
+  aggregation + optimizer A/B readout, retention).
 - `writer.ts` / `writer-worker.ts` — inline and worker-thread writers:
   atomic body writes, zstd compression, batched index commits, byte/queue
   budgets with shed, crash respawn backoff, retention timer.

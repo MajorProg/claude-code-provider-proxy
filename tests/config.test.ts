@@ -5,13 +5,16 @@ import { join } from "node:path";
 import {
   assertSafeExternalOrigin,
   awsRegionForPrefix,
+  DEFAULT_TOKEN_OPTIMIZATION,
   hostForRegion,
   loadConfig,
   MAX_REGEX_PATTERN_LENGTH,
+  type ProxyConfig,
   serializeConfig,
   validateConfig,
 } from "../src/config.ts";
 import { ConfigError } from "../src/errors.ts";
+import { estimateInputTokensFromBytes } from "../src/failover.ts";
 
 describe("request limits config (SEC-4)", () => {
   test("applies defaults when the limits block is absent", () => {
@@ -1553,5 +1556,171 @@ describe("validateConfig — tokenOptimization", () => {
     expect("tokenOptimization" in out).toBe(false);
     const providers = out.providers as Record<string, Record<string, unknown>>;
     expect("defaultOutputConfigEffort" in (providers.p ?? {})).toBe(false);
+  });
+
+  test("A/B experiment weights: absent stays absent (no experiment, no serialize churn)", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      tokenOptimization: { enabled: true },
+    });
+    expect("experimentActiveWeight" in (cfg.tokenOptimization ?? {})).toBe(false);
+    expect("experimentControlWeight" in (cfg.tokenOptimization ?? {})).toBe(false);
+    const out = serializeConfig(cfg).tokenOptimization as Record<string, unknown>;
+    expect("experimentActiveWeight" in out).toBe(false);
+    expect("experimentControlWeight" in out).toBe(false);
+  });
+
+  test("A/B experiment weights: non-negative integers kept (zero included) and round-trip", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      tokenOptimization: { enabled: true, experimentActiveWeight: 3, experimentControlWeight: 1 },
+    });
+    expect(cfg.tokenOptimization?.experimentActiveWeight).toBe(3);
+    expect(cfg.tokenOptimization?.experimentControlWeight).toBe(1);
+    const out = serializeConfig(cfg).tokenOptimization;
+    expect(out).toEqual({
+      enabled: true,
+      compactAboveTokens: 150_000,
+      keepRecentAssistantTurns: 2,
+      pruneOldToolResults: true,
+      maxOldToolResultChars: 2_000,
+      stripOldThinking: true,
+      experimentActiveWeight: 3,
+      experimentControlWeight: 1,
+    });
+    expect(validateConfig({ ...structuredClone(VALID_RAW), tokenOptimization: out })).toEqual(cfg);
+    // A zero weight is data (never arms, but serializes round-trip), and one
+    // weight may be set without the other — the unset one stays ABSENT.
+    const zero = validateConfig({
+      ...structuredClone(VALID_RAW),
+      tokenOptimization: { enabled: true, experimentControlWeight: 0 },
+    });
+    expect(zero.tokenOptimization?.experimentControlWeight).toBe(0);
+    expect(zero.tokenOptimization?.experimentActiveWeight).toBeUndefined();
+    const zeroOut = serializeConfig(zero).tokenOptimization as Record<string, unknown>;
+    expect(zeroOut).toEqual({
+      enabled: true,
+      compactAboveTokens: 150_000,
+      keepRecentAssistantTurns: 2,
+      pruneOldToolResults: true,
+      maxOldToolResultChars: 2_000,
+      stripOldThinking: true,
+      experimentControlWeight: 0,
+    });
+    expect("experimentActiveWeight" in zeroOut).toBe(false);
+  });
+
+  test("A/B experiment weights: wrong type / negative / non-integer fail fast", () => {
+    const bad: unknown[] = [
+      { experimentActiveWeight: -1 },
+      { experimentActiveWeight: 1.5 },
+      { experimentActiveWeight: "1" },
+      { experimentActiveWeight: null },
+      { experimentControlWeight: -3 },
+      { experimentControlWeight: 0.5 },
+      { experimentControlWeight: true },
+    ];
+    for (const block of bad) {
+      expect(() =>
+        validateConfig({
+          ...structuredClone(VALID_RAW),
+          tokenOptimization: { ...(block as Record<string, unknown>) },
+        }),
+      ).toThrow(ConfigError);
+    }
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        tokenOptimization: { experimentControlWeight: -1 },
+      }),
+    ).toThrow(/experimentControlWeight must be a non-negative integer/);
+  });
+
+  test("the documented default threshold is calibrated in BYTES: 150k tokens ≈ 273 KB of JSON", () => {
+    // ceil(bytes / 2 x 1.1) > 150_000 first holds at 272,728 bytes (~266 KiB),
+    // i.e. ~136-148k REAL tokens at the measured 1.85-2.2 bytes/token — not
+    // the ~330k real tokens the former bytes/4 ruler let through.
+    const threshold = DEFAULT_TOKEN_OPTIMIZATION.compactAboveTokens;
+    expect(threshold).toBe(150_000);
+    expect(estimateInputTokensFromBytes(272_727)).toBe(threshold);
+    expect(estimateInputTokensFromBytes(272_728)).toBe(threshold + 1);
+  });
+});
+
+describe("loadConfig — token-optimizer A/B knobs warn (non-fatal)", () => {
+  let dir: string;
+  let path: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "ccpp-opt-warn-"));
+    path = join(dir, "config.local.jsonc");
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeConfig(tokenOptimization: string): Promise<ProxyConfig> {
+    writeFileSync(
+      path,
+      `{
+        "server": { "host": "127.0.0.1", "port": 8787 },
+        "inboundAuth": { "keys": ["k"] },
+        "primaryRegion": "us",
+        "profilePreference": "global",
+        "refreshIntervalMinutes": 60,
+        "claudeFallbackToMantle": false,
+        "regions": [{ "key": "us", "awsRegion": "us-east-1" }],
+        "providers": {},
+        "tokenOptimization": ${tokenOptimization}
+      }`,
+    );
+    return loadConfig(path, {});
+  }
+
+  test("weights set while enabled: no warning at all", async () => {
+    const cfg = await writeConfig(
+      '{ "enabled": true, "experimentActiveWeight": 1, "experimentControlWeight": 1 }',
+    );
+    expect(cfg.loadWarnings).toBeUndefined();
+    expect(cfg.tokenOptimization?.experimentControlWeight).toBe(1);
+  });
+
+  test("no experiment configured (block without weights): no warning", async () => {
+    const cfg = await writeConfig('{ "enabled": false }');
+    expect(cfg.loadWarnings).toBeUndefined();
+  });
+
+  test("weights set but enabled: false -> one load warning naming the knobs", async () => {
+    const cfg = await writeConfig(
+      '{ "enabled": false, "experimentActiveWeight": 1, "experimentControlWeight": 1 }',
+    );
+    const warnings = cfg.loadWarnings ?? [];
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain(
+      "tokenOptimization.experimentActiveWeight/experimentControlWeight is set but ignored",
+    );
+    expect(warnings[0]).toContain("enabled is false");
+    // Names only the knob that was actually set.
+    const one = await writeConfig('{ "enabled": false, "experimentControlWeight": 1 }');
+    expect(one.loadWarnings?.[0]).toContain("tokenOptimization.experimentControlWeight is set");
+    expect(one.loadWarnings?.[0]).not.toContain("experimentActiveWeight");
+  });
+
+  test("all-zero weights -> load warning (every session runs active)", async () => {
+    const cfg = await writeConfig(
+      '{ "enabled": true, "experimentActiveWeight": 0, "experimentControlWeight": 0 }',
+    );
+    expect(cfg.loadWarnings).toEqual([
+      "tokenOptimization experiment weights are all zero — no arm can be selected; the optimizer runs active for every session",
+    ]);
+  });
+
+  test("set-but-disabled AND all-zero -> both warnings, disabled first", async () => {
+    const cfg = await writeConfig(
+      '{ "enabled": false, "experimentActiveWeight": 0, "experimentControlWeight": 0 }',
+    );
+    expect(cfg.loadWarnings).toHaveLength(2);
+    expect(cfg.loadWarnings?.[0]).toContain("is set but ignored");
+    expect(cfg.loadWarnings?.[1]).toContain("all zero");
   });
 });

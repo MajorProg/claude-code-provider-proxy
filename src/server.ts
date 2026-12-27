@@ -12,7 +12,7 @@
  *   - GET  /providers                providers status page (HTML)
  *   - GET  /api/providers/status     per-provider discovery + key-cooldown state
  *   - GET  /metrics                  Prometheus counters (key-gated)
- *   - GET  /api/logs/analytics       day × tier × provider token analytics
+ *   - GET  /api/logs/analytics       day × tier × provider token analytics + optimizer A/B readout
  *
  * All inference translation handlers (Paths P/C/M) are fully wired. All
  * model/registry data shown is real, discovered at runtime — never hardcoded.
@@ -68,7 +68,7 @@ import {
   summarizeTools,
 } from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
-import type { ErrorClass } from "./logging/log-types.ts";
+import type { ErrorClass, TurnOptimizerArm, TurnOptimizerStats } from "./logging/log-types.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
 import { metricsRegistry } from "./logging/metrics.ts";
 import { deferredPromptSurface } from "./logging/prompt-surface.ts";
@@ -89,6 +89,7 @@ import {
 } from "./model/catalog.ts";
 import {
   type CompactionFrontierStore,
+  type ContextOptimizationStats,
   createCompactionFrontierStore,
   optimizeContext,
 } from "./paths/context-optimizer.ts";
@@ -103,7 +104,7 @@ import {
   readBodyWithLimit,
 } from "./paths/relay.ts";
 import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
-import { SessionAffinityStore } from "./session-affinity.ts";
+import { SessionAffinityStore, selectOptimizerArm } from "./session-affinity.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
 
@@ -525,6 +526,12 @@ async function runInference(
   keyLabel?: string;
   /** Failover attempts beyond the first that served this request. */
   failoverAttempts: number;
+  /**
+   * Token-optimizer stats of the attempt that served (arm, triggered, byte
+   * sizes, block counts) for the per-turn `turn_optimizer` row; absent while
+   * the optimizer is disabled.
+   */
+  optimizer?: TurnOptimizerStats;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
   // Record what the client ASKED for (may be a virtual tier id); the engine
@@ -548,8 +555,24 @@ async function runInference(
   // Per-target optimization (memoized by the stripThinking flag): targets only
   // resolve inside the failover exec, so each target optimizes on demand. The
   // compaction frontier store is process-wide (constructed once per Runtime) so
-  // frozen frontiers survive hot reloads like the cooldown store.
-  const optimizedCache = new Map<boolean, { body: JsonObject; bytesAfter: number }>();
+  // frozen frontiers survive hot reloads like the cooldown store. Each cached
+  // pass keeps its own stats so the per-turn record can carry the ones of the
+  // attempt that actually served (see `servingOptimizer` below).
+  const optimizedCache = new Map<
+    boolean,
+    { body: JsonObject; bytesAfter: number; stats: ContextOptimizationStats }
+  >();
+  // A/B arm for the token optimizer (tokenOptimization.experiment*Weight):
+  // hashed once per request from the session id; only computed while the
+  // optimizer is enabled — the disabled path never reads it.
+  const optimizerEnabled = config.tokenOptimization?.enabled === true;
+  const arm: TurnOptimizerArm = optimizerEnabled
+    ? selectOptimizerArm(
+        sessionId,
+        config.tokenOptimization?.experimentActiveWeight ?? 0,
+        config.tokenOptimization?.experimentControlWeight ?? 0,
+      )
+    : "active";
   // `onPruned` is deduped per request: the first pass that actually prunes
   // records the (global, unlabeled) Prometheus counters — the per-target
   // stripThinking variant may prune a little more, but the counters are
@@ -560,7 +583,13 @@ async function runInference(
     prunedRecorded = true;
     metricsRegistry.observeContextPruned(stats);
   };
-  const optimizeFor = (stripThinking: boolean): { body: JsonObject; bytesAfter: number } => {
+  const optimizeFor = (
+    stripThinking: boolean,
+  ): {
+    body: JsonObject;
+    bytesAfter: number;
+    stats: ContextOptimizationStats;
+  } => {
     const cached = optimizedCache.get(stripThinking);
     if (cached !== undefined) return cached;
     const result = optimizeContext(baseBody, config.tokenOptimization, {
@@ -568,9 +597,10 @@ async function runInference(
       ...(sessionId !== undefined ? { sessionId } : {}),
       ...(compactionFrontierStore !== undefined ? { frontierStore: compactionFrontierStore } : {}),
       stripThinking,
+      arm,
       onPruned,
     });
-    const entry = { body: result.body, bytesAfter: result.stats.bytesAfter };
+    const entry = { body: result.body, bytesAfter: result.stats.bytesAfter, stats: result.stats };
     optimizedCache.set(stripThinking, entry);
     return entry;
   };
@@ -585,6 +615,11 @@ async function runInference(
       ? preview.bytesAfter
       : new TextEncoder().encode(JSON.stringify(preview.body)).length;
 
+  // Optimizer stats of the attempt that actually SERVES. Every exec records
+  // the stats of the body it dispatches; the engine stops at the first success,
+  // so a failed attempt's stats are simply overwritten by the next one — never
+  // attributed to a turn. Persisted only while the optimizer is enabled.
+  let servingOptimizer: ContextOptimizationStats | undefined;
   const outcome = await executeWithFailover({
     config,
     catalog,
@@ -612,7 +647,9 @@ async function runInference(
       // thinking when stripOldThinking is enabled.
       const preserveThinking =
         target.translationPath === "passthrough" || target.zaiWire !== undefined;
-      const outboundBody = optimizeFor(!preserveThinking).body;
+      const optimized = optimizeFor(!preserveThinking);
+      servingOptimizer = optimized.stats;
+      const outboundBody = optimized.body;
       switch (target.translationPath) {
         case "passthrough":
           return handlePassthroughMessages(
@@ -640,6 +677,10 @@ async function runInference(
     servedModel: outcome.servedModel,
     failoverAttempts: Math.max(0, outcome.attempts - 1),
     ...(outcome.keyLabel ? { keyLabel: outcome.keyLabel } : {}),
+    // Threaded into turn capture -> `turn_optimizer`. Absent while the
+    // optimizer is disabled (no row, zero cost) — and never a failed
+    // attempt's stats.
+    ...(optimizerEnabled && servingOptimizer !== undefined ? { optimizer: servingOptimizer } : {}),
   };
 }
 
@@ -668,7 +709,7 @@ async function dispatchMessages(
   // header — only when present (absent/blank ⇒ configured order, as before).
   const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
   const sessionId = sessionHeader ? sessionHeader : undefined;
-  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts } =
+  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts, optimizer } =
     await runInference(
       config,
       catalog,
@@ -723,6 +764,8 @@ async function dispatchMessages(
       ...(requestTelemetry.thinkingType !== undefined
         ? { thinkingType: requestTelemetry.thinkingType }
         : {}),
+      // Per-turn token-optimizer row (absent while the optimizer is disabled).
+      ...(optimizer ? { optimizer } : {}),
       failoverAttempts,
       requestedAt,
     },
@@ -775,10 +818,10 @@ async function dispatchChat(
   // decision (same omission behavior as dispatchMessages — E4).
   const bodyBytes = new TextEncoder().encode(JSON.stringify(body)).length;
   const noHeaders = { get: () => null };
-  // No session header on the chat page ⇒ no sticky/arm ordering; the
-  // context-window guard still applies, estimated from the (possibly pruned)
-  // body inside runInference.
-  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts } =
+  // No session header on the chat page ⇒ no sticky/arm ordering (the optimizer
+  // arm falls back to active); the context-window guard still applies,
+  // estimated from the (possibly pruned) body inside runInference.
+  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts, optimizer } =
     await runInference(
       config,
       catalog,
@@ -822,6 +865,8 @@ async function dispatchChat(
         : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
       modelServed: servedModel,
+      // Per-turn token-optimizer row (absent while the optimizer is disabled).
+      ...(optimizer ? { optimizer } : {}),
       failoverAttempts,
       requestedAt,
     },
@@ -1320,12 +1365,17 @@ async function handleLogsSessionsList({ logStore }: RouteContext): Promise<Respo
 /**
  * GET /api/logs/analytics?days=7 — day × tier × provider token/latency/error
  * aggregates over the last `days` days (default 7, clamped 1..90). Shape:
- * `{ days, data: AnalyticsRow[] }` where each row is
+ * `{ days, data: AnalyticsRow[], optimizer }` where each `data` row is
  * `{ day, tier, provider, requests, inputTokens, outputTokens,
  *    cacheReadTokens, thinkingTokens, toolUseCount, avgLatencyMs, errors }`.
  * Tier = requested id, with `virtual.<backend>.<profile>.<tier>` collapsed to
  * the tier name; provider = first segment of the canonical served id, or
  * `legacy:<native id>` for bare legacy ids (see IndexDb.analytics).
+ *
+ * `optimizer` (additive, backward compatible) is the token-optimizer A/B
+ * readout over the SAME window: `{ arms: OptimizerArmStats[] }`, one row per
+ * arm (`active` / `control`) present — `{ arms: [] }` on an optimizer-disabled
+ * deployment. See IndexDb.optimizerAnalytics.
  */
 async function handleLogsAnalytics({ url, logStore }: RouteContext): Promise<Response> {
   const raw = url.searchParams.get("days");
@@ -1334,7 +1384,11 @@ async function handleLogsAnalytics({ url, logStore }: RouteContext): Promise<Res
   // which previously clamped to 1 instead of the documented default.
   const parsedDays = raw === null || raw === "" ? Number.NaN : Number(raw);
   const days = Number.isFinite(parsedDays) ? Math.min(90, Math.max(1, Math.floor(parsedDays))) : 7;
-  return Response.json({ days, data: await logStore.analytics(days) });
+  const [data, optimizer] = await Promise.all([
+    logStore.analytics(days),
+    logStore.optimizerAnalytics(days),
+  ]);
+  return Response.json({ days, data, optimizer });
 }
 
 /**

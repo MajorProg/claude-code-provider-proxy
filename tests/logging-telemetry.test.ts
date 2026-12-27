@@ -27,6 +27,7 @@ import {
 } from "../src/logging/capture.ts";
 import { IndexDb, type TurnRow } from "../src/logging/index-db.ts";
 import { LogStore, type TurnRecord } from "../src/logging/log-store.ts";
+import type { TurnOptimizerStats } from "../src/logging/log-types.ts";
 import {
   MAX_MODEL_LABELS,
   MetricsRegistry,
@@ -323,6 +324,151 @@ describe("turn_telemetry table", () => {
   });
 });
 
+describe("turn_optimizer table", () => {
+  const activePruned = {
+    arm: "active" as const,
+    triggered: true,
+    estimatedTokens: 160_000,
+    bytesBefore: 300_000,
+    bytesAfter: 240_000,
+    thinkingBlocksRemoved: 7,
+    toolResultsPruned: 3,
+    frontier: 42,
+  };
+  const control = {
+    arm: "control" as const,
+    triggered: false,
+    estimatedTokens: 160_000,
+    bytesBefore: 300_000,
+    bytesAfter: 300_000,
+    thinkingBlocksRemoved: 0,
+    toolResultsPruned: 0,
+    frontier: 0,
+  };
+
+  test("round-trips through insertTurnRows + getTurnOptimizer; no stats -> no row", () => {
+    const handle = db();
+    const result = handle.insertTurnRows([
+      row("s1", 1, { optimizer: activePruned }),
+      row("s1", 2, { optimizer: control }),
+      row("s1", 3), // optimizer disabled -> no row
+    ]);
+    const [id1, id2, id3] = result.ids;
+    const first = handle.getTurnOptimizer(id1 ?? -1);
+    expect(first).toMatchObject(activePruned);
+    expect(first?.turnId).toBe(id1);
+    const second = handle.getTurnOptimizer(id2 ?? -1);
+    expect(second).toMatchObject(control);
+    expect(second?.turnId).toBe(id2);
+    expect(handle.getTurnOptimizer(id3 ?? -1)).toBeNull();
+    expect(handle.getTurnOptimizer(9999)).toBeNull();
+  });
+
+  test("opens a pre-optimizer index.db: table created on open, legacy turns intact", () => {
+    // Build an OLD database by hand: only the original `turns` schema.
+    const legacy = new Database(indexPath);
+    legacy.run(`CREATE TABLE turns (
+       turn_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+       seq INTEGER NOT NULL, requested_at TEXT NOT NULL, responded_at TEXT,
+       model_requested TEXT, model_served TEXT, backend TEXT, path TEXT,
+       prompt_version TEXT, stop_reason TEXT, input_tokens INTEGER,
+       output_tokens INTEGER, cache_read_tokens INTEGER, latency_ms INTEGER,
+       failover INTEGER, error_class TEXT, body_file TEXT, body_bytes INTEGER,
+       body_state TEXT, tool_calls TEXT, subagent_of INTEGER,
+       UNIQUE(session_id, seq))`);
+    legacy
+      .prepare(
+        "INSERT INTO turns (session_id, seq, requested_at, model_requested, model_served, input_tokens, output_tokens) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run("old", 1, "2026-09-12T09:00:00.000Z", "muse-ember-1.1", "muse-ember-1.1", 3, 4);
+    legacy.close();
+
+    const handle = db(); // must not throw; creates turn_optimizer (+ turn_telemetry)
+    const turn = handle.getTurn("old", 1);
+    expect(turn?.inputTokens).toBe(3);
+    expect(handle.getTurnOptimizer(turn?.turnId ?? -1)).toBeNull();
+
+    // New writes carry an optimizer row into the same (old) database.
+    handle.insertTurnRows([row("old", 2, { optimizer: activePruned })]);
+    const written = handle.getTurn("old", 2);
+    expect(handle.getTurnOptimizer(written?.turnId ?? -1)).toMatchObject({
+      arm: "active",
+      triggered: true,
+      bytesBefore: 300_000,
+      frontier: 42,
+    });
+  });
+
+  test("LogStore inline-writer round-trip: the serving attempt's stats land beside the turn", async () => {
+    const config: LoggingConfig = {
+      enabled: true,
+      dir: root,
+      systemDir: "system",
+      sessionDir: "sessions",
+      captureTimeoutMs: 120_000,
+      compression: { enabled: false, minAgeMinutes: 10 },
+      capture: { systemPrompts: true, chatTurns: true },
+      retentionDays: 30,
+      maxTurnBytes: 8 * 1024 * 1024,
+      inFlightBudgetBytes: 256 * 1024 * 1024,
+      indexFlushMs: 60_000,
+      zstdLevel: 3,
+    };
+    const store = new LogStore(config, { writerMode: "inline" });
+    const now = new Date().toISOString();
+    const base: TurnRecord = {
+      sessionId: "opt1",
+      canonicalModel: "virtual.anthropic.global.cheap",
+      invocationModel: "deepseek-flash",
+      backend: "anthropic",
+      translationPath: "passthrough",
+      streamed: false,
+      systemHash: null,
+      messages: [],
+      responseContent: [],
+      stopReason: "end_turn",
+      usage: { inputTokens: 10, outputTokens: 5 },
+      requestedAt: now,
+      respondedAt: now,
+    };
+    await store.recordTurn({ ...base, optimizer: control });
+    await store.recordTurn({
+      ...base,
+      sessionId: "opt2",
+      optimizer: { ...activePruned, estimatedTokens: 1 },
+    });
+    await store.recordTurn({ ...base, sessionId: "opt3" }); // disabled: no row
+    await store.flush();
+    const arms = await store.optimizerAnalytics(7);
+    expect(arms.arms).toHaveLength(2);
+    const active = arms.arms.find((a) => a.arm === "active");
+    const ctl = arms.arms.find((a) => a.arm === "control");
+    expect(active).toMatchObject({
+      requests: 1,
+      triggered: 1,
+      pruned: 1,
+      bytesBefore: 300_000,
+      bytesAfter: 240_000,
+    });
+    expect(ctl).toMatchObject({
+      requests: 1,
+      triggered: 0,
+      pruned: 0,
+      bytesBefore: 300_000,
+      bytesAfter: 300_000,
+    });
+
+    // Per-turn readback through the store, keyed by turn_id.
+    const turns = await store.listTurns("opt1");
+    expect(await store.getTurnOptimizer(turns[0]?.turnId ?? -1)).toMatchObject({
+      arm: "control",
+      triggered: false,
+    });
+    expect(await store.optimizerAnalytics(7)).toEqual(arms);
+    await store.close();
+  });
+});
+
 /* ------------------------------ analytics ------------------------------ */
 
 describe("IndexDb.analytics", () => {
@@ -502,6 +648,131 @@ describe("IndexDb.analytics", () => {
     expect(find("req-short", "legacy:prov.anthropic.global")?.requests).toBe(1);
     expect(find("req-legacy", "legacy:muse-ember-1.1")?.requests).toBe(1);
     expect(find("req-failed", "prov")).toMatchObject({ requests: 1, errors: 1 });
+  });
+});
+
+describe("IndexDb.optimizerAnalytics", () => {
+  const now = new Date("2026-09-13T12:00:00.000Z");
+  const opt = (
+    arm: "active" | "control",
+    over: Partial<TurnOptimizerStats> = {},
+  ): TurnOptimizerStats => ({
+    arm,
+    triggered: arm === "active",
+    estimatedTokens: 160_000,
+    bytesBefore: 300_000,
+    bytesAfter: arm === "active" ? 240_000 : 300_000,
+    thinkingBlocksRemoved: arm === "active" ? 4 : 0,
+    toolResultsPruned: arm === "active" ? 2 : 0,
+    frontier: arm === "active" ? 12 : 0,
+    ...over,
+  });
+
+  test("one row per arm over the window: counts, pruned subset, real tokens, latency", () => {
+    const handle = db();
+    handle.insertTurnRows([
+      // active: pruned
+      row("s1", 1, { optimizer: opt("active"), latencyMs: 100 }),
+      // active: triggered but nothing to remove (not pruned)
+      row("s1", 2, {
+        optimizer: opt("active", {
+          bytesAfter: 300_000,
+          thinkingBlocksRemoved: 0,
+          toolResultsPruned: 0,
+        }),
+        latencyMs: 300,
+        cacheReadTokens: 5,
+      }),
+      // active: below threshold
+      row("s1", 3, {
+        optimizer: opt("active", {
+          triggered: false,
+          estimatedTokens: 10_000,
+          bytesBefore: 20_000,
+          bytesAfter: 20_000,
+          frontier: 0,
+        }),
+      }),
+      // control x2 (one without a latency -> AVG ignores NULL)
+      row("s1", 4, { optimizer: opt("control"), latencyMs: 500 }),
+      row("s1", 5, { optimizer: opt("control"), latencyMs: null }),
+      // no optimizer row (optimizer disabled): not part of the experiment
+      row("s1", 6),
+    ]);
+    const { arms } = handle.optimizerAnalytics(7, now);
+    expect(arms.map((a) => a.arm)).toEqual(["active", "control"]); // active before control
+    expect(arms[0]).toEqual({
+      arm: "active",
+      requests: 3,
+      triggered: 2,
+      pruned: 1,
+      inputTokens: 300,
+      outputTokens: 120,
+      cacheReadTokens: 25, // 10 (row 1) + 5 (row 2 override) + 10 (row 3)
+      avgLatencyMs: 200, // (100 + 300 + 200) / 3
+      avgEstimatedTokens: 110_000, // (160k + 160k + 10k) / 3
+      bytesBefore: 620_000,
+      bytesAfter: 560_000,
+      thinkingBlocksRemoved: 8, // 4 (row 1) + 0 (row 2) + 4 (row 3 default)
+      toolResultsPruned: 4, // 2 (row 1) + 0 (row 2) + 2 (row 3 default)
+    });
+    expect(arms[1]).toEqual({
+      arm: "control",
+      requests: 2,
+      triggered: 0,
+      pruned: 0,
+      inputTokens: 200,
+      outputTokens: 80,
+      cacheReadTokens: 20,
+      avgLatencyMs: 500, // AVG skips the NULL latency
+      avgEstimatedTokens: 160_000,
+      bytesBefore: 600_000,
+      bytesAfter: 600_000,
+      thinkingBlocksRemoved: 0,
+      toolResultsPruned: 0,
+    });
+  });
+
+  test("an arm whose turns all lack a latency reports avgLatencyMs 0", () => {
+    const handle = db();
+    handle.insertTurnRows([row("s1", 1, { optimizer: opt("control"), latencyMs: null })]);
+    expect(handle.optimizerAnalytics(7, now).arms[0]?.avgLatencyMs).toBe(0);
+  });
+
+  test("same window as analytics: outside rows are excluded, clamped days, disabled = no arms", () => {
+    const handle = db();
+    expect(handle.optimizerAnalytics(7, now)).toEqual({ arms: [] }); // optimizer disabled deployment
+    handle.insertTurnRows([
+      row("s1", 1, { optimizer: opt("active") }),
+      // Outside the 7-day window (now - 7d = 2026-09-06T12:00Z).
+      row("s1", 2, { optimizer: opt("control"), requestedAt: "2026-09-01T10:00:00.000Z" }),
+    ]);
+    expect(handle.optimizerAnalytics(7, now).arms.map((a) => a.arm)).toEqual(["active"]);
+    // Clamped to 90 days the old control row is inside again.
+    expect(handle.optimizerAnalytics(9999, now).arms.map((a) => a.arm)).toEqual([
+      "active",
+      "control",
+    ]);
+    // Non-finite days -> 7 (default window); an invalid `now` falls back to the
+    // real clock, i.e. the same window as passing `new Date()` explicitly.
+    expect(handle.optimizerAnalytics(Number.NaN, new Date("2026-09-13T12:00:00.000Z"))).toEqual(
+      handle.optimizerAnalytics(7, now),
+    );
+    expect(handle.optimizerAnalytics(7, new Date(Number.NaN))).toEqual(
+      handle.optimizerAnalytics(7, new Date()),
+    );
+  });
+
+  test("an unrecognized arm value crossing the SQLite boundary reads back as active", () => {
+    const handle = db();
+    handle.insertTurnRows([row("s1", 1, { optimizer: opt("control") })]);
+    // Reach past the typed API to corrupt the label, as a hand-edited db might.
+    const raw = new Database(indexPath);
+    raw.run("UPDATE turn_optimizer SET arm = 'weird'");
+    raw.close();
+    const turns = handle.listTurns("s1");
+    expect(handle.getTurnOptimizer(turns[0]?.turnId ?? -1)?.arm).toBe("active");
+    expect(handle.optimizerAnalytics(7, now).arms.map((a) => a.arm)).toEqual(["active"]);
   });
 });
 

@@ -357,6 +357,13 @@ describe("LogStore: read-error fallbacks and teardown drops", () => {
     expect(await s.analytics(7)).toEqual([]);
   });
 
+  test("getTurnOptimizer / optimizerAnalytics after close degrade (read-error catch)", async () => {
+    const s = store();
+    await s.close();
+    expect(await s.getTurnOptimizer(1)).toBeNull();
+    expect(await s.optimizerAnalytics(7)).toEqual({ arms: [] });
+  });
+
   test("recordTurn after stop is dropped cleanly (never thrown)", async () => {
     const s = store();
     s.stop();

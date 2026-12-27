@@ -50,6 +50,9 @@ const novaModel: DiscoveredModel = {
 
 const CID = "bedrock.converse.us.amazon.nova-lite-v1:0";
 
+/** Oversized old tool_result content the optimizer prunes (well past the cap). */
+const LONG = "x".repeat(2000);
+
 function rawConfig(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     server: { host: "127.0.0.1", port: 8787 },
@@ -665,8 +668,200 @@ describe("inference dispatch wiring", () => {
       // configured; the guard preview re-measured the MCP-changed body instead
       // of trusting the (absent) precomputed byte count.
       expect(debugCalls).toBeGreaterThan(0);
+      // The optimizer was disabled, so no per-turn `turn_optimizer` row is
+      // written — the disabled path stays zero-cost.
+      await new Promise((r) => setTimeout(r, 80));
+      await store.flush();
+      const sessions = await store.listSessions();
+      const turns = await store.listTurns(sessions[0]?.id ?? "");
+      expect(turns).toHaveLength(1);
+      expect(await store.getTurnOptimizer(turns[0]?.turnId ?? -1)).toBeNull();
     } finally {
       logger.debug = originalDebug;
+      mock.restore();
+      await store.close();
+    }
+  });
+
+  /** Bedrock Converse + an external passthrough provider behind a virtual tier. */
+  function optimizerConfig(overrides: Record<string, unknown> = {}): ProxyConfig {
+    return validateConfig(
+      rawConfig({
+        logging: {
+          enabled: true,
+          dir: root,
+          systemDir: "system",
+          sessionDir: "sessions",
+          capture: { systemPrompts: true, chatTurns: true },
+        },
+        providers: {
+          bedrock: {
+            credential: "long-term-key",
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+              control: "bedrock.{region}.amazonaws.com",
+            },
+          },
+          ext: {
+            type: "anthropic",
+            credential: "ext-key",
+            auth: "bearer",
+            baseUrl: "https://ext.example.com/anthropic",
+            modelsUrl: "https://ext.example.com/v1/models",
+          },
+        },
+        virtualModels: { "opt-tier": ["ext.anthropic.global.some-model", CID] },
+        tokenOptimization: {
+          enabled: true,
+          compactAboveTokens: 1,
+          keepRecentAssistantTurns: 1,
+          pruneOldToolResults: true,
+          maxOldToolResultChars: 20,
+          stripOldThinking: true,
+        },
+        ...overrides,
+      }),
+    );
+  }
+
+  function optBody(): Record<string, unknown> {
+    return {
+      model: "virtual.anthropic.global.opt-tier",
+      max_tokens: 64,
+      messages: [
+        { role: "user", content: "read the file" },
+        {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "old reasoning" },
+            { type: "tool_use", id: "t1", name: "Read", input: {} },
+          ],
+        },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: LONG }] },
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        { role: "user", content: "thanks" },
+      ],
+    };
+  }
+
+  test("the optimizer row persists the SERVING attempt's stats, not a failed attempt's", async () => {
+    const config = optimizerConfig();
+    const store = new LogStore(config.logging, { writerMode: "inline" });
+    const h = handlerFor(runtimeFor(config, new Catalog([novaModel]), store));
+    // ext (passthrough, stripThinking=false) 401s; bedrock Converse serves.
+    const mock = installFetchMock([
+      { status: 401, json: { type: "error", error: { type: "authentication_error" } } },
+      { text: readFixtureText("converse-text.json") },
+    ]);
+    try {
+      const res = await h(
+        post("/v1/messages", optBody(), KEY, { "x-claude-code-session-id": "sess-opt" }),
+      );
+      expect(res.status).toBe(200);
+      await res.json();
+      await new Promise((r) => setTimeout(r, 80));
+      await store.flush();
+
+      // Interaction safety: the passthrough attempt preserved the thinking
+      // block (it only 401'd), while the Converse attempt that SERVED stripped
+      // it — the persisted row must reflect the SERVING (Converse) attempt.
+      expect(mock.requests[0]?.body).toContain("old reasoning");
+      expect(mock.requests[1]?.body).not.toContain("old reasoning");
+
+      const turns = await store.listTurns("sess-opt");
+      expect(turns).toHaveLength(1);
+      const opt = await store.getTurnOptimizer(turns[0]?.turnId ?? -1);
+      expect(opt).toMatchObject({
+        arm: "active",
+        triggered: true,
+        thinkingBlocksRemoved: 1, // the Converse attempt's stats, not passthrough's 0
+        toolResultsPruned: 1,
+      });
+      expect(opt?.bytesAfter).toBeLessThan(opt?.bytesBefore ?? 0);
+      expect(opt?.frontier).toBe(3);
+    } finally {
+      mock.restore();
+      await store.close();
+    }
+  });
+
+  test("control arm forwards the ORIGINAL body and records arm=control, triggered=false", async () => {
+    const config = optimizerConfig({
+      tokenOptimization: {
+        enabled: true,
+        compactAboveTokens: 1,
+        keepRecentAssistantTurns: 1,
+        pruneOldToolResults: true,
+        maxOldToolResultChars: 20,
+        stripOldThinking: true,
+        experimentActiveWeight: 0,
+        experimentControlWeight: 1,
+      },
+    });
+    const store = new LogStore(config.logging, { writerMode: "inline" });
+    const h = handlerFor(runtimeFor(config, new Catalog([novaModel]), store));
+    const mock = installFetchMock({ text: readFixtureText("converse-text.json") });
+    try {
+      const res = await h(
+        post("/v1/messages", { ...optBody(), model: CID }, KEY, {
+          "x-claude-code-session-id": "sess-ctl",
+        }),
+      );
+      expect(res.status).toBe(200);
+      await res.json();
+      // Control: the body reached the backend UNPRUNED (thinking survives into
+      // the Converse reasoningContent mapping).
+      expect(mock.requests[0]?.body).toContain("old reasoning");
+      await new Promise((r) => setTimeout(r, 80));
+      await store.flush();
+
+      const turns = await store.listTurns("sess-ctl");
+      const opt = await store.getTurnOptimizer(turns[0]?.turnId ?? -1);
+      expect(opt).toMatchObject({
+        arm: "control",
+        triggered: false,
+        thinkingBlocksRemoved: 0,
+        toolResultsPruned: 0,
+        frontier: 0,
+      });
+      // The size estimate is still recorded: the turn WOULD have triggered.
+      expect(opt?.estimatedTokens).toBeGreaterThan(1);
+      expect(opt?.bytesAfter).toBe(opt?.bytesBefore);
+    } finally {
+      mock.restore();
+      await store.close();
+    }
+  });
+
+  test("no session header on the enabled optimizer falls back to the active arm", async () => {
+    const config = optimizerConfig({
+      tokenOptimization: {
+        enabled: true,
+        compactAboveTokens: 1,
+        keepRecentAssistantTurns: 1,
+        pruneOldToolResults: true,
+        maxOldToolResultChars: 20,
+        stripOldThinking: true,
+        experimentActiveWeight: 0,
+        experimentControlWeight: 1,
+      },
+    });
+    const store = new LogStore(config.logging, { writerMode: "inline" });
+    const h = handlerFor(runtimeFor(config, new Catalog([novaModel]), store));
+    const mock = installFetchMock({ text: readFixtureText("converse-text.json") });
+    try {
+      const res = await h(post("/v1/messages", { ...optBody(), model: CID }));
+      expect(res.status).toBe(200);
+      await res.json();
+      await new Promise((r) => setTimeout(r, 80));
+      await store.flush();
+      const sessions = await store.listSessions();
+      const turns = await store.listTurns(sessions[0]?.id ?? "");
+      const opt = await store.getTurnOptimizer(turns[0]?.turnId ?? -1);
+      // header-less → active arm, and the active arm DID prune.
+      expect(opt).toMatchObject({ arm: "active", triggered: true, toolResultsPruned: 1 });
+    } finally {
       mock.restore();
       await store.close();
     }

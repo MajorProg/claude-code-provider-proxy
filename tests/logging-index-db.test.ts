@@ -143,6 +143,7 @@ describe("schema + pragmas", () => {
       "prompt_versions",
       "sessions",
       "sqlite_sequence",
+      "turn_optimizer",
       "turn_telemetry",
       "turns",
     ]);
@@ -837,6 +838,70 @@ describe("durable metadata (spool + replay)", () => {
     const index = db();
     expect(index.listTurns("s1").map((t) => t.seq)).toEqual([1]);
     expect(existsSync(spoolPath)).toBe(false);
+  });
+
+  test("a spooled turn carries its optimizer summary through replay, and a replay never duplicates it", () => {
+    const optimizer = {
+      arm: "active" as const,
+      triggered: true,
+      estimatedTokens: 160_000,
+      bytesBefore: 300_000,
+      bytesAfter: 240_000,
+      thinkingBlocksRemoved: 3,
+      toolResultsPruned: 2,
+      frontier: 9,
+    };
+    // A failed batch: the closed handle spools the turn row (optimizer included).
+    const broken = db();
+    broken.close();
+    expect(broken.insertTurnRows([row("s1", 1, { optimizer })]).ids).toEqual([]);
+    expect(existsSync(spoolPath)).toBe(true);
+    const line = JSON.parse(readFileSync(spoolPath, "utf8").trim()) as {
+      payload: TurnRow[];
+    };
+    expect(line.payload[0]?.optimizer).toEqual(optimizer);
+
+    // Replayed on the next open: the row and its optimizer summary both land.
+    const reopened = db();
+    const turns = reopened.listTurns("s1");
+    expect(turns).toHaveLength(1);
+    const replayOptimizer = reopened.getTurnOptimizer(turns[0]?.turnId ?? -1);
+    expect(replayOptimizer).toMatchObject(optimizer);
+    expect(replayOptimizer?.turnId).toBe(turns[0]?.turnId);
+    expect(existsSync(spoolPath)).toBe(false);
+    reopened.close();
+
+    // The SAME batch spooled again: the turn insert is ignored (changes === 0,
+    // id re-read) and the optimizer upsert REPLACES rather than duplicates.
+    writeFileSync(
+      spoolPath,
+      `${JSON.stringify({ kind: "turns", payload: [row("s1", 1, { optimizer: { ...optimizer, triggered: false, arm: "control" } })] })}\n`,
+    );
+    const again = db();
+    const againTurns = again.listTurns("s1");
+    expect(againTurns).toHaveLength(1);
+    expect(againTurns[0]?.turnId).toBe(turns[0]?.turnId);
+    expect(again.getTurnOptimizer(againTurns[0]?.turnId ?? -1)).toMatchObject({
+      turnId: turns[0]?.turnId,
+      arm: "control",
+      triggered: false,
+    });
+    const probe = new Database(indexPath);
+    expect((probe.query("SELECT COUNT(*) AS n FROM turn_optimizer").get() as { n: number }).n).toBe(
+      1,
+    );
+    probe.close();
+  });
+
+  test("a spool line written before the optimizer field existed replays with no optimizer row", () => {
+    // Legacy spool payload: a TurnRow without `optimizer` (older build).
+    const legacy = row("s1", 1);
+    const { optimizer: _dropped, ...withoutOptimizer } = legacy;
+    writeFileSync(spoolPath, `${JSON.stringify({ kind: "turns", payload: [withoutOptimizer] })}\n`);
+    const index = db();
+    const turns = index.listTurns("s1");
+    expect(turns).toHaveLength(1);
+    expect(index.getTurnOptimizer(turns[0]?.turnId ?? -1)).toBeNull();
   });
 
   test("replaying an older prompt_versions spool entry never regresses seen_count/last_seen", () => {

@@ -279,14 +279,32 @@
 
   // Optional threshold-triggered context pruning (tokenOptimization). OFF by
   // default (omit the block). When enabled, a /v1/messages request whose cheap
-  // size estimate (JSON bytes / 4) exceeds compactAboveTokens has OLD turns
-  // compacted deterministically before dispatch: thinking/redacted_thinking
-  // blocks are stripped from assistant turns older than the last
-  // keepRecentAssistantTurns, and oversized old tool_result bodies are replaced
-  // by a head+tail placeholder ([ccpp-pruned <bytes> bytes sha256:<8>] ...).
-  // Below the threshold the body is forwarded untouched, so the provider
-  // prompt-cache prefix stays stable. Applies to the message path only (never
-  // count_tokens); turn capture still records the original request.
+  // size estimate exceeds compactAboveTokens has OLD turns compacted
+  // deterministically before dispatch: thinking/redacted_thinking blocks are
+  // stripped from assistant turns older than the last keepRecentAssistantTurns,
+  // and oversized old tool_result bodies are replaced by a head+tail
+  // placeholder ([ccpp-pruned <bytes> bytes sha256:<8>] ...). Below the
+  // threshold the body is forwarded untouched, so the provider prompt-cache
+  // prefix stays stable. Applies to the message path only (never count_tokens);
+  // turn capture still records the original request.
+  //
+  // The estimate is the ONE shared ruler (src/failover.ts
+  // estimateInputTokensFromBytes): ceil(JSON utf8 bytes / 2) x 1.1, calibrated
+  // at 2 bytes/token on production traffic (JSON/code/base64 measure ~1.85-2.2,
+  // so the old bytes/4 prose heuristic undercounted ~2.2x) plus a 10% safety
+  // margin — the threshold fires ~10% early in real tokens. 150000 therefore
+  // trips at roughly 273 KB of request JSON (~136-148k real tokens).
+  //
+  // Optional A/B experiment (only meaningful while enabled): add
+  // "experimentActiveWeight" / "experimentControlWeight" (non-negative
+  // integers) to split sessions by a keyed hash of ("token-optimizer",
+  // x-claude-code-session-id). The active arm runs the optimizer; the control
+  // arm forwards the ORIGINAL body and only records — compare the two arms in
+  // the /api/logs/analytics "optimizer" member (per turn in the turn_optimizer
+  // table). Both absent = no experiment (every session active); a zero weight
+  // never arms; all-zero weights warn at load and fall back to active. Example:
+  // "experimentActiveWeight": 1,
+  // "experimentControlWeight": 1,
   "tokenOptimization": {
     "enabled": false,
     "compactAboveTokens": 150000,

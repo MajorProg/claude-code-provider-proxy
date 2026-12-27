@@ -62,7 +62,7 @@ inside their dispatchers with the same inbound key.
 | `GET` | `/api/logs/sessions` | inbound key | List captured sessions. |
 | `GET` | `/api/logs/sessions/{session}` | inbound key | List turns in a session. |
 | `GET` | `/api/logs/sessions/{session}/{turn}` | inbound key | A single turn record. |
-| `GET` | `/api/logs/analytics?days=7` | inbound key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90). |
+| `GET` | `/api/logs/analytics?days=7` | inbound key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90), plus an additive `optimizer` A/B readout (`{ arms: [...] }`, one row per token-optimizer arm present). |
 | `GET` | `/api/logs/export/system` | inbound key | ZIP of all system prompts. |
 | `GET` | `/api/logs/export/sessions?range=all\|today\|1h` | inbound key | ZIP of session turns for the range. |
 

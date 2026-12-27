@@ -21,7 +21,13 @@
 import { DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES, DEFAULT_LOG_MAX_TURN_BYTES } from "../config.ts";
 import { coerceToolInput, isCustomTool } from "../paths/relay.ts";
 import type { LogStore } from "./log-store.ts";
-import type { BodyState, PromptSurface, TurnRecord, TurnTelemetry } from "./log-types.ts";
+import type {
+  BodyState,
+  PromptSurface,
+  TurnOptimizerStats,
+  TurnRecord,
+  TurnTelemetry,
+} from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
 import { metricsRegistry } from "./metrics.ts";
 
@@ -127,6 +133,14 @@ export interface CaptureContext {
   readonly effort?: string;
   /** Inbound `thinking.type` (`enabled|disabled|adaptive`), when sent. */
   readonly thinkingType?: string;
+  /**
+   * Token-optimizer summary of the attempt that SERVED the turn (arm,
+   * triggered, outbound byte sizes, block counts), threaded from inference so
+   * the writer persists it beside the turn in `turn_optimizer`. Absent when
+   * the optimizer was disabled — no row is written then. Counters and one
+   * enum only — never prompt content.
+   */
+  readonly optimizer?: TurnOptimizerStats;
   /** Failover attempts beyond the first that served this turn (metrics). */
   readonly failoverAttempts?: number;
   readonly requestedAt: string;
@@ -733,6 +747,7 @@ async function captureNonStreaming(
         ? { cacheReadTokens: body.usage.cache_read_input_tokens }
         : {}),
       telemetry: buildTelemetry(ctx, extractThinkingTokens(body.usage), toolCalls.length),
+      ...(ctx.optimizer ? { optimizer: ctx.optimizer } : {}),
       toolCalls,
       bodyState: meter.bodyState,
       requestedAt: ctx.requestedAt,
@@ -1166,6 +1181,7 @@ function captureStreaming(
         usage: { inputTokens: acc.inputTokens, outputTokens: acc.outputTokens },
         ...(acc.cacheReadTokens !== null ? { cacheReadTokens: acc.cacheReadTokens } : {}),
         telemetry: buildTelemetry(ctx, acc.thinkingTokens ?? undefined, acc.toolCalls.length),
+        ...(ctx.optimizer ? { optimizer: ctx.optimizer } : {}),
         toolCalls: acc.toolCalls,
         bodyState,
         requestedAt: ctx.requestedAt,

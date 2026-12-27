@@ -47,6 +47,95 @@ export interface TurnTelemetryRecord extends TurnTelemetry {
 }
 
 /**
+ * A/B experiment arm of the token optimizer (`tokenOptimization.experiment*Weight`,
+ * hashed per session by `selectOptimizerArm` in src/session-affinity.ts):
+ *   - `active`  — the optimizer ran normally (also the arm whenever NO
+ *                 experiment is configured, and for sessions without an id).
+ *   - `control` — the ORIGINAL body was forwarded (no pruning, no frontier
+ *                 write) so the arm's turns form the comparison group.
+ * A row exists ONLY for turns served while the optimizer was enabled, so these
+ * two are the only values that ever reach the index.
+ */
+export type TurnOptimizerArm = "active" | "control";
+
+/** Every {@link TurnOptimizerArm}, for validating a value crossing the SQLite boundary. */
+export const TURN_OPTIMIZER_ARMS: readonly TurnOptimizerArm[] = ["active", "control"];
+
+/**
+ * Per-turn token-optimizer summary (src/paths/context-optimizer.ts
+ * `ContextOptimizationStats`), persisted in the separate `turn_optimizer`
+ * table — a NEW table like `turn_telemetry`, so a pre-existing index.db needs
+ * no column migration. Carries NO prompt content: one arm enum, one flag and
+ * counters. Byte sizes are JSON-utf8 of the OUTBOUND body as the SERVING
+ * attempt received it (failed attempts are never recorded).
+ *   - `triggered` — the size estimate exceeded `compactAboveTokens` and the
+ *     pruning pass ran (always false for the control arm). A triggered pass
+ *     that found nothing to remove reports zero counts and `bytesAfter ===
+ *     bytesBefore`.
+ *   - `estimatedTokens` — the shared calibrated estimate of `bytesBefore`
+ *     (`estimateInputTokensFromBytes`, src/failover.ts); for the control arm
+ *     `estimatedTokens > compactAboveTokens` tells an analyst the turn WOULD
+ *     have triggered.
+ *   - `frontier` — compaction boundary (message index); 0 when not triggered.
+ */
+export interface TurnOptimizerStats {
+  readonly arm: TurnOptimizerArm;
+  readonly triggered: boolean;
+  readonly estimatedTokens: number;
+  /** JSON utf8 byte length of the body before the pass. */
+  readonly bytesBefore: number;
+  /** JSON utf8 byte length after the pass (= `bytesBefore` when unchanged). */
+  readonly bytesAfter: number;
+  /** `thinking`/`redacted_thinking` blocks removed. */
+  readonly thinkingBlocksRemoved: number;
+  /** `tool_result` blocks replaced by a placeholder. */
+  readonly toolResultsPruned: number;
+  /** Compaction boundary (message index): messages strictly before it are old. */
+  readonly frontier: number;
+}
+
+/** One `turn_optimizer` row joined back to its turn. */
+export interface TurnOptimizerRecord extends TurnOptimizerStats {
+  readonly turnId: number;
+}
+
+/**
+ * One arm's token-optimizer A/B readout over the analytics window (see
+ * `IndexDb.optimizerAnalytics`): request count, threshold firings, body
+ * shrink events and the summed optimizer counters, plus the arm's REAL token
+ * and latency outcome so two arms can be compared like-for-like. Legacy turns
+ * without a `turn_optimizer` row (optimizer disabled) are not part of the
+ * experiment and contribute nothing.
+ */
+export interface OptimizerArmStats {
+  readonly arm: TurnOptimizerArm;
+  /** Captured turns in this arm. */
+  readonly requests: number;
+  /** Turns where the threshold fired and the pass ran (always 0 for control). */
+  readonly triggered: number;
+  /** Turns whose outbound body actually shrank (`bytesAfter < bytesBefore`). */
+  readonly pruned: number;
+  /** Summed REAL provider-reported input tokens over the arm's turns. */
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  /** Mean end-to-end latency (ms); 0 when no turn carried a latency. */
+  readonly avgLatencyMs: number;
+  /** Mean calibrated size estimate before the pass (A/B balance sanity check). */
+  readonly avgEstimatedTokens: number;
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly thinkingBlocksRemoved: number;
+  readonly toolResultsPruned: number;
+}
+
+/** The `optimizer` member of the `/api/logs/analytics` response. */
+export interface OptimizerAnalytics {
+  /** One row per arm present in the window, `active` before `control`. */
+  readonly arms: readonly OptimizerArmStats[];
+}
+
+/**
  * One analytics bucket: day × requested tier × provider (see
  * `IndexDb.analytics` for the exact derivation rules, incl. legacy rows).
  */
@@ -263,6 +352,12 @@ export interface TurnRecord {
    * best-effort: older callers omit it entirely.
    */
   readonly telemetry?: TurnTelemetry;
+  /**
+   * Token-optimizer summary of the attempt that SERVED the turn, persisted to
+   * `turn_optimizer` by the writer. Absent when the optimizer was disabled (no
+   * row is written — the disabled path stays zero-cost) and on failure rows.
+   */
+  readonly optimizer?: TurnOptimizerStats;
   /** Prompt-surface hash this turn ran under (see {@link PromptSurface}). */
   readonly promptVersion?: string;
   /** Full prompt surface, carried so the writer can persist it once. */

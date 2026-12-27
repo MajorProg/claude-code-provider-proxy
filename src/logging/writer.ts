@@ -33,6 +33,7 @@ import type {
   PromptPartRef,
   PromptSurface,
   PromptVersionWrite,
+  TurnOptimizerStats,
   TurnRecord,
   TurnTelemetry,
   WriterConfig,
@@ -120,6 +121,8 @@ export interface TurnJobMeta {
   readonly failoverEvents: readonly FailoverEvent[];
   /** Extended telemetry (clone-safe scalars only), or null when not captured. */
   readonly telemetry?: TurnTelemetry | null;
+  /** Token-optimizer summary of the serving attempt (clone-safe), or null when none. */
+  readonly optimizer?: TurnOptimizerStats | null;
 }
 
 /** One job as it crosses into a writer core (in-thread or across the worker). */
@@ -339,6 +342,7 @@ function buildMeta(job: WriterJob, bodyState: BodyState): TurnJobMeta {
     promptSurface: job.promptSurface,
     failoverEvents: job.failoverEvents,
     telemetry: t.telemetry ?? null,
+    optimizer: t.optimizer ?? null,
   };
 }
 
@@ -475,6 +479,7 @@ export class WriterCore {
       subagentOf: meta.subagentOf,
       failoverEvents: meta.failoverEvents,
       telemetry: meta.telemetry ?? null,
+      optimizer: meta.optimizer ?? null,
     });
     this.#batchIds.push(job.id);
     if (meta.promptSurface) this.#recordPrompt(meta.promptSurface, now);

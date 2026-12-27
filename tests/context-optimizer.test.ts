@@ -10,6 +10,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import type { TokenOptimizationConfig } from "../src/config.ts";
+import { estimateInputTokensFromBytes } from "../src/failover.ts";
 import {
   createCompactionFrontierStore,
   estimateTokens,
@@ -155,9 +156,21 @@ describe("optimizeContext gating", () => {
     expect(stats.thinkingBlocksRemoved).toBe(0);
   });
 
-  test("estimateTokens is the ceil(bytes/4) heuristic", () => {
-    expect(estimateTokens({})).toBe(1); // "{}" = 2 bytes
-    expect(estimateTokens({ a: "12345678" })).toBe(4); // 14 bytes -> ceil(3.5)
+  test("estimateTokens is the shared calibrated ruler: ceil(bytes / 2 x 1.1)", () => {
+    // "{}" = 2 bytes -> ceil(2 / 2 x 1.1) = ceil(1.1) = 2
+    expect(estimateTokens({})).toBe(2);
+    // {"a":"12345678"} = 16 bytes -> ceil(8 x 1.1) = ceil(8.8)
+    expect(estimateTokens({ a: "12345678" })).toBe(9);
+    // ONE ruler with the context-window guard: the optimizer estimate is
+    // byte-for-byte failover's estimate over the same serialization.
+    const body = conversation();
+    const bytes = new TextEncoder().encode(JSON.stringify(body)).length;
+    expect(estimateTokens(body)).toBe(estimateInputTokensFromBytes(bytes));
+    // Calibrated on production traffic (JSON/code/base64 ~1.85-2.2 bytes per
+    // token): 4,000 bytes is ~2,000 tokens (+10% margin), not the ~1,000 the
+    // old bytes/4 prose heuristic reported — a ~2.2x undercount.
+    expect(estimateInputTokensFromBytes(4000)).toBe(2200);
+    expect(estimateInputTokensFromBytes(100)).toBe(55); // exact on round lengths
   });
 });
 
@@ -429,6 +442,10 @@ describe("optimizeContext — MCP-normalization ordering", () => {
 
 describe("optimizeContext — frozen compaction frontier + hysteresis", () => {
   const huge = "x".repeat(2000);
+  // Threshold sized for the calibrated estimate: the full body (~2.3 KB →
+  // ~1.26k tokens) and the huge tail (~4.2 KB → ~2.3k) both exceed it, the
+  // one-turn "minor" tail (~156 bytes → 86 tokens) does not.
+  const THRESHOLD = 200;
 
   function growingConversation(tail: unknown[]): JsonObject {
     return {
@@ -446,7 +463,7 @@ describe("optimizeContext — frozen compaction frontier + hysteresis", () => {
   test("the frontier freezes at first compaction and stays byte-stable for the same session", () => {
     const store = createCompactionFrontierStore();
     const opts = { sessionId: "sess-1", frontierStore: store };
-    const config = cfg({ compactAboveTokens: 50, keepRecentAssistantTurns: 1 });
+    const config = cfg({ compactAboveTokens: THRESHOLD, keepRecentAssistantTurns: 1 });
 
     const first = optimizeContext(growingConversation([]), config, opts);
     expect(first.stats.triggered).toBe(true);
@@ -462,7 +479,7 @@ describe("optimizeContext — frozen compaction frontier + hysteresis", () => {
   test("hysteresis: minor tail growth keeps the frozen frontier; a large tail re-freezes it", () => {
     const store = createCompactionFrontierStore();
     const opts = { sessionId: "sess-1", frontierStore: store };
-    const config = cfg({ compactAboveTokens: 50, keepRecentAssistantTurns: 1 });
+    const config = cfg({ compactAboveTokens: THRESHOLD, keepRecentAssistantTurns: 1 });
 
     const first = optimizeContext(growingConversation([]), config, opts);
     expect(first.stats.frontier).toBe(3);
@@ -491,7 +508,7 @@ describe("optimizeContext — frozen compaction frontier + hysteresis", () => {
   test("a shrinking conversation re-freezes the frontier at the smaller natural boundary", () => {
     const store = createCompactionFrontierStore();
     const opts = { sessionId: "sess-1", frontierStore: store };
-    const config = cfg({ compactAboveTokens: 50, keepRecentAssistantTurns: 1 });
+    const config = cfg({ compactAboveTokens: THRESHOLD, keepRecentAssistantTurns: 1 });
 
     const first = optimizeContext(growingConversation([]), config, opts);
     expect(first.stats.frontier).toBe(3);
@@ -512,7 +529,7 @@ describe("optimizeContext — frozen compaction frontier + hysteresis", () => {
   });
 
   test("without a session id the frontier stays deterministic (stateless)", () => {
-    const config = cfg({ compactAboveTokens: 50, keepRecentAssistantTurns: 1 });
+    const config = cfg({ compactAboveTokens: THRESHOLD, keepRecentAssistantTurns: 1 });
     const a = optimizeContext(growingConversation([]), config);
     const b = optimizeContext(growingConversation([]), config);
     expect(a.stats.frontier).toBe(3);
@@ -600,7 +617,7 @@ describe("optimizeContext — byte accounting + non-iterable content", () => {
     const { body: out, stats } = optimizeContext(body, cfg(), { bytes: 4 });
     expect(out).toBe(body);
     expect(stats.triggered).toBe(false);
-    expect(stats.estimatedTokens).toBe(1);
+    expect(stats.estimatedTokens).toBe(3); // ceil(4 / 2 x 1.1) = ceil(2.2)
   });
 
   test("a disabled pass reports the precomputed bytes without serializing", () => {
@@ -608,8 +625,9 @@ describe("optimizeContext — byte accounting + non-iterable content", () => {
     const { body: out, stats } = optimizeContext(body, undefined, { bytes: 100 });
     expect(out).toBe(body);
     expect(stats.triggered).toBe(false);
+    expect(stats.arm).toBe("active"); // inert: nothing is persisted for a disabled pass
     expect(stats.bytesBefore).toBe(100);
-    expect(stats.estimatedTokens).toBe(25);
+    expect(stats.estimatedTokens).toBe(55); // ceil(100 / 2 x 1.1)
   });
 
   test("messages with non-array content are left untouched", () => {
@@ -625,6 +643,81 @@ describe("optimizeContext — byte accounting + non-iterable content", () => {
     expect(out).toBe(body);
     expect(stats.toolResultsPruned).toBe(0);
     expect(stats.thinkingBlocksRemoved).toBe(0);
+  });
+});
+
+describe("optimizeContext — A/B experiment arm (option `arm`)", () => {
+  test("default arm is active: a triggered pass reports arm 'active'", () => {
+    const { stats } = optimizeContext(conversation(), cfg());
+    expect(stats.arm).toBe("active");
+    expect(stats.triggered).toBe(true);
+  });
+
+  test("control arm forwards the ORIGINAL reference untouched and records triggered=false", () => {
+    const store = createCompactionFrontierStore();
+    const original = conversation();
+    const snapshot = JSON.stringify(original);
+    const { body, stats } = optimizeContext(original, cfg(), {
+      sessionId: "sess-ctl",
+      frontierStore: store,
+      arm: "control",
+    });
+    // Same reference — the cache prefix is untouched; never mutated either.
+    expect(body).toBe(original);
+    expect(JSON.stringify(original)).toBe(snapshot);
+    // The estimate is still reported so the per-turn row shows how close the
+    // control turn came to the threshold (here: far above it).
+    expect(stats).toEqual({
+      arm: "control",
+      triggered: false,
+      estimatedTokens: estimateTokens(original),
+      bytesBefore: new TextEncoder().encode(snapshot).length,
+      bytesAfter: new TextEncoder().encode(snapshot).length,
+      thinkingBlocksRemoved: 0,
+      toolResultsPruned: 0,
+      frontier: 0,
+    });
+    expect(stats.estimatedTokens).toBeGreaterThan(cfg().compactAboveTokens);
+    // No compaction happened, so no frontier was frozen for the session.
+    expect(store.get("sess-ctl")).toBeUndefined();
+  });
+
+  test("control arm never fires onPruned, however far above the threshold", () => {
+    let pruned = 0;
+    const original = conversation();
+    const { body, stats } = optimizeContext(original, cfg({ compactAboveTokens: 1 }), {
+      arm: "control",
+      onPruned: () => {
+        pruned++;
+      },
+    });
+    expect(body).toBe(original);
+    expect(stats.triggered).toBe(false);
+    expect(pruned).toBe(0);
+  });
+
+  test("the same body on the explicit active arm DOES prune (arms differ only by the option)", () => {
+    const original = conversation();
+    const active = optimizeContext(original, cfg(), { arm: "active" });
+    expect(active.body).not.toBe(original);
+    expect(active.stats.arm).toBe("active");
+    expect(active.stats.triggered).toBe(true);
+    expect(active.stats.toolResultsPruned).toBe(2);
+    expect(active.stats.thinkingBlocksRemoved).toBe(3);
+    const control = optimizeContext(original, cfg(), { arm: "control" });
+    expect(control.body).toBe(original);
+    expect(control.stats.arm).toBe("control");
+  });
+
+  test("a below-threshold active pass reports arm 'active' and triggered=false", () => {
+    const body = conversation();
+    const { body: out, stats } = optimizeContext(
+      body,
+      cfg({ compactAboveTokens: estimateTokens(body) + 1000 }),
+    );
+    expect(out).toBe(body);
+    expect(stats.arm).toBe("active");
+    expect(stats.triggered).toBe(false);
   });
 });
 

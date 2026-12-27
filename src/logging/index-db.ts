@@ -48,6 +48,8 @@ import {
   ERROR_CLASSES,
   type ErrorClass,
   type FailoverEvent,
+  type OptimizerAnalytics,
+  type OptimizerArmStats,
   type PromptPartRef,
   type PromptVersionMeta,
   type PromptVersionRecord,
@@ -55,7 +57,11 @@ import {
   type PromptVersionWrite,
   type SessionSummary,
   type ToolCallShape,
+  TURN_OPTIMIZER_ARMS,
   type TurnMeta,
+  type TurnOptimizerArm,
+  type TurnOptimizerRecord,
+  type TurnOptimizerStats,
   type TurnTelemetry,
   type TurnTelemetryRecord,
 } from "./log-types.ts";
@@ -72,6 +78,21 @@ const DEFAULT_PAGE_SIZE = 4_096;
 
 /** Milliseconds in a day, for retention cutoff math. */
 const MS_PER_DAY = 86_400_000;
+
+/**
+ * Shared analytics window: `days` clamped to 1..90 (non-finite → 7) and an
+ * ISO cutoff aligned to the UTC day boundary so it covers exactly `days`
+ * calendar buckets including today's UTC day — a rolling `now - days` cutoff
+ * would disagree with the `substr(requested_at, 1, 10)` day buckets. An
+ * invalid `now` falls back to the real clock.
+ */
+function analyticsWindowStart(days: number, now: Date): string {
+  const bounded = Number.isFinite(days) ? Math.min(90, Math.max(1, Math.floor(days))) : 7;
+  const nowMs = now.getTime();
+  const ref = Number.isFinite(nowMs) ? now : new Date();
+  const utcDayStart = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate());
+  return new Date(utcDayStart - (bounded - 1) * MS_PER_DAY).toISOString();
+}
 
 /* ------------------------------------------------------------------ *
  * Schema (fresh start — no migration of the pre-SQLite `_summary.json`
@@ -164,6 +185,26 @@ const SCHEMA_SQL: readonly string[] = [
      thinking_type TEXT,
      tool_use_count INTEGER
    )`,
+  // Per-turn token-optimizer telemetry: the A/B arm, whether the threshold
+  // fired, the outbound byte sizes and the block counts of the SERVING
+  // attempt. A NEW table like turn_telemetry — no column migration for
+  // existing index.db files: `CREATE TABLE IF NOT EXISTS` adds it on open to
+  // old databases too. A row is written ONLY for turns served while the
+  // optimizer was enabled (the disabled path writes nothing), so legacy turns
+  // and disabled deployments simply have no row; optimizerAnalytics INNER
+  // JOINs, so those turns are not part of the experiment. Written in the SAME
+  // transaction as the turn row, keyed by its `turn_id`.
+  `CREATE TABLE IF NOT EXISTS turn_optimizer (
+     turn_id INTEGER PRIMARY KEY REFERENCES turns(turn_id),
+     arm TEXT NOT NULL,
+     triggered INTEGER NOT NULL,
+     estimated_tokens INTEGER NOT NULL,
+     bytes_before INTEGER NOT NULL,
+     bytes_after INTEGER NOT NULL,
+     thinking_blocks_removed INTEGER NOT NULL,
+     tool_results_pruned INTEGER NOT NULL,
+     frontier INTEGER NOT NULL
+   )`,
   "CREATE INDEX IF NOT EXISTS idx_turns_requested_at ON turns(requested_at)",
   "CREATE INDEX IF NOT EXISTS idx_turns_prompt_version ON turns(prompt_version)",
   "CREATE INDEX IF NOT EXISTS idx_turns_model_served ON turns(model_served)",
@@ -214,6 +255,57 @@ const SQL_UPSERT_TELEMETRY = `INSERT INTO turn_telemetry
 
 const SQL_GET_TELEMETRY = `SELECT turn_id, thinking_tokens, effort, thinking_type, tool_use_count
   FROM turn_telemetry WHERE turn_id = ?`;
+
+/**
+ * One `turn_optimizer` row for a turn. Upserted (not plain INSERT) so a spool
+ * replay of the same batch is idempotent, mirroring the telemetry semantics.
+ */
+const SQL_UPSERT_OPTIMIZER = `INSERT INTO turn_optimizer
+  (turn_id, arm, triggered, estimated_tokens, bytes_before, bytes_after,
+   thinking_blocks_removed, tool_results_pruned, frontier)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  ON CONFLICT(turn_id) DO UPDATE SET
+    arm = excluded.arm,
+    triggered = excluded.triggered,
+    estimated_tokens = excluded.estimated_tokens,
+    bytes_before = excluded.bytes_before,
+    bytes_after = excluded.bytes_after,
+    thinking_blocks_removed = excluded.thinking_blocks_removed,
+    tool_results_pruned = excluded.tool_results_pruned,
+    frontier = excluded.frontier`;
+
+const SQL_GET_OPTIMIZER = `SELECT turn_id, arm, triggered, estimated_tokens, bytes_before,
+  bytes_after, thinking_blocks_removed, tool_results_pruned, frontier
+  FROM turn_optimizer WHERE turn_id = ?`;
+
+/**
+ * Token-optimizer A/B readout over the SAME UTC-day window as the day
+ * buckets: one row per arm over `turns` INNER JOIN `turn_optimizer`. Turns
+ * without an optimizer row (optimizer disabled, or captured before the table
+ * existed) are not part of the experiment and contribute nothing. `triggered`
+ * counts threshold firings; `pruned` the subset whose body actually shrank
+ * (`bytes_after < bytes_before`). The REAL provider-reported token and latency
+ * columns ride along so the arms compare like-for-like with the day buckets;
+ * `avgEstimatedTokens` is the A/B balance check (both arms should see
+ * request sizes of the same magnitude).
+ */
+const SQL_OPTIMIZER_ANALYTICS = `SELECT o.arm AS arm,
+    COUNT(*) AS requests,
+    COALESCE(SUM(o.triggered), 0) AS triggered,
+    COALESCE(SUM(CASE WHEN o.bytes_after < o.bytes_before THEN 1 ELSE 0 END), 0) AS pruned,
+    COALESCE(SUM(t.input_tokens), 0) AS inputTokens,
+    COALESCE(SUM(t.output_tokens), 0) AS outputTokens,
+    COALESCE(SUM(t.cache_read_tokens), 0) AS cacheReadTokens,
+    AVG(t.latency_ms) AS avgLatencyMs,
+    AVG(o.estimated_tokens) AS avgEstimatedTokens,
+    COALESCE(SUM(o.bytes_before), 0) AS bytesBefore,
+    COALESCE(SUM(o.bytes_after), 0) AS bytesAfter,
+    COALESCE(SUM(o.thinking_blocks_removed), 0) AS thinkingBlocksRemoved,
+    COALESCE(SUM(o.tool_results_pruned), 0) AS toolResultsPruned
+  FROM turns t JOIN turn_optimizer o ON o.turn_id = t.turn_id
+  WHERE t.requested_at >= ?
+  GROUP BY o.arm
+  ORDER BY o.arm ASC`;
 
 /**
  * Analytics aggregation: day × requested tier × provider over the last N UTC
@@ -480,6 +572,12 @@ export interface TurnRow {
    * transaction. Omitted/null = no telemetry row.
    */
   readonly telemetry?: TurnTelemetry | null;
+  /**
+   * Token-optimizer summary of the serving attempt, written to
+   * `turn_optimizer` in the same transaction. Omitted/null = no row (the
+   * optimizer was disabled, or this is a failure row).
+   */
+  readonly optimizer?: TurnOptimizerStats | null;
 }
 
 /**
@@ -608,6 +706,39 @@ interface TelemetryDbRow {
   tool_use_count: number | null;
 }
 
+interface OptimizerDbRow {
+  turn_id: number;
+  arm: string;
+  triggered: number;
+  estimated_tokens: number;
+  bytes_before: number;
+  bytes_after: number;
+  thinking_blocks_removed: number;
+  tool_results_pruned: number;
+  frontier: number;
+}
+
+/**
+ * `avgLatencyMs` is nullable (latency_ms may be NULL on every row of a group);
+ * `avgEstimatedTokens` never is — the column is NOT NULL and a group only
+ * exists with at least one row.
+ */
+interface OptimizerAnalyticsDbRow {
+  arm: string;
+  requests: number;
+  triggered: number;
+  pruned: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  avgLatencyMs: number | null;
+  avgEstimatedTokens: number;
+  bytesBefore: number;
+  bytesAfter: number;
+  thinkingBlocksRemoved: number;
+  toolResultsPruned: number;
+}
+
 interface AnalyticsDbRow {
   day: string;
   tier: string;
@@ -643,6 +774,15 @@ function asBodyState(v: unknown): BodyState | null {
 function asErrorClass(v: unknown): ErrorClass | null {
   if (typeof v !== "string") return null;
   return (ERROR_CLASSES as readonly string[]).includes(v) ? (v as ErrorClass) : null;
+}
+
+/**
+ * `turn_optimizer.arm` value crossing the SQLite boundary. The column is NOT
+ * NULL and only ever written as one of {@link TURN_OPTIMIZER_ARMS}; anything
+ * else reads back as the default `active` arm rather than a bogus label.
+ */
+function asOptimizerArm(v: unknown): TurnOptimizerArm {
+  return v === "control" ? "control" : "active";
 }
 
 /** Parse the `tool_calls` JSON column to a string array, or null when absent. */
@@ -963,11 +1103,7 @@ export class IndexDb {
    * while the writer commits.
    */
   analytics(days: number, now: Date = new Date()): AnalyticsRow[] {
-    const bounded = Number.isFinite(days) ? Math.min(90, Math.max(1, Math.floor(days))) : 7;
-    const nowMs = now.getTime();
-    const ref = Number.isFinite(nowMs) ? now : new Date();
-    const utcDayStart = Date.UTC(ref.getUTCFullYear(), ref.getUTCMonth(), ref.getUTCDate());
-    const cutoff = new Date(utcDayStart - (bounded - 1) * MS_PER_DAY).toISOString();
+    const cutoff = analyticsWindowStart(days, now);
     const rows = this.#prep(SQL_ANALYTICS).all(cutoff) as AnalyticsDbRow[];
     return rows.map((r) => ({
       day: r.day,
@@ -982,6 +1118,51 @@ export class IndexDb {
       avgLatencyMs: r.avgLatencyMs === null ? 0 : Math.round(r.avgLatencyMs),
       errors: r.errors,
     }));
+  }
+
+  /** Token-optimizer summary for one turn by `turn_id`, or null when none was recorded. */
+  getTurnOptimizer(turnId: number): TurnOptimizerRecord | null {
+    const row = this.#prep(SQL_GET_OPTIMIZER).get(turnId) as OptimizerDbRow | null;
+    if (!row) return null;
+    return {
+      turnId: row.turn_id,
+      arm: asOptimizerArm(row.arm),
+      triggered: row.triggered === 1,
+      estimatedTokens: row.estimated_tokens,
+      bytesBefore: row.bytes_before,
+      bytesAfter: row.bytes_after,
+      thinkingBlocksRemoved: row.thinking_blocks_removed,
+      toolResultsPruned: row.tool_results_pruned,
+      frontier: row.frontier,
+    };
+  }
+
+  /**
+   * Token-optimizer A/B readout over the SAME window as {@link analytics}
+   * (one row per arm present, `active` before `control`; empty when no turn
+   * in the window carries a `turn_optimizer` row — an optimizer-disabled
+   * deployment always reads `{ arms: [] }`). See SQL_OPTIMIZER_ANALYTICS for
+   * the column derivation. Read-only; safe on the reader connection.
+   */
+  optimizerAnalytics(days: number, now: Date = new Date()): OptimizerAnalytics {
+    const cutoff = analyticsWindowStart(days, now);
+    const rows = this.#prep(SQL_OPTIMIZER_ANALYTICS).all(cutoff) as OptimizerAnalyticsDbRow[];
+    const arms: OptimizerArmStats[] = rows.map((r) => ({
+      arm: asOptimizerArm(r.arm),
+      requests: r.requests,
+      triggered: r.triggered,
+      pruned: r.pruned,
+      inputTokens: r.inputTokens,
+      outputTokens: r.outputTokens,
+      cacheReadTokens: r.cacheReadTokens,
+      avgLatencyMs: r.avgLatencyMs === null ? 0 : Math.round(r.avgLatencyMs),
+      avgEstimatedTokens: Math.round(r.avgEstimatedTokens),
+      bytesBefore: r.bytesBefore,
+      bytesAfter: r.bytesAfter,
+      thinkingBlocksRemoved: r.thinkingBlocksRemoved,
+      toolResultsPruned: r.toolResultsPruned,
+    }));
+    return { arms };
   }
 
   /**
@@ -1330,6 +1511,22 @@ export class IndexDb {
           telemetry.effort ?? null,
           telemetry.thinkingType ?? null,
           telemetry.toolUseCount ?? null,
+        );
+      }
+      // Token-optimizer summary rides in the SAME transaction, keyed to the
+      // turn. Upserted so a spool replay replaces rather than duplicates.
+      const optimizer = row.optimizer;
+      if (turnId > 0 && optimizer != null) {
+        this.#prep(SQL_UPSERT_OPTIMIZER).run(
+          turnId,
+          optimizer.arm,
+          optimizer.triggered ? 1 : 0,
+          optimizer.estimatedTokens,
+          optimizer.bytesBefore,
+          optimizer.bytesAfter,
+          optimizer.thinkingBlocksRemoved,
+          optimizer.toolResultsPruned,
+          optimizer.frontier,
         );
       }
       const events = row.failoverEvents;

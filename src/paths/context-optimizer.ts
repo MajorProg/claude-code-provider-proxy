@@ -43,12 +43,25 @@
  *     never touched. A content that already starts with the exact placeholder
  *     marker grammar is left alone, so running the optimizer twice is a no-op.
  *
- * Size estimate: `ceil(utf8ByteLength(JSON.stringify(body)) / 4)` — the
- * standard ~4-bytes-per-token heuristic. It is deliberately cheap; it only
- * gates whether pruning runs, it is not a token count. The byte length is
- * computed AT MOST ONCE per pass: the caller may pass a precomputed byte length
- * (the server already measures the inbound body at the trust boundary), and it
- * is never serialized at all when the optimizer is disabled.
+ * Size estimate: the ONE shared ruler `estimateInputTokensFromBytes`
+ * (src/failover.ts) — `ceil(utf8ByteLength(JSON.stringify(body)) / 2) × 1.1`,
+ * calibrated at 2 bytes/token on production traffic (JSON/code/base64 measure
+ * ~1.85–2.2, so the old `bytes / 4` prose heuristic undercounted ~2.2x) with a
+ * 10% safety margin, so the threshold fires ~10% early in real tokens rather
+ * than after the window is at risk. It is deliberately cheap; it only gates
+ * whether pruning runs, it is not a token count. The byte length is computed
+ * AT MOST ONCE per pass: the caller may pass a precomputed byte length (the
+ * server already measures the inbound body at the trust boundary), and it is
+ * never serialized at all when the optimizer is disabled.
+ *
+ * A/B experiment arm (option `arm`, hashed per session by
+ * `selectOptimizerArm` in src/session-affinity.ts from
+ * `tokenOptimization.experimentActiveWeight` / `experimentControlWeight`):
+ * the `control` arm forwards the ORIGINAL body untouched — no pruning, no
+ * frontier write — but still reports the size estimate with `triggered:
+ * false`, so control turns are recorded for analysis exactly like active ones.
+ * The default arm (`active`, also what every session gets with no experiment
+ * or no session id) is the normal optimizer described above.
  *
  * The `maxOldToolResultChars` cap is in UTF-16 code units (JS string length);
  * placeholder slicing is surrogate-pair-safe so a multi-byte emoji is never
@@ -60,6 +73,8 @@
  */
 import { createHash } from "node:crypto";
 import type { TokenOptimizationConfig } from "../config.ts";
+import { estimateInputTokensFromBytes } from "../failover.ts";
+import type { TurnOptimizerArm, TurnOptimizerStats } from "../logging/log-types.ts";
 import { logger } from "../logging/logger.ts";
 import type { JsonObject } from "./relay.ts";
 
@@ -78,23 +93,12 @@ const PRUNED_MARKER_RE = /^\[ccpp-pruned \d+ bytes sha256:[0-9a-f]{8}\]/;
  *  blocks were all stripped (an empty content array would be invalid). */
 const THINKING_OMITTED_TEXT = "[reasoning omitted by ccpp token optimizer]";
 
-/** Summary of one optimizer pass. Counts are exact; byte sizes are JSON-utf8. */
-export interface ContextOptimizationStats {
-  /** True when the size estimate exceeded the threshold and pruning ran. */
-  readonly triggered: boolean;
-  /** Cheap size estimate of the inbound body (utf8 bytes / 4). */
-  readonly estimatedTokens: number;
-  /** `thinking`/`redacted_thinking` blocks removed. */
-  readonly thinkingBlocksRemoved: number;
-  /** `tool_result` blocks replaced by a placeholder. */
-  readonly toolResultsPruned: number;
-  /** JSON utf8 byte length before the pass. */
-  readonly bytesBefore: number;
-  /** JSON utf8 byte length after the pass (= `bytesBefore` when unchanged). */
-  readonly bytesAfter: number;
-  /** Compaction boundary (message index): messages strictly before it are old. */
-  readonly frontier: number;
-}
+/**
+ * Summary of one optimizer pass — the shape persisted per turn in
+ * `turn_optimizer` (counts are exact; byte sizes are JSON-utf8). Declared
+ * once in log-types.ts so the optimizer and the logging spine cannot drift.
+ */
+export type ContextOptimizationStats = TurnOptimizerStats;
 
 export interface ContextOptimizationResult {
   /** Transformed body, or the ORIGINAL object (same reference) when nothing changed. */
@@ -132,6 +136,13 @@ export interface ContextOptimizationOptions {
    * tool_result pruning still runs.
    */
   readonly stripThinking?: boolean;
+  /**
+   * A/B experiment arm for this request (see the module doc and
+   * `selectOptimizerArm`). Defaults to `"active"`; `"control"` returns the
+   * ORIGINAL body without pruning or touching the frontier store, reporting
+   * `triggered: false` plus the size estimate.
+   */
+  readonly arm?: TurnOptimizerArm;
   /** Metrics counter hook, invoked once when a pass actually pruned content. */
   readonly onPruned?: (stats: ContextOptimizationStats) => void;
 }
@@ -142,9 +153,9 @@ function jsonBytes(value: unknown): number {
   return encoder.encode(JSON.stringify(value)).byteLength;
 }
 
-/** Cheap request-size estimate: utf8 JSON bytes / 4 (see module doc). */
+/** Cheap request-size estimate — the shared calibrated ruler (see module doc). */
 export function estimateTokens(body: JsonObject): number {
-  return Math.ceil(jsonBytes(body) / 4);
+  return estimateInputTokensFromBytes(jsonBytes(body));
 }
 
 /** sha256 hex prefix (8 chars) of a string's utf8 bytes. */
@@ -233,10 +244,16 @@ function pruneToolResultContent(content: unknown, maxChars: number): unknown {
   return content;
 }
 
-function disabledStats(bytesBefore: number): ContextOptimizationStats {
+/**
+ * Stats of a pass that did NOT prune: disabled, below the threshold, or the
+ * control arm. The estimate is still reported from the (precomputed) byte
+ * length so a control row shows how close the turn came to the threshold.
+ */
+function untriggeredStats(bytesBefore: number, arm: TurnOptimizerArm): ContextOptimizationStats {
   return {
+    arm,
     triggered: false,
-    estimatedTokens: bytesBefore === 0 ? 0 : Math.ceil(bytesBefore / 4),
+    estimatedTokens: estimateInputTokensFromBytes(bytesBefore),
     thinkingBlocksRemoved: 0,
     toolResultsPruned: 0,
     bytesBefore,
@@ -288,7 +305,7 @@ function resolveFrontier(
     // frontier once the remaining tail alone re-triggers the threshold — minor
     // growth keeps the compacted prefix byte-stable.
     const tailBytes = jsonBytes({ ...body, messages: messages.slice(stored) });
-    if (Math.ceil(tailBytes / 4) > compactAboveTokens) {
+    if (estimateInputTokensFromBytes(tailBytes) > compactAboveTokens) {
       store.set(sessionId, natural);
       return natural;
     }
@@ -309,20 +326,25 @@ export function optimizeContext(
 ): ContextOptimizationResult {
   // Disabled: return the ORIGINAL reference without ever serializing the body.
   if (config === undefined || !config.enabled) {
-    return { body, stats: disabledStats(options.bytes ?? 0) };
+    return { body, stats: untriggeredStats(options.bytes ?? 0, "active") };
   }
 
   const bytesBefore = options.bytes ?? jsonBytes(body);
-  const estimatedTokens = bytesBefore === 0 ? 0 : Math.ceil(bytesBefore / 4);
+  const estimatedTokens = estimateInputTokensFromBytes(bytesBefore);
+  // Control arm: forward the ORIGINAL body — no pruning, no frontier write —
+  // but keep the size estimate so the per-turn row is still informative.
+  if (options.arm === "control") {
+    return { body, stats: untriggeredStats(bytesBefore, "control") };
+  }
   if (estimatedTokens <= config.compactAboveTokens) {
-    return { body, stats: disabledStats(bytesBefore) };
+    return { body, stats: untriggeredStats(bytesBefore, "active") };
   }
 
   const messages = body.messages;
   if (!Array.isArray(messages) || messages.length === 0) {
     return {
       body,
-      stats: { ...disabledStats(bytesBefore), triggered: true },
+      stats: { ...untriggeredStats(bytesBefore, "active"), triggered: true },
     };
   }
 
@@ -383,13 +405,14 @@ export function optimizeContext(
   if (!changed) {
     return {
       body,
-      stats: { ...disabledStats(bytesBefore), triggered: true, frontier },
+      stats: { ...untriggeredStats(bytesBefore, "active"), triggered: true, frontier },
     };
   }
 
   const nextBody = { ...body, messages: outbound };
   const bytesAfter = jsonBytes(nextBody);
   const stats: ContextOptimizationStats = {
+    arm: "active",
     triggered: true,
     estimatedTokens,
     thinkingBlocksRemoved,

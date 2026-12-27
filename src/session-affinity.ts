@@ -1,8 +1,9 @@
 import { createHmac, randomBytes } from "node:crypto";
+import type { TurnOptimizerArm } from "./logging/log-types.ts";
 
 /**
  * Session-sticky candidate affinity + deterministic experiment arms for
- * virtual tiers (docs/VIRTUAL_MODELS.md).
+ * virtual tiers (docs/VIRTUAL_MODELS.md) and for the token optimizer.
  *
  * Why sticky matters: a mid-session provider/model switch loses the upstream
  * prompt-cache prefix (the new provider/model must re-ingest the whole
@@ -21,6 +22,12 @@ import { createHmac, randomBytes } from "node:crypto";
  * arm without knowing the secret. The arm is ordered first; failover still
  * spans every candidate behind it.
  *
+ * Token-optimizer A/B arm: `tokenOptimization.experimentActiveWeight` /
+ * `experimentControlWeight` reuse the SAME keyed bucket over the scope string
+ * `"token-optimizer"` ({@link selectOptimizerArm}) — a different hash input
+ * from any tier name, the same salt and the same guarantees. `active` runs
+ * the optimizer; `control` forwards the original body and only records.
+ *
  * Keying: the HMAC key is a per-process random salt unless the operator sets
  * `CCPP_EXPERIMENT_ARM_SALT` (a high-entropy value shared by every proxy
  * instance). Without that env var the arm assignment is deterministic per
@@ -30,8 +37,8 @@ import { createHmac, randomBytes } from "node:crypto";
  * same arm on every instance.
  *
  * Both mechanisms are inert without a session id (the
- * `x-claude-code-session-id` header): no header → configured order, exactly
- * as before.
+ * `x-claude-code-session-id` header): no header → configured order / the
+ * active optimizer arm, exactly as before.
  */
 /** Default cap on remembered (sessionId, tier) pins (LRU-evicted beyond this). */
 export const SESSION_AFFINITY_MAX_ENTRIES = 1000;
@@ -179,4 +186,43 @@ export function selectExperimentArm(
     remaining -= w;
   }
   return chosen;
+}
+
+/**
+ * Hash scope for the token-optimizer A/B arm. Fed to the keyed bucket in place
+ * of a tier name (`"token-optimizer\0sessionId"`), so an optimizer arm can
+ * never share a bucket input with a virtual-tier experiment — the two hash
+ * different strings under the same salt.
+ */
+export const OPTIMIZER_ARM_SCOPE = "token-optimizer";
+
+/** The two arm names, in weight-walk order (active first, control second). */
+const OPTIMIZER_ARMS: readonly string[] = ["active", "control"];
+
+/**
+ * Deterministically pick the token-optimizer arm for a session from the
+ * configured `experimentActiveWeight` / `experimentControlWeight`
+ * (non-negative integers; absent = 0): the same keyed HMAC bucket as the
+ * tier experiments, taken modulo the two weights. `"active"` whenever no
+ * control can be drawn — no session id (the chat page, header-less clients),
+ * no experiment (both weights 0/absent), or a zero control weight;
+ * `"control"` only in proportion to its weight. Stable for a given salt
+ * (per-process unless `CCPP_EXPERIMENT_ARM_SALT` is set) and unpredictable to
+ * the client, exactly like the tier arms.
+ */
+export function selectOptimizerArm(
+  sessionId: string | undefined,
+  activeWeight: number,
+  controlWeight: number,
+  salt: string = PROCESS_EXPERIMENT_ARM_SALT,
+): TurnOptimizerArm {
+  if (sessionId === undefined || sessionId === "") return "active";
+  const chosen = selectExperimentArm(
+    OPTIMIZER_ARM_SCOPE,
+    sessionId,
+    OPTIMIZER_ARMS,
+    { active: activeWeight, control: controlWeight },
+    salt,
+  );
+  return chosen === "control" ? "control" : "active";
 }

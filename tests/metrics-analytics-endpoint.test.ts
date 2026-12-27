@@ -172,6 +172,7 @@ describe("GET /api/logs/analytics", () => {
     const body = (await res.json()) as {
       days: number;
       data: Array<Record<string, unknown>>;
+      optimizer: { arms: unknown[] };
     };
     expect(body.days).toBe(7);
     expect(body.data).toHaveLength(1);
@@ -188,6 +189,73 @@ describe("GET /api/logs/analytics", () => {
       errors: 0,
     });
     expect(typeof body.data[0]?.day).toBe("string");
+    // Additive member: the turns above carry no optimizer row (optimizer
+    // disabled), so the A/B readout is present but empty — never a 404/500.
+    expect(body.optimizer).toEqual({ arms: [] });
+  });
+
+  test("optimizer member: per-arm A/B readout over turns written by the real writer", async () => {
+    const active = {
+      arm: "active" as const,
+      triggered: true,
+      estimatedTokens: 160_000,
+      bytesBefore: 300_000,
+      bytesAfter: 240_000,
+      thinkingBlocksRemoved: 2,
+      toolResultsPruned: 1,
+      frontier: 5,
+    };
+    const control = {
+      arm: "control" as const,
+      triggered: false,
+      estimatedTokens: 160_000,
+      bytesBefore: 300_000,
+      bytesAfter: 300_000,
+      thinkingBlocksRemoved: 0,
+      toolResultsPruned: 0,
+      frontier: 0,
+    };
+    await store.recordTurn(turn("sess-a", 1, { optimizer: active }));
+    await store.recordTurn(turn("sess-b", 1, { optimizer: control }));
+    await store.recordTurn(turn("sess-c", 1, { optimizer: control, cacheReadTokens: 0 }));
+    await store.flush();
+    const res = await handler()(req("/api/logs/analytics?days=7", true));
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      optimizer: { arms: Array<Record<string, unknown>> };
+    };
+    expect(body.optimizer.arms).toEqual([
+      {
+        arm: "active",
+        requests: 1,
+        triggered: 1,
+        pruned: 1,
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 2,
+        avgLatencyMs: 100,
+        avgEstimatedTokens: 160_000,
+        bytesBefore: 300_000,
+        bytesAfter: 240_000,
+        thinkingBlocksRemoved: 2,
+        toolResultsPruned: 1,
+      },
+      {
+        arm: "control",
+        requests: 2,
+        triggered: 0,
+        pruned: 0,
+        inputTokens: 20,
+        outputTokens: 10,
+        cacheReadTokens: 2,
+        avgLatencyMs: 100,
+        avgEstimatedTokens: 160_000,
+        bytesBefore: 600_000,
+        bytesAfter: 600_000,
+        thinkingBlocksRemoved: 0,
+        toolResultsPruned: 0,
+      },
+    ]);
   });
 
   test("days defaults to 7 and clamps to 1..90", async () => {

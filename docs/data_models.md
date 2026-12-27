@@ -242,7 +242,8 @@ interface SystemPromptMeta {
 System prompts are stored once per unique content hash under `<dir>/<systemDir>/`;
 turn bodies are stored per session under `<dir>/<sessionDir>/<session-id>/` and
 indexed in `<dir>/index.db` (SQLite; `turn_telemetry` stores extended token /
-effort / thinking metrics; prompt-version tables hold the deduped prompt
+effort / thinking metrics; `turn_optimizer` stores the per-turn token-optimizer
+arm/triggered/byte/block summary; prompt-version tables hold the deduped prompt
 library). `TurnUsage` is the two-field token accounting
 (`inputTokens`/`outputTokens`) embedded in each `TurnRecord`; `SystemPromptMeta`
 is the metadata returned by the log-viewer list API, while the on-disk

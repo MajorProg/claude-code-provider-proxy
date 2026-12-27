@@ -169,6 +169,18 @@ applied) always remains behind the preferred candidate.
   candidate naturally. Unknown tiers/candidates and negative/non-integer
   weights are dropped at load with a warning (`droppedExperimentWarnings`);
   structural type errors fail fast.
+- **Token-optimizer A/B arm** (`tokenOptimization.experimentActiveWeight` /
+  `experimentControlWeight`, opt-in, only meaningful while the optimizer is
+  enabled): the arm for `("token-optimizer", sessionId)` is the SAME keyed
+  HMAC bucket (`selectOptimizerArm` in src/session-affinity.ts) over the two
+  non-negative integer weights — a different hash input from any tier name,
+  the same salt/keying, the same determinism guarantees. `active` runs the
+  optimizer; `control` forwards the ORIGINAL body (no pruning, no frontier
+  write) and still records `triggered: false` plus the size estimate. Both
+  absent = no experiment (every session active); no session id = active; a
+  zero weight never arms; all-zero weights warn at load and fall back to
+  active; set-while-disabled warns at load. Results land in the
+  `turn_optimizer` table and the `/api/logs/analytics` `optimizer` member.
 
 ### Context-window guard (implemented)
 
@@ -177,10 +189,14 @@ providers only, validated RegExp + positive tokens). At route time the
 smallest matching `tokens` rides on the `RouteTarget`
 (`contextWindowTokens`); the failover engine skips a candidate whose window
 is smaller than the request's estimated input size —
-`ceil(inbound JSON bytes / 4) × 1.1` (`estimateInputTokensFromBytes`), a
-deliberately conservative heuristic (it counts JSON scaffolding, tool
-schemas and base64 payloads as text and ignores output reservation — set
-rule tokens with headroom). When NO candidate fits, the request answers
+`ceil(inbound JSON bytes / 2) × 1.1` (`estimateInputTokensFromBytes`), the
+ONE shared calibrated estimate: 2 bytes/token measured on production
+JSON/code/base64 traffic (the old `bytes/4` prose heuristic undercounted
+~2.2x) plus a 10% safety margin, deliberately conservative (it counts JSON
+scaffolding, tool schemas and base64 payloads as text and ignores output
+reservation — set rule tokens with headroom). The same ruler drives the
+token-optimizer threshold, so "fits the window" and "over the compaction
+threshold" are one measurement. When NO candidate fits, the request answers
 **413 `request_too_large`** naming the estimate instead of burning a billed
 generation the upstream would reject.
 
