@@ -65,7 +65,13 @@ services:
       # and the cooldown/quota state file (survives restarts).
       - ./logs:/app/logs
     healthcheck:
-      test: ["CMD", "bun", "-e", "await fetch('http://127.0.0.1:8787/api/hello',{method:'HEAD'})"]
+      # Healthy only when the probe returns 2xx (HEAD /api/hello -> 204) — a
+      # 500/503/404 listener must not be considered healthy.
+      test:
+        - "CMD"
+        - "bun"
+        - "-e"
+        - "const r = await fetch('http://127.0.0.1:8787/api/hello',{method:'HEAD'}); process.exit(r.ok ? 0 : 1)"
       interval: 30s
       timeout: 5s
       retries: 3

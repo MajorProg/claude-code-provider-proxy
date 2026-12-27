@@ -14,8 +14,9 @@
     "test:coverage": "bun run scripts/coverage-gate.ts",
     "test:live": "RUN_LIVE=1 bun test",
     "test:capture": "bun run scripts/capture-fixtures.ts",
-    "lint": "biome check src",
-    "format": "biome check --write src tests"
+    "lint": "biome check src scripts",
+    "format": "biome check --write src tests scripts",
+    "format:check": "biome check src tests scripts"
   },
   "dependencies": {
     "aws4fetch": "1.0.20"

@@ -149,6 +149,14 @@ classDiagram
         +providers
         +LoggingConfig logging
         +ChatPageConfig chatPage
+        +LimitsConfig limits
+        +TokenOptimizationConfig tokenOptimization?
+        +Record~tier,string[]~ virtualModels?
+        +Record~tier,Record~candidate,number~~ experiments?
+        +boolean stickySessions
+        +number maxFailoverAttempts
+        +boolean servingChangePing
+        +string[] loadWarnings
     }
     class BedrockProviderConfig {
         +"bedrock" type
@@ -157,28 +165,45 @@ classDiagram
     }
     class ExternalProviderConfig {
         +"anthropic"|"openai" type
-        +string credential
+        +string credential?
+        +CredentialPoolEntry[] credentials?
         +"x-api-key"|"bearer" auth
-        +string baseUrl
+        +string baseUrl?
         +string hostTemplate?
         +string basePath?
         +string workspaceId?
         +string region?
         +boolean countTokens
         +string modelsUrl
+        +string? accountScoped? / passthroughOutputConfig? / mapThinkingDisabledToLow?
+        +ContextWindowRule[]? contextWindows?
+        +ZaiWireConfig? zaiWire?
     }
     ProxyConfig --> BedrockProviderConfig
     ProxyConfig --> ExternalProviderConfig : external[key]
 ```
 
 - `RegionKey = "us" | "eu"`; `ProfilePreference = "global" | "regional" | "auto"`.
-- `providers.bedrock` is required; `providers.external` is a keyed map of
-  `ExternalProviderConfig`.
+- `providers.bedrock` is **optional**: absent / empty-or-placeholder credential /
+  `dev` without AWS env creds disables Bedrock (external providers only).
+  Providers with an empty env-ref credential are skipped with an
+  `inactiveReason`; a bare unset `${VAR}` records a `loadWarning`.
+  `providers.external` is a keyed map of `ExternalProviderConfig`; a flat
+  `credential` normalizes to a one-entry `credentials` pool.
 - `claudeFallbackToMantle` (default `false`) is an opt-in **route-time** fallback
   for a Claude model with no resolvable Converse route (absent from the converse
   catalog, or no inference profile and no on-demand support): when on, it is
   routed over Mantle's native Anthropic passthrough (Path P) instead of a `404`.
   It is not a retry after a runtime rejection.
+- `virtualModels` maps tier names to ordered canonical-id candidates;
+  `experiments` maps tier → candidate → positive integer weight (keyed-HMAC arm
+  selection); `stickySessions` (default true) pins a session to its last served
+  candidate; `maxFailoverAttempts` (default 8, 1..16) caps attempt plans.
+- `logging` is off by default in code and in the shipped example; when enabled,
+  `logging.capture` independently gates `systemPrompts` (default on) and
+  `chatTurns` (default off), plus compression/retention/byte budgets/timeout.
+- `tokenOptimization` (optional, default off) controls threshold-triggered
+  context pruning; `limits` caps inbound message/content/tool counts.
 - `externalProviderOrigin(p)` computes the effective origin from `hostTemplate`
   (with `{workspaceId}`/`{region}` substitution) when present, else `baseUrl`.
 
@@ -186,13 +211,15 @@ classDiagram
 
 ## Logging records
 
-Defined in `src/logging/log-store.ts`. Only written when logging is enabled.
+Defined in `src/logging/log-types.ts` (re-exported via `log-store.ts`). Only
+written when logging is enabled.
 
 ```ts
 interface TurnRecord {
   sessionId: string;
   canonicalModel: string;
   invocationModel: string;
+  modelServed?: string;        // real served canonical id (per-provider reporting)
   backend: string;
   translationPath: string;
   streamed: boolean;
@@ -203,6 +230,8 @@ interface TurnRecord {
   usage: TurnUsage;            // { inputTokens, outputTokens }
   requestedAt: string;
   respondedAt: string;
+  servingKeyLabel?: string;    // key LABEL only, never the value
+  // body state / bodyFile / toolCalls / telemetry / ... (see log-types.ts)
 }
 
 interface SystemPromptMeta {
@@ -211,30 +240,40 @@ interface SystemPromptMeta {
 ```
 
 System prompts are stored once per unique content hash under `<dir>/<systemDir>/`;
-turns are stored per session under `<dir>/<sessionDir>/<session-id>/`. `TurnUsage`
-is the two-field token accounting (`inputTokens`/`outputTokens`) embedded in each
-`TurnRecord`; `SystemPromptMeta` is the metadata returned by the log-viewer list
-API, while the on-disk system-prompt file additionally carries the full `system`
-content.
+turn bodies are stored per session under `<dir>/<sessionDir>/<session-id>/` and
+indexed in `<dir>/index.db` (SQLite; `turn_telemetry` stores extended token /
+effort / thinking metrics; prompt-version tables hold the deduped prompt
+library). `TurnUsage` is the two-field token accounting
+(`inputTokens`/`outputTokens`) embedded in each `TurnRecord`; `SystemPromptMeta`
+is the metadata returned by the log-viewer list API, while the on-disk
+system-prompt file additionally carries the full `system` content.
 
 ---
 
 ## Captured-fixture data model
 
 `tests/fixtures/*` are **real upstream responses** captured once from live
-provider endpoints (by `scripts/capture-fixtures.ts`), not hand-authored or
-fabricated payloads. They are the pre-translation bodies exactly as the upstream
-returned them, replayed through a `globalThis.fetch` mock so the real
-translation/streaming/relay code runs against authentic provider data with no
-network and no cost. Three on-disk encodings model the three upstream wire forms:
+provider endpoints (by `scripts/capture-fixtures.ts`, or by minimal live probes
+for error bodies), not hand-authored or fabricated payloads. They are the
+pre-translation bodies exactly as the upstream returned them, replayed through a
+`globalThis.fetch` mock so the real translation/streaming/relay code runs
+against authentic provider data with no network and no cost. Three on-disk
+encodings model the three upstream wire forms:
 
 | Extension | Wire form | Example fixtures |
 |---|---|---|
-| `.json` | Non-streaming JSON body | `converse-text.json`, `openai-tool.json`, `anthropic-text.json`, `anthropic-count.json` |
-| `.sse` | Text SSE stream (`data:` lines) | `openai-stream.sse`, `anthropic-stream.sse` |
+| `.json` | Non-streaming JSON body / error body | `converse-text.json`, `converse-tool.json`, `openai-text.json`, `openai-tool.json`, `openai-reasoning-text.json`, `anthropic-text.json`, `anthropic-count.json`, `meta-messages.json`, `meta-error-effort-400.json`, `meta-error-thinking-disabled-400.json`, `zai-error-401.json`, `zai-error-400-unknown-model.json`, `zai-error-400-bad-body.json` |
+| `.sse` | Text SSE stream (`data:` lines) | `openai-stream.sse`, `openai-reasoning-stream.sse`, `anthropic-stream.sse` |
 | `.b64` | Base64-encoded binary `vnd.amazon.eventstream` | `converse-stream.b64` |
 
-Fixtures are model output only (no secrets) and are safe to commit. Re-capture
-them when a provider's upstream contract changes. See
-[`workflows.md`](workflows.md#12-testing-lanes) for the two test lanes and the
-capture step.
+Fixtures are model output / provider error bodies only (no secrets) and are safe
+to commit. `openai-*` fixtures come from the deterministic Bedrock Mantle
+reasoning model (`moonshotai.kimi-k2-thinking`, overridable via
+`CAPTURE_MANTLE_MODEL`/`CAPTURE_REASONING_MODEL`); Meta fixtures are captured
+with `CAPTURE_META_ONLY=1`; z.ai error bodies with `CAPTURE_ZAI_ERRORS_ONLY=1`.
+z.ai quota/Fair-Usage/conversion-bug/context-length codes (1310/1313/1210/1261)
+cannot be triggered on demand without exhausting quota or a >context request, so
+failover classifier tests use their documented wording (marked inline) rather
+than invented payloads. Re-capture fixtures when a provider's upstream contract
+changes. See [`workflows.md`](workflows.md#12-testing-lanes) for the two test
+lanes and the capture step.

@@ -60,8 +60,18 @@ function ctx(): CaptureContext {
   };
 }
 
-/** Wait for the detached capture task to flush. */
-const flush = () => new Promise((r) => setTimeout(r, 50));
+/** Poll (bounded) until the detached capture task has recorded `count` turns. */
+async function waitForTurns(rec: Recorded, count = 1, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (rec.turns.length < count && Date.now() - start < timeoutMs) {
+    await new Promise((r) => setTimeout(r, 2));
+  }
+}
+
+/** Yield a few bounded ticks for a no-record path to settle. */
+async function settle(): Promise<void> {
+  for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 1));
+}
 
 function sseResponse(bytes: Uint8Array, chunks = 3): Response {
   return new Response(streamOf(bytes, chunks), {
@@ -79,7 +89,7 @@ describe("captureTurn (streaming)", () => {
     const clientText = await out.text();
     expect(clientText).toContain("event: message_start");
 
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns).toHaveLength(1);
     const turn = rec.turns[0];
     expect(turn?.streamed).toBe(true);
@@ -125,7 +135,7 @@ describe("captureTurn (streaming)", () => {
     const resp = sseResponse(bytes);
     const out = captureTurn(store, ctx(), resp);
     expect(out).toBe(resp);
-    await flush();
+    await settle();
     expect(rec.turns).toHaveLength(0);
   });
 
@@ -172,7 +182,7 @@ describe("captureTurn (non-streaming)", () => {
     // Original response body is still readable by the client.
     const json = (await out.json()) as Record<string, unknown>;
     expect(json.type).toBe("message");
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns).toHaveLength(1);
     expect(rec.turns[0]?.streamed).toBe(false);
   });
@@ -182,7 +192,7 @@ describe("captureTurn (non-streaming)", () => {
     const resp = new Response("nope", { status: 500 });
     const out = captureTurn(store, ctx(), resp);
     expect(out).toBe(resp);
-    await flush();
+    await settle();
     expect(rec.turns).toHaveLength(0);
   });
 
@@ -205,7 +215,7 @@ describe("captureTurn (non-streaming)", () => {
       });
       const out = captureTurn(store, ctx(), resp);
       await out.text();
-      await flush();
+      await waitForTurns(rec);
       // The turn was still recorded; the metrics failure was swallowed.
       expect(rec.turns).toHaveLength(1);
     } finally {
@@ -222,7 +232,7 @@ describe("captureTurn servingKeyLabel (docs/VIRTUAL_MODELS.md cost attribution)"
     const labeled: CaptureContext = { ...ctx(), servingKeyLabel: "primary" };
     const out = captureTurn(store, labeled, sseResponse(bytes()));
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns[0]?.servingKeyLabel).toBe("primary");
   });
 
@@ -239,7 +249,7 @@ describe("captureTurn servingKeyLabel (docs/VIRTUAL_MODELS.md cost attribution)"
     });
     const out = captureTurn(store, { ...ctx(), servingKeyLabel: "secondary" }, resp);
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns[0]?.servingKeyLabel).toBe("secondary");
   });
 
@@ -247,7 +257,7 @@ describe("captureTurn servingKeyLabel (docs/VIRTUAL_MODELS.md cost attribution)"
     const { store, rec } = stubStore();
     const out = captureTurn(store, ctx(), sseResponse(bytes()));
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect("servingKeyLabel" in (rec.turns[0] ?? {})).toBe(false);
   });
 });
@@ -260,7 +270,7 @@ describe("captureTurn modelServed (canonical served id for per-provider reportin
     const { store, rec } = stubStore();
     const out = captureTurn(store, { ...ctx(), modelServed: SERVED }, sseResponse(bytes()));
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns[0]?.modelServed).toBe(SERVED);
   });
 
@@ -277,7 +287,7 @@ describe("captureTurn modelServed (canonical served id for per-provider reportin
     });
     const out = captureTurn(store, { ...ctx(), modelServed: SERVED }, resp);
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect(rec.turns[0]?.modelServed).toBe(SERVED);
   });
 
@@ -285,7 +295,7 @@ describe("captureTurn modelServed (canonical served id for per-provider reportin
     const { store, rec } = stubStore();
     const out = captureTurn(store, ctx(), sseResponse(bytes()));
     await out.text();
-    await flush();
+    await waitForTurns(rec);
     expect("modelServed" in (rec.turns[0] ?? {})).toBe(false);
   });
 });
@@ -306,7 +316,7 @@ describe("captureTurn with chat-turn capture off (prompt library only)", () => {
     // No tee at all: the caller gets the SAME Response back.
     expect(out).toBe(resp);
     expect(rec.promptSurfaces.map((s) => s.hash)).toEqual([surface.hash]);
-    await flush();
+    await settle();
     expect(rec.turns).toEqual([]);
     expect(rec.systemHashes).toBe(0);
   });
@@ -325,9 +335,9 @@ describe("captureTurn with chat-turn capture off (prompt library only)", () => {
 
     const out = captureTurn(store, { ...ctx(), promptSurface: surface }, resp);
     expect(out).toBe(resp);
-    await flush();
+    expect(rec.promptSurfaces.map((s) => s.hash)).toEqual([surface.hash]);
+    await settle();
     expect(rec.turns).toEqual([]);
-    expect(rec.promptSurfaces).toHaveLength(1);
   });
 
   test("a FAILED response still records the prompt surface (it was used)", () => {
@@ -353,7 +363,7 @@ describe("captureTurn with chat-turn capture off (prompt library only)", () => {
     const { store, rec } = stubStore(true, false);
     const out = captureTurn(store, ctx(), sseResponse(new TextEncoder().encode("")));
     await out.text();
-    await flush();
+    await settle();
     expect(rec.promptSurfaces).toEqual([]);
   });
 });

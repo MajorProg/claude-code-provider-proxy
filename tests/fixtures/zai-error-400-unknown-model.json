@@ -1,0 +1,9 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "code": "1211",
+    "message": "[1211][Unknown Model, please check the model code.][202612272140354c9c07e76423427d]"
+  },
+  "request_id": "202612272140354c9c07e76423427d"
+}

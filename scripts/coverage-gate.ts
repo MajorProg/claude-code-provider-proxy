@@ -15,7 +15,13 @@
  *      which is exactly how `src/logging/writer-worker.ts` once sat unmeasured
  *      while the report still looked complete. A file missing from the report
  *      is a FAILURE, not a pass.
- *   5. Prints a per-file table of anything below 100% or missing, and exits
+ *   5. Asserts the ALLOWLIST has not gone stale (`evaluateAllowlist`): every
+ *      allowlisted line must still be reported COVERED=0, and a `funcs`
+ *      allowance must not exceed the file's actual uncovered function count.
+ *      Without this check a mask for a line that has since gained coverage —
+ *      or a line that drifted to an unrelated statement — would silently hide
+ *      a future regression. Stale entries FAIL the gate.
+ *   6. Prints a per-file table of anything below 100% or missing, and exits
  *      non-zero (via `process.exitCode`, so buffered output still flushes).
  *
  * The ALLOWLIST below is the only way a line may be excluded, and it is a
@@ -25,7 +31,7 @@
  *
  * Passing `--all` prints the full per-file table (not just failures).
  */
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 
@@ -38,7 +44,7 @@ const SRC_DIR = join(ROOT, "src");
  *  function owns no executable line of its own (an empty callback, an entrypoint
  *  body), so a line-scoped entry cannot name it (lcov reports function COUNTS,
  *  not which line each lives on). */
-interface AllowEntry {
+export interface AllowEntry {
   readonly file: string;
   readonly lines?: string;
   readonly funcs?: number;
@@ -53,31 +59,31 @@ interface AllowEntry {
 const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/http/zip.ts",
-    lines: "109,118",
+    lines: "109",
     reason:
-      "Two ZIP v2.0 size guards, kept as defense-in-depth before a corrupt header could " +
-      "reach an archive. Line 109 rejects a single entry > 4GiB (which would overflow the " +
-      "uint32 size fields) with a message that NAMES the offending entry — kept because it " +
-      "is reachable and reports more usefully than the generic cap below, but exercising it " +
-      "needs a multi-GiB in-memory buffer. Line 118 is the 512MiB total-bytes cap, which " +
-      "likewise needs an impractically large allocation to trip. Neither is a behaviour a " +
-      "hermetic test should allocate for, so both are allowlisted rather than driven. (The " +
+      "The ZIP v2.0 single-entry > 4GiB guard, kept as defense-in-depth before a corrupt " +
+      "header could reach an archive. It rejects an entry that would overflow the uint32 " +
+      "size fields with a message that NAMES the offending entry — kept because it is " +
+      "reachable and reports more usefully than the generic cap below, but exercising it " +
+      "needs a multi-GiB in-memory buffer, which no hermetic test should allocate. (The " +
       "former `offset > 4GiB` guard was DELETED as provably unreachable: while " +
       "ZIP_TOTAL_BYTES_LIMIT stays below ZIP_MAX_UINT32 the total cap already bounds the " +
-      "local-header offset, so a separate 4GiB offset check can never fire.)",
+      "local-header offset, so a separate 4GiB offset check can never fire. The 512MiB " +
+      "total-bytes cap is now exercised directly by the ZIP tests.)",
   },
   {
     file: "src/cli/claude.ts",
-    lines: "183,235",
+    lines: "245,316",
     reason:
-      "Best-effort chmodSync(0o600) calls on freshly written files — POSIX chmod on a file the " +
-      "process just created cannot fail in a hermetic test, and the catch exists only for " +
-      "non-POSIX filesystems where permissions are unsupported. The write itself is covered; " +
-      "the swallowed error arm is an OS-portability guard, not testable behaviour.",
+      "Two best-effort chmodSync(0o600) calls — one on the settings backup (backupClaudeSettings) " +
+      "and one on the freshly written temp settings file (writeClaudeSettings). POSIX chmod on " +
+      "a file the process just created cannot fail in a hermetic test, and the catch exists " +
+      "only for non-POSIX filesystems where permissions are unsupported. The writes themselves " +
+      "are covered; each swallowed error arm is an OS-portability guard, not testable behaviour.",
   },
   {
     file: "src/cli/env.ts",
-    lines: "92",
+    lines: "180",
     reason:
       "Best-effort chmodSync(0o600) on the freshly written .env temp file — POSIX chmod on an " +
       "owned temp file cannot fail hermetically; the catch exists only for non-POSIX " +
@@ -85,7 +91,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/index.ts",
-    lines: "1012",
+    lines: "1285",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +
@@ -127,18 +133,6 @@ const ALLOWLIST: readonly AllowEntry[] = [
       "reloadRuntime(), and the boot guard's .catch arrow — all inside this line range.",
   },
   {
-    file: "src/failover.ts",
-    lines: "627-630",
-    reason:
-      "executeWithFailover's fallback ProviderDisabledError after route() succeeds with an " +
-      "empty attempt plan. Unreachable BY CONSTRUCTION: buildAttempts only returns an empty " +
-      "plan when (a) every pool entry of a target was skipped as cooled — which also fills " +
-      "cooledProviders and takes the ProviderCooldownError branch above — or (b) the virtual " +
-      "tier produced zero routable targets, in which case the route() call on line 623 itself " +
-      "throws ModelNotFoundError before this throw. Kept as an actionable-404 safety net for " +
-      "a future change to buildAttempts.",
-  },
-  {
     file: "src/paths/converse.ts",
     lines: "111,114",
     reason:
@@ -157,56 +151,30 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/logging/index-db.ts",
-    lines: "985-986,1187",
+    lines: "1206-1207",
     reason:
-      "Two defensive SQLite failure guards. Lines 985-986 catch a throw from " +
-      "Statement.finalize() during IndexDb.close(): clean cached statements on a live handle " +
-      "finalize without throwing, and close() is idempotent (#closed), so reaching it needs a " +
-      "corrupted native sqlite handle rather than any public-API input. Line 1187 catches a " +
-      "ROLLBACK failure inside the transaction catch after the original error already occurred " +
-      "— a double-failure guard whose original error is rethrown; triggering it hermetically " +
-      "would require fault-injecting the class's #private statement cache. Both keep " +
-      "logging best-effort rather than crashing the process.",
-  },
-  {
-    file: "src/logging/writer.ts",
-    lines: "1025",
-    reason:
-      "WorkerWriter #request's not-ready error response. Every public caller (flush, " +
-      "pruneBodies, close) checks #ready and #worker before requesting a control round-trip, " +
-      "and JavaScript is single-threaded so no worker event can flip readiness between the " +
-      "check and #request. It is a defensive return for a future caller that omits the guard.",
-  },
-  {
-    file: "src/logging/writer-worker.ts",
-    lines: "107",
-    reason:
-      'The closing brace of the `case "close"` block in the worker\'s message switch. Its ' +
-      "body (lines 105-106) DOES execute yet bun's lcov " +
-      "reports the trailing brace 0 — a bun line-attribution artifact, not uncovered code.",
+      "Statement.finalize() failure guard in IndexDb.close(): clean cached statements on a " +
+      "live handle finalize without throwing, and close() is idempotent (#closed), so the " +
+      "catch needs a corrupted native sqlite handle rather than any public-API input. It " +
+      "keeps logging best-effort rather than crashing the process. (The former ROLLBACK " +
+      "double-failure guard is now covered by the replay tests, so its entry was removed.)",
   },
   {
     file: "src/model/catalog.ts",
-    lines: "775,779-781",
-    funcs: 1,
+    lines: "929,933-935",
     reason:
-      "CatalogManager.refresh()'s catch block (lines 775-781): discoverCatalog is documented " +
-      "and tested to NEVER throw — every bedrock region and external provider failure is " +
-      "caught inside discovery and degraded to a SourceStatus. The catch is a defensive guard " +
-      "that keeps the last good catalog if that contract is ever broken; it cannot be " +
-      "reached through the public API without violating the contract. " +
-      "The 1 permitted uncovered function is the IMPLICIT constructor of class SourceBackoff " +
-      "(declared at line 57 with fields and " +
-      "methods but no explicit constructor). Bun counts an implicit class constructor as a " +
-      "function it can never mark covered, so this is a tooling blind spot, not untested " +
-      "code — there is no function body in the source to exercise. Verified by minimal " +
-      "reproduction: adding only `constructor() {}` moves the file from 51/52 to 52/52 with " +
-      "no other change. Any REAL uncovered function here raises the count and fails the gate.",
+      "CatalogManager.refresh()'s catch block: discoverCatalog is documented and tested to " +
+      "NEVER throw — every bedrock region and external provider failure is caught inside " +
+      "discovery and degraded to a SourceStatus. The catch is a defensive guard that keeps " +
+      "the last good catalog if that contract is ever broken; it cannot be reached through " +
+      "the public API without violating the contract. Bun now reports all functions covered " +
+      "(including SourceBackoff, whose implicit constructor the old entry could not see), so " +
+      "no function allowance is needed.",
   },
 ];
 
 /** Expand a compact line spec ("108,111,114" / "1655-1751,1758-1761") to a set. */
-function expandLines(spec: string): Set<number> {
+export function expandLines(spec: string): Set<number> {
   const out = new Set<number>();
   for (const part of spec.split(",")) {
     const t = part.trim();
@@ -236,16 +204,17 @@ function listSrcTs(dir: string, acc: string[] = []): string[] {
   return acc;
 }
 
-interface LcovRecord {
+export interface LcovRecord {
   lf: number;
   lh: number;
   fnf: number;
   fnh: number;
   uncoveredLines: number[];
+  coveredLines: number[];
 }
 
 /** Parse a bun lcov report into per-file records. */
-function parseLcov(text: string): Map<string, LcovRecord> {
+export function parseLcov(text: string): Map<string, LcovRecord> {
   const records = new Map<string, LcovRecord>();
   let file: string | null = null;
   let lf = 0;
@@ -253,15 +222,19 @@ function parseLcov(text: string): Map<string, LcovRecord> {
   let fnf = 0;
   let fnh = 0;
   let uncovered: number[] = [];
+  let covered: number[] = [];
 
   const flush = (): void => {
-    if (file !== null) records.set(file, { lf, lh, fnf, fnh, uncoveredLines: uncovered });
+    if (file !== null) {
+      records.set(file, { lf, lh, fnf, fnh, uncoveredLines: uncovered, coveredLines: covered });
+    }
     file = null;
     lf = 0;
     lh = 0;
     fnf = 0;
     fnh = 0;
     uncovered = [];
+    covered = [];
   };
 
   for (const raw of text.split("\n")) {
@@ -274,6 +247,7 @@ function parseLcov(text: string): Map<string, LcovRecord> {
       const ln = Number(line.slice(3, comma));
       const hits = Number(line.slice(comma + 1));
       if (hits === 0) uncovered.push(ln);
+      else covered.push(ln);
     } else if (line.startsWith("LF:")) lf = Number(line.slice(3));
     else if (line.startsWith("LH:")) lh = Number(line.slice(3));
     else if (line.startsWith("FNF:")) fnf = Number(line.slice(4));
@@ -284,14 +258,83 @@ function parseLcov(text: string): Map<string, LcovRecord> {
   return records;
 }
 
+/** A stale allowlist entry: the mask no longer matches the report. */
+export interface StaleAllowEntry {
+  readonly file: string;
+  /** Allowlisted lines the report now reports as COVERED (>0 hits). */
+  readonly coveredLines: number[];
+  /** Allowlisted lines absent from the report entirely (line drift/nonexecutable). */
+  readonly nonexecutableLines: number[];
+  /** `funcs` allowance that exceeds the file's actual uncovered function count. */
+  readonly excessFuncs: number;
+  /** True when the allowlisted file did not appear in the lcov report at all. */
+  readonly fileMissing: boolean;
+}
+
+/**
+ * Check the allowlist against the report so a mask can never go stale: every
+ * allowlisted line must still be uncovered in the report, and any `funcs`
+ * allowance must not exceed the actual uncovered function count. Exported so
+ * the gate's own logic is unit-tested.
+ */
+export function evaluateAllowlist(
+  entries: readonly AllowEntry[],
+  records: Map<string, LcovRecord>,
+): StaleAllowEntry[] {
+  const stale: StaleAllowEntry[] = [];
+  for (const entry of entries) {
+    const rec = records.get(entry.file);
+    if (rec === undefined) {
+      stale.push({
+        file: entry.file,
+        coveredLines: [],
+        nonexecutableLines: [],
+        excessFuncs: 0,
+        fileMissing: true,
+      });
+      continue;
+    }
+    const uncovered = new Set(rec.uncoveredLines);
+    const coveredSet = new Set(rec.coveredLines);
+    const coveredLines: number[] = [];
+    const nonexecutableLines: number[] = [];
+    const allowLines = entry.lines === undefined ? [] : [...expandLines(entry.lines)];
+    for (const ln of allowLines) {
+      if (uncovered.has(ln)) continue;
+      if (coveredSet.has(ln)) coveredLines.push(ln);
+      else nonexecutableLines.push(ln);
+    }
+    const actualUncovered = Math.max(0, rec.fnf - rec.fnh);
+    const allowedFuncs = entry.funcs ?? 0;
+    const excessFuncs = Math.max(0, allowedFuncs - actualUncovered);
+    if (
+      coveredLines.length > 0 ||
+      nonexecutableLines.length > 0 ||
+      excessFuncs > 0 ||
+      (allowLines.length === 0 && allowedFuncs === 0)
+    ) {
+      stale.push({
+        file: entry.file,
+        coveredLines: coveredLines.sort((a, b) => a - b),
+        nonexecutableLines: nonexecutableLines.sort((a, b) => a - b),
+        excessFuncs,
+        fileMissing: false,
+      });
+    }
+  }
+  return stale;
+}
+
 interface Failure {
   file: string;
-  kind: "missing" | "lines" | "funcs";
+  kind: "missing" | "lines" | "funcs" | "stale";
   badLines: number[];
   lf: number;
   lh: number;
   fnf: number;
   fnh: number;
+  /** Human-readable detail for a `stale` allowlist failure. */
+  detail?: string;
 }
 
 async function main(): Promise<void> {
@@ -394,6 +437,47 @@ async function main(): Promise<void> {
       }
     }
 
+    // ---- allowlist staleness self-check ------------------------------------
+    for (const s of evaluateAllowlist(ALLOWLIST, records)) {
+      const parts: string[] = [];
+      if (s.fileMissing) {
+        parts.push("file is absent from the lcov report");
+      } else {
+        if (s.coveredLines.length > 0) {
+          parts.push(
+            `allowlisted line(s) now COVERED: ${compact(s.coveredLines)} (remove from allowlist)`,
+          );
+        }
+        if (s.nonexecutableLines.length > 0) {
+          parts.push(
+            `allowlisted line(s) not executable in the report (line drift?): ${compact(s.nonexecutableLines)}`,
+          );
+        }
+        if (s.excessFuncs > 0) {
+          parts.push(
+            `funcs allowance exceeds actual uncovered functions by ${s.excessFuncs} (reduce/remove funcs)`,
+          );
+        }
+        if (
+          s.coveredLines.length === 0 &&
+          s.nonexecutableLines.length === 0 &&
+          s.excessFuncs === 0
+        ) {
+          parts.push("allowlist entry permits nothing (remove the entry)");
+        }
+      }
+      failures.push({
+        file: s.file,
+        kind: "stale",
+        badLines: [],
+        lf: 0,
+        lh: 0,
+        fnf: 0,
+        fnh: 0,
+        detail: parts.join("; "),
+      });
+    }
+
     // ---- report ------------------------------------------------------------
     console.log("\n── coverage gate ───────────────────────────────────────────────");
     if (rows.length > 0) {
@@ -423,9 +507,13 @@ async function main(): Promise<void> {
             // Show the current spec so the operator can grow the exact allowlist.
             console.error(`           current allowlist spec: "${a.spec ?? "(none)"}"`);
           }
-        } else {
+        } else if (f.kind === "funcs") {
           console.error(
             `  FUNCS    ${f.file} — ${f.fnh}/${f.fnf} functions; ${f.fnf - f.fnh} uncovered (allowlist permits ${allow.get(f.file)?.funcs ?? 0}).`,
+          );
+        } else {
+          console.error(
+            `  STALE    ${f.file} — stale allowlist entry: ${f.detail ?? "no longer matches the report"}`,
           );
         }
       }
@@ -443,7 +531,12 @@ async function main(): Promise<void> {
 }
 
 /** A fixed-width summary row for the gate table. */
-function formatRow(file: string, pctFuncs: number, pctLines: number, uncovered: number[]): string {
+export function formatRow(
+  file: string,
+  pctFuncs: number,
+  pctLines: number,
+  uncovered: number[],
+): string {
   const f = `${pctFuncs === 100 ? "100" : pctFuncs.toFixed(1)}%`;
   const l = `${pctLines === 100 ? "100" : pctLines.toFixed(1)}%`;
   const lines = uncovered.length === 0 ? "-" : compact(uncovered);
@@ -451,7 +544,7 @@ function formatRow(file: string, pctFuncs: number, pctLines: number, uncovered: 
 }
 
 /** Collapse a sorted line list to a compact "1-5,9,20-22" spec. */
-function compact(lines: number[]): string {
+export function compact(lines: number[]): string {
   if (lines.length === 0) return "-";
   const sorted = [...lines].sort((a, b) => a - b);
   const parts: string[] = [];
@@ -471,4 +564,4 @@ function compact(lines: number[]): string {
   return parts.join(",");
 }
 
-await main();
+if (import.meta.main) await main();

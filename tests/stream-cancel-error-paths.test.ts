@@ -20,7 +20,15 @@ import { openAiStreamToAnthropicSse } from "../src/stream/openai-sse.ts";
 import { readFixtureBase64, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const enc = new TextEncoder();
-const tick = (ms = 20): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** Poll (bounded) until `pred()` holds (avoids fixed-sleep timing flakiness). */
+async function waitFor(pred: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
 
 /**
  * Capture any process-level unhandled rejection for the duration of one test.
@@ -80,7 +88,7 @@ describe("converse-events.ts — upstream-cancel teardown with a REJECTING cance
       const first = await rd.read();
       expect(first.done).toBe(false); // the bridge emitted its first SSE event
       await rd.cancel(new Error("client gone")); // client disconnect
-      await tick();
+      await waitFor(() => upstreamCancelled);
       // onCancel reached the upstream reader despite its cancel() rejecting.
       expect(upstreamCancelled).toBe(true);
     } finally {
@@ -152,7 +160,7 @@ describe("openai-sse.ts — upstream-cancel teardown with a REJECTING cancel", (
       const first = await rd.read();
       expect(first.done).toBe(false); // the bridge emitted its first SSE event
       await rd.cancel(new Error("client gone")); // client disconnect
-      await tick();
+      await waitFor(() => upstreamCancelled);
       expect(upstreamCancelled).toBe(true);
     } finally {
       watch.stop();

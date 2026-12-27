@@ -16,7 +16,7 @@ import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { CredentialCooldownStore } from "../src/failover.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
-import { installFetchMock } from "./helpers/fetch-mock.ts";
+import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-account-scoped-key";
 
@@ -26,7 +26,12 @@ const ZAI_POOL = [
   { credential: "k3", label: "k3" },
 ];
 
-/** z.ai Fair-Usage 1313: an ACCOUNT-level block with no reset stamp. */
+/**
+ * z.ai Fair-Usage 1313: an ACCOUNT-level block with no reset stamp. Documented
+ * z.ai wording (AGENTS.md verified facts) — being an account-level block it
+ * cannot be triggered on demand without exhausting the account, so it is an
+ * inline classifier input rather than a replayed captured fixture.
+ */
 const ZAI_1313 = {
   status: 429,
   json: {
@@ -39,11 +44,11 @@ const ZAI_1313 = {
   },
 };
 
+// Authentic captured 200 response (native Anthropic passthrough fixture).
 const ANTHROPIC_OK = {
-  type: "message",
-  role: "assistant",
-  content: [{ type: "text", text: "OK" }],
-  usage: { input_tokens: 3, output_tokens: 1 },
+  status: 200,
+  text: readFixtureText("anthropic-text.json"),
+  headers: { "content-type": "application/json" },
 };
 
 const STREAMING = { stream: true };
@@ -127,7 +132,7 @@ describe("account-scoped 429 short-circuits the in-flight plan", () => {
     // 200. Buggy: zai k1 429s, then zai k2 consumes the 200 and serves — two zai
     // requests and alibaba never reached. Counting requests BY PROVIDER is the
     // discriminator (queue position is not fixed across the two behaviors).
-    const mock = installFetchMock([ZAI_1313, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1313, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -182,7 +187,7 @@ describe("account-scoped 429 short-circuits the in-flight plan", () => {
     const handle = handlerWithStore(makeConfig({ accountScoped: false, withAlibaba: true }), store);
     // Not account-scoped: a 429 benches only the offending key, so the engine
     // advances to the next KEY (k2) — the short-circuit must not apply here.
-    const mock = installFetchMock([ZAI_1313, ZAI_1313, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1313, ZAI_1313, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({

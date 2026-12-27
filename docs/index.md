@@ -34,11 +34,11 @@ model discovery** (no hardcoded catalog).
 |---|---|---|
 | [`codebase_info.md`](codebase_info.md) | Orientation, tech stack, directory layout | Purpose, stack table, repo structure diagram, source-directory map, entry points, the two test lanes. |
 | [`architecture.md`](architecture.md) | System design, request lifecycle, the 3 paths | System-context & sequence diagrams, the declarative route table, path-selection flowchart, the relay/trust-boundary layer, IR overview, discovery flow, design patterns, security boundaries (auth + CSRF + CSP). |
-| [`components.md`](components.md) | What a specific module does | Per-file responsibilities and key exported symbols across all subsystems (incl. `logging/logger.ts` and `paths/relay.ts`), plus a component dependency graph. |
+| [`components.md`](components.md) | What a specific module does | Per-file responsibilities and key exported symbols across all subsystems (incl. `failover.ts`, `session-affinity.ts`, `paths/{relay,normalize,mcp-blocks,context-optimizer}.ts`, `logging/*`, scripts), plus a component dependency graph. |
 | [`interfaces.md`](interfaces.md) | HTTP API, DI seams, outbound headers, errors | Full route table (with auth + CSRF marking + HTML security headers), routing internals (`Route`/`exact`/`prefix`/`createFetchHandler`), inbound auth contract, `HeaderReader`/`DiscoveryClient`/`RegionTokenProvider`/`RouteTarget`, outbound header styles, error taxonomy (incl. `UnsupportedProviderError`, `assertNever`, `ProxyError {cause}`). |
 | [`data_models.md`](data_models.md) | Data structures & types | Canonical id, IR types (response/blocks/enums — no `IRRequest`/`IRTool`), discovery/catalog models, config model, logging records, captured-fixture data model. |
 | [`workflows.md`](workflows.md) | How a process runs end to end | Startup, inference (parse-body-once), Path C/M translation, streaming SSE, discovery/refresh, serialized config hot-reload, log capture (disconnect + timeout cancel), dev token minting, and the two test lanes. |
-| [`dependencies.md`](dependencies.md) | External deps & upstream services | `aws4fetch`, Bun built-ins, dev + test-infra tooling (capture-fixtures, fetch-mock, live helper), Bedrock + external provider matrix, deployment deps, dependency + mocking policy. |
+| [`dependencies.md`](dependencies.md) | External deps & upstream services | `aws4fetch`, Bun built-ins (sqlite/worker/zstd), dev + test-infra tooling (capture-fixtures, coverage-gate, fetch-mock, live helper), Bedrock + external provider matrix (incl. Meta), deployment deps (digest-pinned Bun image), dependency + mocking policy. |
 | [`threat_model.md`](threat_model.md) | Security review: trust boundaries, controls, accepted risks | Trust-boundary diagram, assets, controls in place, the two accepted-by-design exposures, out-of-scope non-goals, hardening steps for untrusted networks. |
 
 ---
@@ -78,7 +78,7 @@ model discovery** (no hardcoded catalog).
 | **Mantle** | Bedrock's `bedrock-mantle` backend (OpenAI-compatible + native Anthropic route). |
 | **Relay layer** | `paths/relay.ts` — shared trust-boundary helpers (`parseJsonObject`, `parseUpstreamJson`, `assertUpstreamOk`, `relayHeadersFrom`) + the shared `irToAnthropicResponse` serializer. |
 | **Route table** | Declarative `Route[]` in `server.ts` (`{method, match, requiresAuth, requiresCsrf?, handler}`) matched by `exact()`/`prefix()`; drives auth + CSRF gating. |
-| **Two test lanes** | Hermetic merge gate (`bun run test:unit`, mocks only `globalThis.fetch`, replays real captured fixtures) + opt-in live lane (`RUN_LIVE=1 bun test`). |
+| **Two test lanes + coverage gate** | Hermetic lane (`bun run test:unit`; merge gate `bun run test:coverage` = hermetic suite + `scripts/coverage-gate.ts` 100% line/function coverage + stale-allowlist self-check; mocks only `globalThis.fetch`, replays real captured fixtures) + opt-in live lane (`RUN_LIVE=1 bun test`, fails loudly on missing AWS creds). |
 
 ---
 

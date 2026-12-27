@@ -7,7 +7,8 @@ on:
     branches: [main]
 
 # Two lanes:
-#   - unit  (merge gate): hermetic — format + typecheck + lint + `bun test`
+#   - unit  (merge gate): hermetic — format + typecheck + lint + hermetically
+#           `bun test` under the 100% coverage gate (`bun run test:coverage`),
 #           with RUN_LIVE unset, so every live (network/credential) suite is
 #           skipped. Deterministic; never flakes on expired tokens or 429s.
 #   - live  (advisory):   runs the same suites with RUN_LIVE=1 and provider
@@ -24,13 +25,13 @@ jobs:
           bun-version: latest
       - run: bun install --frozen-lockfile
       - name: format (check only)
-        run: bunx biome check src tests
+        run: bun run format:check
       - name: typecheck
         run: bun run typecheck
       - name: lint
         run: bun run lint
-      - name: unit tests (live suites skipped)
-        run: bun run test:unit
+      - name: unit tests + coverage gate (live suites skipped)
+        run: bun run test:coverage
 
   live:
     name: live (advisory)

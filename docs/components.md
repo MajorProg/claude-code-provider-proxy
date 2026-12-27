@@ -16,6 +16,8 @@ graph TB
         CONFIG["config.ts"]
         ERRORS["errors.ts"]
         ROUTER["router.ts"]
+        FAILOVER["failover.ts"]
+        AFFINITY["session-affinity.ts"]
     end
     subgraph Model
         CID["model/canonical-id.ts"]
@@ -27,11 +29,15 @@ graph TB
         PP["paths/passthrough.ts"]
         PC["paths/converse.ts"]
         PM["paths/mantle.ts"]
+        NORM["paths/normalize.ts"]
+        MCP["paths/mcp-blocks.ts"]
+        OPT["paths/context-optimizer.ts"]
     end
     subgraph Streaming
         ASE["stream/anthropic-sse.ts"]
         CE["stream/converse-events.ts"]
         OSE["stream/openai-sse.ts"]
+        KAT["stream/keepalive-tee.ts"]
     end
     subgraph Auth
         INB["auth/inbound.ts"]
@@ -46,6 +52,12 @@ graph TB
         LOG["logging/logger.ts"]
         LS["logging/log-store.ts"]
         CAP["logging/capture.ts"]
+        IDB["logging/index-db.ts"]
+        WR["logging/writer.ts + writer-worker.ts"]
+        MET["logging/metrics.ts"]
+        PS["logging/prompt-surface.ts"]
+        RC["logging/request-context.ts"]
+        SA["logging/serving-alert.ts"]
     end
 
     SERVER --> CONFIG
@@ -53,24 +65,32 @@ graph TB
     SERVER --> INB
     SERVER --> TPV
     SERVER --> CAT
+    SERVER --> FAILOVER
+    SERVER --> AFFINITY
     SERVER --> PP & PC & PM
     SERVER --> RELAY
     SERVER --> UI
     SERVER --> CAP
     SERVER --> LOG
+    SERVER --> MET
     ROUTER --> CID
     ROUTER --> CAT
+    ROUTER --> FAILOVER
     CAT --> CID
-    PP --> UP & RELAY
-    PC --> UP & IR & CE & RELAY
-    PM --> UP & IR & OSE & RELAY
+    PP --> UP & RELAY & KAT
+    PC --> UP & IR & CE & RELAY & NORM
+    PM --> UP & IR & OSE & RELAY & NORM
+    NORM --> MCP
+    SERVER --> OPT
     RELAY --> IR & ERRORS
     CE --> ASE
     OSE --> ASE
     TPV --> BT
     UP --> LOG
-    CAP --> LS
+    CAP --> LS & MET & PS
+    LS --> IDB & WR
     LS --> LOG
+    SERVER --> RC & SA
 ```
 
 ---
@@ -113,11 +133,14 @@ matchers are documented in [`interfaces.md`](interfaces.md#http-api-inbound).
 
 ### `config.ts`
 Full configuration lifecycle: load JSONC (comments stripped), interpolate
-`${ENV}` references (bare refs fail fast on unset/empty; `${ENV:-default}`
-supplies a bash-like default — empty allowed, meaning "configured but inactive
-until the env var is set"), validate shape (fail fast), and serialize back to
-disk with secrets restored to `${ENV}` form. Also computes region/host
-derivations. `providers.bedrock` is optional (absent/empty credential =
+`${ENV}` references (a bare `${VAR}` that is unset/empty resolves EMPTY and
+records a load warning — the provider/region degrades to inactive, never a
+boot crash; `${ENV:-default}` supplies a bash-like default — empty allowed,
+meaning "configured but inactive until the env var is set"), validate shape
+(structural errors fail fast), and serialize back to disk with secrets restored
+to `${ENV}` form. Also computes region/host derivations, normalizes credential
+pools, validates `virtualModels`/`experiments`/`contextWindows`, and surfaces
+load warnings. `providers.bedrock` is optional (absent/empty credential =
 Bedrock disabled).
 
 Key exports: `loadConfig`, `saveConfig`, `serializeConfig`, `validateConfig`,
@@ -132,9 +155,11 @@ Error taxonomy. `ProxyError` base carries `status` + `type`, accepts an
 root-cause chain), and renders an Anthropic-style error body via
 `toAnthropicBody()`. Subclasses map to HTTP statuses (see
 [`interfaces.md`](interfaces.md#error-taxonomy)): `UnauthorizedError`,
-`BadModelIdError`, `BadRequestError`, `ModelNotFoundError`,
-`UnsupportedProviderError` (unknown provider, distinct from `ModelNotFoundError`),
-`UpstreamError`, `ConfigError`. `UpstreamError` carries `upstreamBody` (raw
+`BadModelIdError`, `BadRequestError`, `PayloadTooLargeError`,
+`ModelNotFoundError`, `UnsupportedProviderError` (unknown provider, distinct
+from `ModelNotFoundError`), `ProviderDisabledError`, `ProviderCooldownError`
+(429 + `Retry-After`), `UpstreamError`, `ConfigError`. `UpstreamError` carries
+`upstreamBody` (raw
 upstream body, preserved unmodified for relay) and `context` (route/model
 identifiers for logs only, never rendered to the client). `assertNever(value,
 context?)` is an exhaustiveness guard for discriminated-union switches — a
@@ -144,7 +169,26 @@ on-the-wire value.
 ### `router.ts`
 Maps a parsed `CanonicalId` to a fully resolved `RouteTarget` (provider,
 backend, `translationPath`, origin, request/stream/count paths, resolved
-`invocationId`). Uses the live catalog and config host/region derivation.
+`invocationId`, external credential pool, context-window guard, capability
+flags). Uses the live catalog and config host/region derivation. Expands
+virtual tiers (`routeCandidates`/`virtualTierStatuses`) for the failover
+engine.
+
+### `failover.ts`
+Pre-stream failover engine (`executeWithFailover`, `buildAttempts`) plus the
+cross-request `CredentialCooldownStore`: 429 cooldowns with jitter/quota-reset
+stamps (clamped to 1h), quota marks, `accountScoped` pool benching,
+`ProviderCooldownError` (429 + `Retry-After` when all keys are cooled),
+`isContextTooLong` / z.ai conversion-bug classification, experiment-arm and
+sticky-affinity ordering, and best-effort persistence of cooldowns to
+`<logging.dir>/cooldown-state.json`.
+
+### `session-affinity.ts`
+`SessionAffinityStore` — bounded in-memory LRU+TTL map of
+`(sessionId, tier) → servedModel` used to keep a session's prompt-cache prefix
+warm. Also exports `experimentArmBucket` / `selectExperimentArm`: keyed
+HMAC-SHA256 (salt from `CCPP_EXPERIMENT_ARM_SALT`, else a per-process random
+salt) bucket selection over per-tier candidate weights.
 
 ---
 
@@ -191,12 +235,32 @@ across the three path handlers (P/C/M). Exports:
   now import this from here** (the previously-duplicated local copies were
   removed); prompt-cache usage counters are emitted only when the IR carries
   them.
+- `readBodyWithLimit(req)` — bounded inbound body reader (inbound caps), and
+  bounded upstream error-body reads.
 
 ### `paths/passthrough.ts` (Path P)
 `handlePassthroughMessages` / `handlePassthroughCountTokens`. Rewrites only the
 `model` field, forwards Anthropic protocol headers, relays JSON/SSE and upstream
 errors byte-for-byte (via `assertUpstreamOk` + `relayHeadersFrom` /
-`PASSTHROUGH_RELAY_HEADERS`). No IR.
+`PASSTHROUGH_RELAY_HEADERS`). No IR. For external `anthropic` targets it applies
+capability flags: `ccpp_reasoning_effort` → `output_config.effort`, Meta
+`mapThinkingDisabledToLow`, `sanitizeUnsupportedServerTools`, default effort,
+and MCP-block normalization (`externalAnthropic` only); streaming passthrough
+uses `keepAliveTee` for event-boundary-safe ping injection. Message-path
+`postJson` sets `retryTransientStatus: false`/`retryRateLimit: false` (no body
+replay; failover engine owns advancement).
+
+### `paths/normalize.ts`, `paths/mcp-blocks.ts`, `paths/context-optimizer.ts`
+- `normalize.ts` — IR-path request normalizer (Paths C/M): system-message
+  hoisting only before the first user turn (later `role: "system"` demoted to
+  user), tool_use/tool_result pairing validation and orphan pruning, tool-schema
+  keyword normalization for strict providers.
+- `mcp-blocks.ts` — rewrites Anthropic MCP-connector blocks (`mcp_tool_use` /
+  `mcp_tool_result`) into plain tool_use/tool_result for downstream targets,
+  preserving `cache_control` and pairing ids.
+- `context-optimizer.ts` — opt-in `tokenOptimization` threshold pruning
+  (strip old assistant thinking, clip oversized old tool results with a
+  deterministic placeholder; idempotent; message path only).
 
 ### `paths/converse.ts` (Path C)
 `handleConverseMessages`. Translates Anthropic ⇄ Bedrock Converse via the IR:
@@ -237,7 +301,13 @@ events to Anthropic SSE (feeding the emitter).
 ### `stream/openai-sse.ts`
 `SseLineParser` buffers partial `data:` lines; `openAiStreamToAnthropicSse`
 synthesizes Anthropic block boundaries (OpenAI has none) and re-emits streamed
-tool-call argument fragments as ordered `input_json_delta` events.
+tool-call argument fragments as ordered `input_json_delta` events; buffered
+tool-call ids/names are paired and reasoning deltas become thinking blocks.
+
+### `stream/keepalive-tee.ts`
+`keepAliveTee` wraps a passthrough SSE body: relays bytes unchanged and injects
+an `event: ping` only at a complete SSE event boundary during an idle gap
+(never mid-event), with pull-driven backpressure.
 
 ---
 
@@ -270,14 +340,22 @@ next call retries).
 
 ### `http/upstream.ts`
 Outbound helpers: `buildAnthropicHeaders` / `buildConverseHeaders` /
-`buildOpenAIHeaders` and `postJson` (small linear-backoff retry on transient
-429/5xx and network errors, logging each retry via `logging/logger.ts`;
-non-transient responses returned for verbatim relay).
+`buildOpenAIHeaders` and `postJson`. Retry is opt-in via `retryTransientStatus`
+(default `true`), `retryConnectionErrors` (defaults to `retryTransientStatus`),
+and `retryRateLimit` (default `true`); backoff/`Retry-After` sleeps honor the
+inbound `AbortSignal`, redirects are refused (never followed), and
+time-to-headers is bounded separately from streaming-body idle. Message-path
+callers disable status/rate-limit retries (and thus connection-error replay);
+`count_tokens` keeps transient retries but disables in-place 429 retries.
+Logs each retry via `logging/logger.ts`; non-transient responses are returned
+for verbatim relay.
 
 ### UI pages
 `registry-page.ts` (live registry HTML + snapshot JSON), `config-page.ts`
-(config editor), `log-viewer-page.ts` (log browser), `chat-page.ts` (built-in
-test chat), `shell.ts` (shared HTML shell/nav), `zip.ts` (dependency-free ZIP
+(config editor), `providers-page.ts` (provider discovery + per-key cooldown /
+quota-reset view), `log-viewer-page.ts` (log browser + analytics tab),
+`chat-page.ts` (built-in test chat), `shell.ts` (shared HTML shell/nav with
+CSP and SRI-pinned Tailwind/Alpine CDN assets), `zip.ts` (dependency-free ZIP
 builder for log exports).
 
 ---
@@ -305,24 +383,48 @@ schemas + injected envelopes) in the prompt library, and `chatTurns` records
 per-turn index rows and body files. Prompt capture is ON by default; chat-turn
 capture is OFF by default because a turn body carries the whole conversation,
 so a session of N turns stores O(N^2) bytes.
-`recordTurn`/`recordPromptSurface` are enqueue-only: a writer thread owns every
-blocking step (body compression, atomic file write, batched `index.db` commit),
-so storage never sits on the inference path. Bodies are zstd-compressed at
-write when `logging.compression.enabled` (the default) and stored as plain
-`.json` when it is off; readers branch on the stored extension, so both forms
-coexist and flipping the switch never strands previously written bodies. All
-reads are served from the SQLite index; every method is a no-op when logging is
+`recordTurn`/`recordPromptSurface` are enqueue-only: a writer (`WorkerWriter`
+on a worker thread, or `InlineWriter` fallback) owns every blocking step (body
+compression, atomic file write, batched `index.db` commit), so storage never
+sits on the inference path. Bodies are zstd-compressed at write when
+`logging.compression.enabled` (the default) and stored as plain `.json` when it
+is off; readers branch on the stored extension, so both forms coexist and
+flipping the switch never strands previously written bodies. All reads are
+served from the SQLite index; every method is a no-op when logging is
 disabled, and writes are best-effort. Retention (`logging.retentionDays`)
 prunes TURN BODIES only: the prompt library (`prompt_versions`,
 `prompt_version_content`, `prompt_parts`) is never deleted or aged out.
-`stop()` (idempotent) marks the store stopped so `isEnabled()` returns false and
-`record*` calls become no-ops — called on hot-reload before the replacement
-runtime swaps in, mirroring `CatalogManager.stop()`; in-flight writes settle.
+`stop()`/`close()` (idempotent) stops the store/writer so `isEnabled()` returns
+false and `record*` calls become no-ops — called on hot-reload before the
+replacement runtime swaps in, mirroring `CatalogManager.stop()`; in-flight
+writes settle.
 
 ### `logging/capture.ts`
 `captureTurn` builds a `TurnRecord` from a proxy `Response`. For streaming, it
 tees the SSE stream — one branch relays to the client unchanged, the other
-accumulates events to reconstruct content, stop reason, and usage.
+accumulates events to reconstruct content, stop reason, and usage. A detached
+log-branch pump is bounded by client disconnect (abort) + an idle/wall-clock
+timeout (`captureTimeoutMs`) so a dead client never lets capture run away.
+Turn capture also records prompt surfaces and feeds metrics
+(`logging/metrics.ts`).
+
+### `logging/index-db.ts`, `logging/writer.ts`, `logging/writer-worker.ts`, `logging/log-types.ts`
+- `log-types.ts` — shared record/job/config types (`TurnRecord`,
+  `SystemPromptMeta`, `WriterConfig`, `WriterJob`, telemetry).
+- `index-db.ts` — SQLite turn index (schema, `turn_telemetry`,
+  `prompt_versions`, deferred spool replay, analytics aggregation, retention).
+- `writer.ts` / `writer-worker.ts` — inline and worker-thread writers:
+  atomic body writes, zstd compression, batched index commits, byte/queue
+  budgets with shed, crash respawn backoff, retention timer.
+
+### `logging/prompt-surface.ts`, `logging/metrics.ts`, `logging/request-context.ts`, `logging/serving-alert.ts`
+- `prompt-surface.ts` — canonicalizes + hashes the deduped instruction surface
+  (system prompt, tool schemas, injected envelopes).
+- `metrics.ts` — in-memory Prometheus counters exposed at `GET /metrics`.
+- `request-context.ts` — `AsyncLocalStorage` request context (`requestId`,
+  requested/served model, key label) used for log correlation.
+- `serving-alert.ts` — `servingChangePing` BEL + `SERVING ACCOUNT CHANGED`
+  warn line when the serving `(provider, key-label)` changes.
 
 ---
 
@@ -335,10 +437,14 @@ process) or `--docker` (docker compose) mode; Docker is the default when present
 
 ### `cli/index.ts`
 Command dispatch and run-mode resolution. Commands: `setup`, `up`/`start`,
-`down`/`stop`, `restart`, `status`, `logs`, `config-claude`, `doctor`, `help`.
-Flags: `--local` | `--docker` | `--rotate`. In local mode it manages a detached
-Bun process via a pid file under `logs/`; in Docker mode it drives
-`docker compose`. Reads client model ids from `.env` (never hardcoded in `src/`).
+`down`/`stop`, `restart`, `status`, `logs`, `config-claude`, `ping [sound]`,
+`doctor`, `help`. Flags: `--local` | `--docker` | `--rotate` |
+`--base-url <url>` (setup/config-claude; `flag > CLAUDE_BASE_URL in .env >
+http://127.0.0.1:<PORT>`). In local mode it manages a detached Bun process via
+a pid file under `logs/`; in Docker mode it drives `docker compose`. The `ping`
+watcher polls `/status.json` and plays a host-side sound when `servingAccount`
+changes. Reads client model ids from `.env` (never hardcoded in `src/`);
+rejects placeholder inbound keys and unsafe `BIND_IP` values.
 
 ### `cli/bootstrap.ts`
 Idempotent config bootstrap: copies `.env` / `config.local.jsonc` from their
@@ -346,9 +452,13 @@ committed examples when missing, and ensures a strong `PROXY_INBOUND_KEY` exists
 (generates one unless a real token is already present; `--rotate` forces a new one).
 
 ### `cli/claude.ts`
-`writeClaudeSettings` merges the `ANTHROPIC_*` env vars into
-`~/.claude/settings.json` (backing up any existing file, timestamped). Sets
-`ANTHROPIC_API_KEY=""` so Claude Code does not bypass the proxy.
+`buildClaudeEnv` (pure env-block builder, the testable seam) and
+`writeClaudeSettings(input, settingsFile?)` merge the complete `ANTHROPIC_*`
+family into `~/.claude/settings.json` (injectable settings path for tests;
+backs up any existing file with collision-free timestamped names, atomic
+owner-only write; validates a non-object settings file). Sets
+`ANTHROPIC_API_KEY=""` so Claude Code does not bypass the proxy and removes
+managed optional keys when cleared from `.env`.
 
 ### `cli/deps.ts`
 OS-aware dependency detection/installation: `checkBun`, `checkDocker`,
@@ -359,9 +469,22 @@ OS-aware dependency detection/installation: `checkBun`, `checkDocker`,
 interface, excluding VPN/virtual NICs) for LAN-only publishing.
 
 ### `cli/env.ts`
-`.env` read/write helpers (`getEnvValue`, `setEnvValue`), auth-token generation,
-and the placeholder-detection used by bootstrap.
+`.env` read/write helpers (`getEnvValue`, `setEnvValue`) with dotenv-compatible
+parsing (quotes, `export`, inline comments), atomic owner-only writes,
+auth-token generation, and the placeholder-detection used by bootstrap.
 
 ### `cli/util.ts`
 Shared process/logging helpers (`runInherit`, `runCapture`, `spawnDetached`,
 `commandExists`, colored `info`/`ok`/`warn`/`die`).
+
+---
+
+## Scripts (`scripts/`)
+
+- `capture-fixtures.ts` — manual, credentialed capture of real upstream
+  responses into `tests/fixtures/` (Bedrock P/C/M + reasoning, Meta passthrough
+  via `CAPTURE_META_ONLY=1`, z.ai error bodies via `CAPTURE_ZAI_ERRORS_ONLY=1`);
+  deterministic model selection (sorted catalog + fixture-model preference).
+- `coverage-gate.ts` — runs the hermetic suite with lcov and enforces 100%
+  line/function coverage for every `src/` file, with exact line-scoped
+  allowlist exceptions and a stale-mask self-check.

@@ -30,7 +30,10 @@ inside their dispatchers with the same inbound key.
 | Method | Path | Auth | Description |
 |---|---|---|---|
 | `GET` | `/` or `/status` | none | Live registry HTML page. |
-| `GET` | `/status.json` | none | Registry snapshot JSON. |
+| `GET` | `/status.json` | none | Registry snapshot JSON (includes `sources`, ephemeral-key marker, `servingAccount`). |
+| `GET` | `/providers` | none | Providers serving-state HTML page (discovery + per-key cooldown/quota view). |
+| `GET` | `/api/providers/status` | inbound key | Per-provider discovery + key-cooldown/quota state. |
+| `GET` | `/metrics` | inbound key | Prometheus text exposition of in-memory counters (`ccpp_requests_total`, tokens, latency, failover attempts, `ccpp_cooldown_keys`). |
 
 ### Config management UI + API
 
@@ -59,17 +62,23 @@ inside their dispatchers with the same inbound key.
 | `GET` | `/api/logs/sessions` | inbound key | List captured sessions. |
 | `GET` | `/api/logs/sessions/{session}` | inbound key | List turns in a session. |
 | `GET` | `/api/logs/sessions/{session}/{turn}` | inbound key | A single turn record. |
+| `GET` | `/api/logs/analytics?days=7` | inbound key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90). |
 | `GET` | `/api/logs/export/system` | inbound key | ZIP of all system prompts. |
 | `GET` | `/api/logs/export/sessions?range=all\|today\|1h` | inbound key | ZIP of session turns for the range. |
 
 Unknown routes return a `404` Anthropic-style error body.
 
 > **HTML response headers.** Every served HTML page (`/`, `/status`, `/config`,
-> `/logs`, `/chat`) is returned with a hardening header set: a
+> `/providers`, `/logs`, `/chat`) is returned with a hardening header set: a
 > `Content-Security-Policy` (`default-src 'self'`; scripts/styles allow
-> `'unsafe-inline'` + the Tailwind/Alpine CDNs; `connect-src 'self'`;
-> `object-src`/`base-uri`/`frame-ancestors` locked down),
-> `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`.
+> `'unsafe-inline'`/`'unsafe-eval'` + the Tailwind/Alpine CDNs; `connect-src
+> 'self'`; `img-src 'self' data:`; `object-src`/`base-uri`/`frame-ancestors`
+> `'none'`; `form-action 'self'`), `X-Content-Type-Options: nosniff`, and
+> `Referrer-Policy: no-referrer`. The two CDN scripts (Tailwind 3.4.17, Alpine
+> 3.14.1) are exact-version pinned with SHA-384 SRI + `crossorigin="anonymous"`.
+> `'unsafe-inline'`/`'unsafe-eval'` remain because the Tailwind Play CDN
+> compiles classes with eval and pages carry inline scripts (accepted residual;
+> untrusted values are escaped via `escapeHtml`/`window.esc`).
 
 ---
 
@@ -122,7 +131,8 @@ when `chatPage.enabled`.
 ### `RouteContext`
 The per-request bundle passed to every handler: `req`, `method`, `params`
 (captured path segments), the live runtime references (`config`, `tokenProvider`,
-`catalogManager`, `logStore`), `reloadRuntime`, and a **structural** `url` view
+`catalogManager`, `logStore`, `cooldownStore`, `sessionAffinityStore`),
+`reloadRuntime`, and a **structural** `url` view
 ```ts
 url: { searchParams: { get(name: string): string | null } }
 ```
@@ -169,7 +179,13 @@ Returns a region-agnostic long-term key, or a per-region minted dev token.
 ### `RouteTarget` (`router.ts`)
 The resolved outbound target for a single request: `provider`, `backend`,
 `translationPath`, `awsRegion`, `origin`, `path`, `streamPath`,
-`countTokensPath`, `invocationId`, `isAnthropic`.
+`countTokensPath`, `invocationId`, `isAnthropic`, plus optional capability /
+routing fields: `strictTools` (OpenAI strict function calling), Path P
+passthrough flags (`passthroughOutputConfig`, `mapThinkingDisabledToLow`,
+`sanitizeUnsupportedServerTools`, `defaultOutputConfigEffort`),
+`externalAnthropic`, `zaiWire`, `credentials` (external credential pool in
+failover order), and `contextWindowTokens` (smallest matching
+`contextWindows` guard).
 
 ---
 
@@ -216,10 +232,14 @@ root-cause chain for the top-level logger), and renders the body via
 | `UnauthorizedError` | 401 | `authentication_error` | Inbound credential (or CSRF header/origin) missing/invalid. |
 | `BadModelIdError` | 400 | `invalid_request_error` | Canonical model id unparseable. |
 | `BadRequestError` | 400 | `invalid_request_error` | Body invalid/unsupported. |
+| `PayloadTooLargeError` | 413 | `request_too_large` | Request exceeds inbound caps or every candidate's context-window guard. |
 | `ModelNotFoundError` | 404 | `not_found_error` | Model absent from catalog for target region/backend. |
 | `UnsupportedProviderError` | 404 | `not_found_error` | Named provider not configured (distinct from "known provider, unknown model"). |
-| `UpstreamError` | upstream status (or 502) | `api_error` | Upstream returned an untranslatable error / non-JSON body; raw body preserved. |
+| `ProviderDisabledError` | 404 | `not_found_error` | Configured provider currently disabled (no usable credential/env ref empty). |
+| `ProviderCooldownError` | 429 | `rate_limit_error` | Every usable key of every routable candidate is in 429 cooldown; carries `Retry-After` (real remaining window). |
+| `UpstreamError` | upstream status (or 502) | `api_error` | Upstream returned an untranslatable error / non-JSON body; raw body preserved (`upstreamErrorClass` for known rejection classes). |
 | `ConfigError` | 500 | `config_error` | Misconfiguration at startup/request time. |
+| `UpstreamRedirectError` | 502 | `api_error` | Upstream returned a 3xx (redirects are refused, never followed — SSRF defense); never retried. |
 
 `UpstreamError` carries the upstream `status`, an `upstreamBody` (the raw
 upstream body, preserved unmodified — Claude Code's retry logic matches on
