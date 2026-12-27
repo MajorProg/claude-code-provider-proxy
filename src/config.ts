@@ -17,8 +17,33 @@
 import type { Stats } from "node:fs";
 import { copyFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { INBOUND_KEY_PLACEHOLDER } from "./cli/env.ts";
 import { ConfigError } from "./errors.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
+
+/**
+ * Upper bound on an operator-supplied model-id regex source (`zaiWire` lists
+ * and `contextWindows` rules). Model ids are attacker-influenced request data
+ * and the regexes are tested against them at route time, so an unbounded or
+ * pathological pattern (nested quantifiers) would be a ReDoS vector. A real
+ * model-family pattern is a few dozen characters.
+ */
+export const MAX_REGEX_PATTERN_LENGTH = 256;
+
+/**
+ * Own-key names that would poison a plain object map (`Object.prototype`
+ * setter / inherited lookup) when copied from untrusted JSON. Rejected on
+ * every operator-keyed map (providers, regions, virtual tiers, experiment
+ * candidates) AND those maps are built with a null prototype.
+ */
+const DANGEROUS_MAP_KEYS: ReadonlySet<string> = new Set(["__proto__", "constructor", "prototype"]);
+
+function assertSafeMapKey(key: string, path: string): void {
+  assert(
+    !DANGEROUS_MAP_KEYS.has(key),
+    `${path} key "${key}" is not allowed (reserved prototype property name)`,
+  );
+}
 
 export type RegionKey = "us" | "eu";
 export type ProfilePreference = "global" | "regional" | "auto";
@@ -104,13 +129,14 @@ export interface CredentialPoolEntry {
  * are dropped (missing-info tolerance); labels and names kept verbatim when
  * non-empty strings. Shared by the provider and region validators.
  */
-function validateCredentialPool(raw: unknown): CredentialPoolEntry[] {
-  if (!Array.isArray(raw)) return [];
+function validateCredentialPool(raw: unknown, path: string): CredentialPoolEntry[] {
+  assert(Array.isArray(raw), `${path} must be an array`);
   const pool: CredentialPoolEntry[] = [];
-  for (const entry of raw) {
-    if (!isRecord(entry)) continue;
-    const credential = entry.credential;
-    if (typeof credential !== "string" || credential === "") continue;
+  for (let i = 0; i < raw.length; i++) {
+    const entry: unknown = raw[i];
+    assert(isRecord(entry), `${path}[${i}] must be an object`);
+    const credential = assertString(entry.credential, `${path}[${i}].credential`);
+    if (credential === "") continue;
     const label = entry.label;
     const name = entry.name;
     pool.push({
@@ -151,14 +177,82 @@ function validateModelRegexList(raw: unknown, path: string): readonly string[] {
       typeof entry === "string" && entry.length > 0,
       `${path} entries must be non-empty strings`,
     );
-    try {
-      new RegExp(entry);
-    } catch (err) {
-      throw new ConfigError(`${path} entry "${entry}" is not a valid RegExp`, { cause: err });
-    }
+    assertSafeRegexSource(entry, path);
     out.push(entry);
   }
   return out;
+}
+
+/** True when `pattern[index]` begins a regex quantifier (`*`, `+`, `?`, `{n`). */
+function isQuantifierStart(pattern: string, index: number): boolean {
+  const ch = pattern[index];
+  return (
+    ch === "*" || ch === "+" || ch === "?" || (ch === "{" && /\d/.test(pattern[index + 1] ?? ""))
+  );
+}
+
+/**
+ * Basic safe-regex check: detect an unbounded quantifier (`*`/`+`) applied to
+ * a group that itself contains a quantifier (e.g. `(a+)+`, `(?:a*)*`,
+ * `(a{1,2})+`) — the classic super-linear backtracking shape. Scans escapes
+ * and character classes so a literal `+`/`(` inside them does not
+ * false-positive, and does not flag bounded `?`/`{n,m}` outer quantifiers.
+ */
+function hasNestedQuantifier(pattern: string): boolean {
+  const groups: boolean[] = [false];
+  let inClass = false;
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i] as string;
+    if (ch === "\\") {
+      i++;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      continue;
+    }
+    if (ch === "(") {
+      if (pattern[i + 1] === "?") i++; // group prefix (?:, (?=, (?!, (?<…)
+      groups.push(false);
+      continue;
+    }
+    if (ch === ")") {
+      const inner = groups.pop() === true;
+      const outer = pattern[i + 1];
+      if (inner && (outer === "*" || outer === "+")) return true;
+      if (inner) groups[groups.length - 1] = true;
+      continue;
+    }
+    if (isQuantifierStart(pattern, i)) {
+      groups[groups.length - 1] = true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate one operator-supplied regex source: bounded length, compiles as a
+ * RegExp, and passes the basic nested-quantifier check. Shared by `zaiWire`
+ * model lists and `contextWindows` rules.
+ */
+function assertSafeRegexSource(pattern: string, path: string): void {
+  assert(
+    pattern.length <= MAX_REGEX_PATTERN_LENGTH,
+    `${path} regex is too long (max ${MAX_REGEX_PATTERN_LENGTH} characters)`,
+  );
+  try {
+    new RegExp(pattern);
+  } catch (err) {
+    throw new ConfigError(`${path} "${pattern}" is not a valid RegExp`, { cause: err });
+  }
+  assert(
+    !hasNestedQuantifier(pattern),
+    `${path} regex "${pattern}" uses nested quantifiers (potential ReDoS) — simplify it`,
+  );
 }
 
 /** Validate the optional `zaiWire` block on an external provider. */
@@ -190,13 +284,7 @@ function validateContextWindows(raw: unknown, path: string): readonly ContextWin
     const entry: unknown = raw[i];
     assert(isRecord(entry), `${path}[${i}] must be an object`);
     const pattern = assertNonEmptyString(entry.pattern, `${path}[${i}].pattern`);
-    try {
-      new RegExp(pattern);
-    } catch (err) {
-      throw new ConfigError(`${path}[${i}].pattern "${pattern}" is not a valid RegExp`, {
-        cause: err,
-      });
-    }
+    assertSafeRegexSource(pattern, `${path}[${i}].pattern`);
     assert(
       typeof entry.tokens === "number" && Number.isInteger(entry.tokens) && entry.tokens > 0,
       `${path}[${i}].tokens must be a positive integer`,
@@ -469,13 +557,14 @@ function externalProviderOriginRaw(p: ExternalProviderConfig): string {
  * discovery and the message-path handlers fetch this origin **with a provider
  * credential attached**, so an operator-set `baseUrl`/`hostTemplate` pointing at
  * `https://169.254.169.254` (IMDS) or an RFC-1918 host would otherwise be a
- * credentialed SSRF on the hot path. `isSecureExternalUrl` only enforces the
- * scheme; this enforces the host.
+ * credentialed SSRF on the hot path.
  *
- * Loopback over plain http is still allowed by `isSecureExternalUrl` for local
- * dev against a mock; that narrow case is permitted here too (explicit
- * localhost), but a *credentialed https* origin pointing at an internal IP is
- * rejected.
+ * Loopback is permitted for local dev against a mock in the exact forms
+ * `isSecureExternalUrl` accepts: the explicit `localhost` literal and the
+ * loopback IP literals `127.0.0.0/8` / `::1` (plain http is allowed by
+ * `isSecureExternalUrl` for localhost and `127.0.0.1` / `[::1]` only). A
+ * credentialed fetch aimed at an internal RFC-1918/link-local/metadata IP is
+ * still rejected.
  */
 export function assertSafeExternalOrigin(origin: string): void {
   let host: string;
@@ -505,8 +594,9 @@ function isBlockedHost(host: string): boolean {
   // never be a real endpoint; reject rather than fetch garbage.
   if (h.startsWith(".")) return true;
 
-  // IPv6 loopback / link-local / unique-local.
-  if (h === "::1") return true;
+  // IPv6 link-local / unique-local. Loopback (::1) is permitted — it matches
+  // the explicit localhost dev allowance in isSecureExternalUrl.
+  if (h === "::1") return false;
   if (h.startsWith("fe80:") || h.startsWith("fe80::")) return true; // link-local
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true; // fc00::/7 unique-local
   // IPv4-mapped IPv6. This function's only caller passes `new URL(origin).hostname`,
@@ -523,7 +613,7 @@ function isBlockedHost(host: string): boolean {
   const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4);
   if (!m) return false; // not an IP literal -> allowed (public DNS name)
   const [a, b] = [Number(m[1]), Number(m[2])];
-  if (a === 127) return true; // loopback 127.0.0.0/8
+  if (a === 127) return false; // loopback 127.0.0.0/8 — local dev allowed
   if (a === 10) return true; // RFC-1918 10.0.0.0/8
   if (a === 169 && b === 254) return true; // link-local / IMDS 169.254.0.0/16
   if (a === 172 && b >= 16 && b <= 31) return true; // RFC-1918 172.16.0.0/12
@@ -918,8 +1008,10 @@ function interpolateEnv(
   return text.replace(ENV_REF, (_match, name: string, fallback: string | undefined) => {
     const value = env[name];
     if (value !== undefined && value !== "") {
-      // Escape characters that would break the surrounding JSON string.
-      return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      // Escape the value for the surrounding JSON string: JSON.stringify
+      // handles backslashes, quotes, and all control characters (\n, \r, \t,
+      // \u0000-\u001f) so an env value can never break JSON parsing.
+      return JSON.stringify(value).slice(1, -1);
     }
     if (fallback !== undefined) return fallback;
     missing.add(name);
@@ -962,8 +1054,9 @@ function stringOrDefault(value: unknown, fallback: string): string {
 
 /**
  * A credentialed external URL must be https:// so the provider API key is not
- * sent over plaintext. http:// is allowed only for an explicit localhost host
- * (local development against a mock/proxy).
+ * sent over plaintext. http:// is allowed for an explicit localhost or the
+ * loopback IP literals `127.0.0.1` / `[::1]` (local development against a
+ * mock/proxy) — exactly the loopback forms `assertSafeExternalOrigin` permits.
  */
 function isSecureExternalUrl(url: string): boolean {
   if (/^https:\/\//i.test(url)) return true;
@@ -977,7 +1070,9 @@ function validateServer(raw: unknown): { host: string; port: number } {
   const host = assertNonEmptyString(raw.host, "config.server.host");
   // `0.0.0.0` binds every interface (incl. VPN/public). It's only appropriate
   // inside the container (compose publishes it on the LAN IP only). Warn if it
-  // appears in the config's own host field.
+  // appears in the config's own host field; configFromText also surfaces this
+  // as a load warning (status/config/doctor). Refusing the bind is the server
+  // layer's responsibility.
   if (host === "0.0.0.0") {
     console.warn(
       "config.server.host is 0.0.0.0 (all interfaces). Prefer 127.0.0.1 or the LAN ${BIND_IP}; reserve 0.0.0.0 for the container, published only on BIND_IP by compose.",
@@ -998,7 +1093,10 @@ function validateServer(raw: unknown): { host: string; port: number } {
  * (every auth call site assumes at least one key) and auth is never bypassed:
  * `extractInboundCredential` can never produce "" so an empty key matches
  * nothing. Ephemeral-prefixed entries are runtime artifacts — stripped and
- * re-minted so a stale one from a GET round-trip never becomes a real key.
+ * re-minted so a stale one from a GET round-trip never becomes a real key. The
+ * shipped `.env.example` placeholder (`INBOUND_KEY_PLACEHOLDER`) is treated
+ * the same way: leaving `PROXY_INBOUND_KEY` at the placeholder is equivalent
+ * to not setting it, so a placeholder is never accepted as a real key.
  */
 function validateInboundAuth(raw: unknown): InboundAuthConfig {
   assert(isRecord(raw), "config.inboundAuth must be an object");
@@ -1006,7 +1104,7 @@ function validateInboundAuth(raw: unknown): InboundAuthConfig {
   const kept: string[] = [];
   for (const k of raw.keys) {
     assert(typeof k === "string", "config.inboundAuth.keys entry must be a string");
-    if (k.length > 0 && !isEphemeralInboundKey(k)) kept.push(k);
+    if (k.length > 0 && k !== INBOUND_KEY_PLACEHOLDER && !isEphemeralInboundKey(k)) kept.push(k);
   }
   if (kept.length === 0) {
     return { keys: [generateEphemeralInboundKey()], ephemeralKey: true };
@@ -1081,6 +1179,21 @@ function validateExternalProviderRegion(
   assert(isRecord(raw), `${where} must be an object`);
   let inactiveReason: string | undefined;
 
+  // Optional structural strings: a present non-string fails fast, never
+  // silently ignored (an ignored workspaceId/region/basePath would change the
+  // built origin without telling the operator).
+  const hostTemplate =
+    raw.hostTemplate === undefined
+      ? undefined
+      : assertString(raw.hostTemplate, `${where}.hostTemplate`);
+  const basePath =
+    raw.basePath === undefined ? undefined : assertString(raw.basePath, `${where}.basePath`);
+  const workspaceId =
+    raw.workspaceId === undefined
+      ? undefined
+      : assertString(raw.workspaceId, `${where}.workspaceId`);
+  const region = raw.region === undefined ? undefined : assertString(raw.region, `${where}.region`);
+
   // modelsUrl is the region's discovery endpoint: required, secure — but an
   // EMPTY string (env ref resolved empty) deactivates just this region.
   const modelsUrl = assertString(raw.modelsUrl, `${where}.modelsUrl`);
@@ -1093,19 +1206,14 @@ function validateExternalProviderRegion(
     );
   }
 
-  if (typeof raw.hostTemplate === "string") {
-    const hostTemplate = raw.hostTemplate as string;
-    const known: Record<string, unknown> = {
-      workspaceId: raw.workspaceId,
-      region: raw.region,
-    };
+  if (hostTemplate !== undefined) {
     for (const match of hostTemplate.matchAll(/\{([^}]+)\}/g)) {
       const placeholder = match[1] as string;
       assert(
-        placeholder in known,
+        placeholder === "workspaceId" || placeholder === "region",
         `${where}.hostTemplate has unknown placeholder {${placeholder}} (expected {workspaceId} or {region})`,
       );
-      const value = known[placeholder];
+      const value = placeholder === "workspaceId" ? workspaceId : region;
       assert(
         typeof value === "string",
         `${where}.${placeholder} must be a string (required by hostTemplate placeholder {${placeholder}})`,
@@ -1123,7 +1231,7 @@ function validateExternalProviderRegion(
   if (raw.credentials !== undefined || raw.credential !== undefined) {
     let pool: CredentialPoolEntry[];
     if (raw.credentials !== undefined) {
-      pool = validateCredentialPool(raw.credentials);
+      pool = validateCredentialPool(raw.credentials, `${where}.credentials`);
     } else {
       const flat = assertString(raw.credential, `${where}.credential`);
       pool = flat === "" ? [] : [{ credential: flat, label: DEFAULT_POOL_LABEL }];
@@ -1142,10 +1250,10 @@ function validateExternalProviderRegion(
 
   return {
     modelsUrl,
-    ...(typeof raw.hostTemplate === "string" ? { hostTemplate: raw.hostTemplate } : {}),
-    ...(typeof raw.basePath === "string" ? { basePath: raw.basePath } : {}),
-    ...(typeof raw.workspaceId === "string" ? { workspaceId: raw.workspaceId } : {}),
-    ...(typeof raw.region === "string" ? { region: raw.region } : {}),
+    ...(hostTemplate !== undefined ? { hostTemplate } : {}),
+    ...(basePath !== undefined ? { basePath } : {}),
+    ...(workspaceId !== undefined ? { workspaceId } : {}),
+    ...(region !== undefined ? { region } : {}),
     ...(credentials !== undefined ? { credentials } : {}),
     ...(credentials !== undefined && credentials.length > 0
       ? { credential: (credentials[0] as CredentialPoolEntry).credential }
@@ -1189,49 +1297,64 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
   // the host/URL reasons below so those stay first).
   const credentials: readonly CredentialPoolEntry[] =
     raw.credentials !== undefined
-      ? validateCredentialPool(raw.credentials)
+      ? validateCredentialPool(raw.credentials, `${where}.credentials`)
       : flatCredential === ""
         ? []
         : [{ credential: flatCredential, label: DEFAULT_POOL_LABEL }];
 
+  // Optional structural strings: present non-string fails fast. `hostTemplate`
+  // presence is tracked from the string value (the only shape that builds an
+  // origin); `workspaceId`/`region` may be absent when no placeholder needs
+  // them, but a wrong-typed value is always a config error.
+  const hostTemplate =
+    raw.hostTemplate === undefined
+      ? undefined
+      : assertString(raw.hostTemplate, `${where}.hostTemplate`);
+  const basePath =
+    raw.basePath === undefined ? undefined : assertString(raw.basePath, `${where}.basePath`);
+  const workspaceId =
+    raw.workspaceId === undefined
+      ? undefined
+      : assertString(raw.workspaceId, `${where}.workspaceId`);
+  const region = raw.region === undefined ? undefined : assertString(raw.region, `${where}.region`);
+  const baseUrlInput =
+    raw.baseUrl === undefined ? undefined : assertString(raw.baseUrl, `${where}.baseUrl`);
+
   // Regions map: validate + PRESERVE (each region independently skippable).
+  // Built on a null prototype so an operator-supplied key can never touch
+  // Object.prototype; dangerous keys are rejected outright.
   let regions: Record<string, ExternalProviderRegion> | undefined;
   if (raw.regions !== undefined) {
     assert(isRecord(raw.regions), `${where}.regions must be an object`);
-    const map: Record<string, ExternalProviderRegion> = {};
+    const map: Record<string, ExternalProviderRegion> = Object.create(null);
     for (const [regionKey, rawRegion] of Object.entries(raw.regions)) {
+      assertSafeMapKey(regionKey, `${where}.regions`);
       map[regionKey] = validateExternalProviderRegion(key, regionKey, rawRegion);
     }
     regions = map;
   }
 
   let inactiveReason: string | undefined;
-  const hasHostTemplate = typeof raw.hostTemplate === "string";
-  if (hasHostTemplate) {
-    const hostTemplate = raw.hostTemplate as string;
+  if (hostTemplate !== undefined) {
     // workspaceId must be a string; an EMPTY one (unset env ref) deactivates
     // the provider rather than silently substituting "" into the host.
-    if (typeof raw.workspaceId !== "string") {
+    if (workspaceId === undefined) {
       throw new ConfigError(
         `${where}.workspaceId must be a string (required when hostTemplate is set)`,
       );
     }
-    if (raw.workspaceId === "") {
+    if (workspaceId === "") {
       inactiveReason ??= `${where}.workspaceId is empty (unset env ref?) — cannot build provider host`;
     }
     // Every {placeholder} in the template must be a known key (typo => fatal)
     // with a string value; an empty value deactivates the provider.
-    const known: Record<string, unknown> = {
-      workspaceId: raw.workspaceId,
-      region: raw.region,
-    };
     for (const match of hostTemplate.matchAll(/\{([^}]+)\}/g)) {
       const placeholder = match[1] as string;
       assert(
-        placeholder in known,
+        placeholder === "workspaceId" || placeholder === "region",
         `${where}.hostTemplate has unknown placeholder {${placeholder}} (expected {workspaceId} or {region})`,
       );
-      const value = known[placeholder];
+      const value = placeholder === "workspaceId" ? workspaceId : region;
       assert(
         typeof value === "string",
         `${where}.${placeholder} must be a string (required by hostTemplate placeholder {${placeholder}})`,
@@ -1244,7 +1367,7 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     // Flat-endpoint provider (or one whose baseUrl is explicitly present):
     // a NON-EMPTY baseUrl must be a secure URL (structural); an empty/absent
     // one is missing info — fatal only for providers with no regions.
-    const baseUrl = assertString(raw.baseUrl, `${where}.baseUrl`);
+    const baseUrl = assertString(baseUrlInput, `${where}.baseUrl`);
     if (baseUrl === "") {
       if (regions === undefined) {
         inactiveReason ??= `${where}.baseUrl is empty (unset env ref?) — provider inactive`;
@@ -1324,11 +1447,11 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     credential: credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : "",
     credentials,
     auth: auth as ProviderAuthStyle,
-    baseUrl: typeof raw.baseUrl === "string" ? raw.baseUrl.replace(/\/+$/, "") : "",
-    ...(typeof raw.hostTemplate === "string" ? { hostTemplate: raw.hostTemplate } : {}),
-    ...(typeof raw.basePath === "string" ? { basePath: raw.basePath } : {}),
-    ...(typeof raw.workspaceId === "string" ? { workspaceId: raw.workspaceId } : {}),
-    ...(typeof raw.region === "string" ? { region: raw.region } : {}),
+    baseUrl: (baseUrlInput ?? "").replace(/\/+$/, ""),
+    ...(hostTemplate !== undefined ? { hostTemplate } : {}),
+    ...(basePath !== undefined ? { basePath } : {}),
+    ...(workspaceId !== undefined ? { workspaceId } : {}),
+    ...(region !== undefined ? { region } : {}),
     countTokens: raw.countTokens === true,
     ...(raw.strictTools === true ? { strictTools: true } : {}),
     ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
@@ -1351,16 +1474,37 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
 function validateExternalProviders(
   providers: Record<string, unknown>,
 ): Record<string, ExternalProviderConfig> {
-  const external: Record<string, ExternalProviderConfig> = {};
+  const external: Record<string, ExternalProviderConfig> = Object.create(null);
   for (const [key, rawProvider] of Object.entries(providers)) {
     if (key === "bedrock") continue;
+    assertSafeMapKey(key, "config.providers");
     external[key] = validateExternalProvider(key, rawProvider);
   }
   return external;
 }
 
+/**
+ * Validate the optional `chatPage` block. Absent → disabled (unchanged
+ * default); a present block must be an object whose `enabled`, when present,
+ * is a boolean — a wrong type fails fast instead of silently coercing false.
+ */
+function validateChatPage(raw: unknown): ChatPageConfig {
+  if (raw === undefined) return { enabled: false };
+  assert(isRecord(raw), "config.chatPage must be an object");
+  assert(
+    raw.enabled === undefined || typeof raw.enabled === "boolean",
+    "config.chatPage.enabled must be a boolean",
+  );
+  return { enabled: raw.enabled === true };
+}
+
 function validateLogging(raw: unknown): LoggingConfig {
-  const rawLogging = isRecord(raw) ? raw : {};
+  assert(raw === undefined || isRecord(raw), "config.logging must be an object");
+  const rawLogging: Record<string, unknown> = isRecord(raw) ? raw : {};
+  assert(
+    rawLogging.enabled === undefined || typeof rawLogging.enabled === "boolean",
+    "config.logging.enabled must be a boolean",
+  );
   const rawTimeout = rawLogging.captureTimeoutMs;
   const captureTimeoutMs =
     typeof rawTimeout === "number" && Number.isInteger(rawTimeout) && rawTimeout > 0
@@ -1425,8 +1569,9 @@ function validateVirtualModels(
 ): Readonly<Record<string, readonly string[]>> | undefined {
   if (raw === undefined) return undefined;
   assert(isRecord(raw), "config.virtualModels must be an object");
-  const out: Record<string, readonly string[]> = {};
+  const out: Record<string, readonly string[]> = Object.create(null);
   for (const [tier, entries] of Object.entries(raw)) {
+    assertSafeMapKey(tier, "config.virtualModels");
     assert(Array.isArray(entries), `config.virtualModels["${tier}"] must be an array`);
     const kept: string[] = [];
     for (const entry of entries) {
@@ -1461,14 +1606,16 @@ function validateExperiments(
 ): Readonly<Record<string, Readonly<Record<string, number>>>> | undefined {
   if (raw === undefined) return undefined;
   assert(isRecord(raw), "config.experiments must be an object");
-  const out: Record<string, Record<string, number>> = {};
+  const out: Record<string, Record<string, number>> = Object.create(null);
   for (const [tier, weightsRaw] of Object.entries(raw)) {
+    assertSafeMapKey(tier, "config.experiments");
     assert(isRecord(weightsRaw), `config.experiments["${tier}"] must be an object`);
     const candidates = virtualModels?.[tier];
     if (candidates === undefined) continue; // unknown tier — dropped (warned at load)
-    const kept: Record<string, number> = {};
+    const kept: Record<string, number> = Object.create(null);
     let hasPositive = false;
     for (const [candidate, weight] of Object.entries(weightsRaw)) {
+      assertSafeMapKey(candidate, `config.experiments["${tier}"]`);
       assert(
         typeof weight === "number",
         `config.experiments["${tier}"]["${candidate}"] must be a number`,
@@ -1597,6 +1744,11 @@ export function validateConfig(raw: unknown): ProxyConfig {
     raw.stickySessions === undefined || typeof raw.stickySessions === "boolean",
     "config.stickySessions must be a boolean",
   );
+  assert(
+    raw.servingChangePing === undefined || typeof raw.servingChangePing === "boolean",
+    "config.servingChangePing must be a boolean",
+  );
+  const chatPage = validateChatPage(raw.chatPage);
   const tokenOptimization = validateTokenOptimization(raw.tokenOptimization);
 
   const config: ProxyConfig = {
@@ -1609,7 +1761,7 @@ export function validateConfig(raw: unknown): ProxyConfig {
     regions,
     providers: { ...(bedrock ? { bedrock } : {}), external },
     logging: validateLogging(raw.logging),
-    chatPage: { enabled: isRecord(raw.chatPage) && raw.chatPage.enabled === true },
+    chatPage,
     limits: validateLimits(raw.limits),
     maxFailoverAttempts: validateMaxFailoverAttempts(raw.maxFailoverAttempts),
     servingChangePing: raw.servingChangePing === true,
@@ -1692,7 +1844,8 @@ async function configFromText(
     throw new ConfigError(`${sourceLabel} is not valid JSON after processing`, { cause: err });
   }
   const validated = validateConfig(parsed);
-  warnDroppedVirtualEntries(parsed, validated);
+  const vmWarnings = droppedVirtualEntryWarnings(parsed, validated);
+  for (const w of vmWarnings) console.warn(`config: ${w}`);
   // A per-type provider field set on the wrong `type` validates but is NEVER
   // read (router.ts wires each field per-type) — report each so an operator
   // does not believe a feature is on when it never runs. Non-fatal: the repo
@@ -1701,7 +1854,16 @@ async function configFromText(
   for (const w of misplaced) console.warn(`config: ${w}`);
   const expWarnings = droppedExperimentWarnings(parsed, validated);
   for (const w of expWarnings) console.warn(`config: ${w}`);
-  const warnings = [...(missing.size > 0 ? [...missing].sort() : []), ...misplaced, ...expWarnings];
+  // The 0.0.0.0 bind warning was already logged by validateServer; it is
+  // surfaced here too so /status.json, /api/config/status, and doctor see it.
+  const hostWarnings = serverHostWarnings(validated);
+  const warnings = [
+    ...(missing.size > 0 ? [...missing].sort() : []),
+    ...hostWarnings,
+    ...misplaced,
+    ...expWarnings,
+    ...vmWarnings,
+  ];
   if (missing.size > 0) {
     const names = [...missing].sort().join(", ");
     console.warn(`config: unset env var(s) resolved empty: ${names}`);
@@ -1710,6 +1872,15 @@ async function configFromText(
     return Object.freeze({ ...validated, loadWarnings: warnings });
   }
   return validated;
+}
+
+/** Load warning for a config whose server.host binds every interface. */
+function serverHostWarnings(config: ProxyConfig): string[] {
+  return config.server.host === "0.0.0.0"
+    ? [
+        "server.host is 0.0.0.0 (binds all network interfaces) — prefer 127.0.0.1 or ${BIND_IP}; reserve 0.0.0.0 for the container",
+      ]
+    : [];
 }
 
 /**
@@ -1748,6 +1919,14 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
       warnings.push(
         `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
       );
+    } else if (
+      p.type === "anthropic" &&
+      p.mapThinkingDisabledToLow === true &&
+      p.passthroughOutputConfig !== true
+    ) {
+      warnings.push(
+        `providers.${key}.mapThinkingDisabledToLow is set but ignored (it is only read for type "anthropic" providers with passthroughOutputConfig: true)`,
+      );
     }
     if (p.type !== "anthropic" && p.sanitizeUnsupportedServerTools === true) {
       warnings.push(
@@ -1767,22 +1946,26 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
 }
 
 /**
- * Warn (load-time only; validateConfig must stay warning-free) about
- * virtualModels entries dropped by validation — unparseable ids, nested
- * `virtual.` tiers, non-strings. The root cause of an empty-after-interpolation
- * entry is already covered by the missing-env warning.
+ * Load warnings for virtualModels entries dropped by validation — unparseable
+ * ids, nested `virtual.` tiers, non-strings (load-time only; validateConfig
+ * stays warning-free). Returned so configFromText both logs them and surfaces
+ * them in `loadWarnings` (/status.json, /api/config/status, doctor). The root
+ * cause of an empty-after-interpolation entry is already covered by the
+ * missing-env warning.
  */
-function warnDroppedVirtualEntries(parsed: unknown, validated: ProxyConfig): void {
-  if (!isRecord(parsed) || !isRecord(parsed.virtualModels)) return;
+function droppedVirtualEntryWarnings(parsed: unknown, validated: ProxyConfig): string[] {
+  if (!isRecord(parsed) || !isRecord(parsed.virtualModels)) return [];
+  const warnings: string[] = [];
   for (const [tier, entries] of Object.entries(parsed.virtualModels)) {
-    if (!Array.isArray(entries)) continue;
+    if (!Array.isArray(entries)) continue; // structural — validateConfig already threw
     const kept = validated.virtualModels?.[tier] ?? [];
     for (const entry of entries) {
-      if (typeof entry === "string" && !kept.includes(entry)) {
-        console.warn(`config: virtualModels["${tier}"] dropped unusable entry "${entry}"`);
-      }
+      if (typeof entry === "string" && kept.includes(entry)) continue;
+      const label = typeof entry === "string" ? `"${entry}"` : JSON.stringify(entry);
+      warnings.push(`virtualModels["${tier}"] dropped unusable entry ${label}`);
     }
   }
+  return warnings;
 }
 
 /**
@@ -1958,15 +2141,31 @@ function restoreExact(s: string, refs: [string, string][]): string {
   return s;
 }
 
+/** A value eligible for component-boundary restoration: one plain URL token
+ *  (letters, digits, `_`, `-`) — never a scheme, domain, path, or query
+ *  syntax, so it can only ever match a whole host label / path segment /
+ *  query value, never an arbitrary literal URL substring. */
+const EMBEDDABLE_ENV_VALUE = /^[A-Za-z0-9_-]+$/;
+
 /**
- * Restore composite fields (e.g. a modelsUrl that embeds `${WORKSPACE_ID}`):
- * substring-replace known env values with their refs. Guarded to values >= 8
- * chars to avoid accidental substring collisions in URLs.
+ * Restore composite fields (e.g. a modelsUrl that embeds `${WORKSPACE_ID}`)
+ * by replacing known env values with their refs ONLY at URL component
+ * boundaries: the value must be a single plain token >= 8 chars and must be
+ * delimited by URL separators (` . : / @ ? & = `) or string edges. This stops
+ * a literal URL substring from being rewritten into `${VAR}` (an env value
+ * like `api.example` or a fragment inside a longer token is ignored).
+ *
+ * Limitation: provenance is not recorded, so a literal URL component that
+ * happens to exactly equal an env value is indistinguishable from an
+ * env-sourced one and is still restored; env values containing URL syntax
+ * (dots, slashes, etc.) are left literal (never restored).
  */
 function restoreEmbedded(s: string, refs: [string, string][]): string {
   let out = s;
   for (const [value, ref] of refs) {
-    if (value.length >= 8 && out.includes(value)) out = out.split(value).join(ref);
+    if (value.length < 8 || !EMBEDDABLE_ENV_VALUE.test(value) || !out.includes(value)) continue;
+    const pattern = new RegExp(`(^|[.:/@?&=])${value}(?=$|[.:/@?#&=])`, "g");
+    out = out.replace(pattern, (_match, prefix: string) => `${prefix}${ref}`);
   }
   return out;
 }

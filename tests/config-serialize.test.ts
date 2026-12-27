@@ -92,6 +92,61 @@ describe("serializeConfig ${ENV} preservation", () => {
     const providers = out.providers as Record<string, Record<string, unknown> | undefined>;
     expect(providers.bedrock?.credential).toBe("${BEDROCK_API_KEY}");
   });
+
+  test("embedded restoration only replaces whole URL component tokens", () => {
+    const cfg = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["k"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        a: {
+          type: "anthropic",
+          credential: "k",
+          auth: "bearer",
+          baseUrl: "https://api.example.com",
+          countTokens: false,
+          // Literal URL containing the env token INSIDE a longer path segment
+          // and an env value with a dot appearing as a literal domain label.
+          modelsUrl: "https://api.example.com/v1/sk-deepseek-secret-xyz789-suffix/models",
+        },
+        b: {
+          type: "anthropic",
+          credential: "k",
+          auth: "bearer",
+          baseUrl: "https://api.example.com",
+          countTokens: false,
+          modelsUrl: "https://api.example.com/v1/models",
+        },
+        c: {
+          type: "anthropic",
+          credential: "k",
+          auth: "bearer",
+          baseUrl: "https://api.example.com",
+          countTokens: false,
+          // Standalone component token: this one IS restored.
+          modelsUrl: "https://api.example.com/v1/my-segment-token/models",
+        },
+      },
+    });
+    const out = serializeConfig(cfg, {
+      ...ENV,
+      SOME_DOMAIN: "api.example",
+      SEGMENT_TOKEN: "my-segment-token",
+    });
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    // Substring inside a longer token is untouched.
+    expect(providers.a?.modelsUrl).toBe(
+      "https://api.example.com/v1/sk-deepseek-secret-xyz789-suffix/models",
+    );
+    // Env value containing URL syntax (a dot) is never embedded.
+    expect(providers.b?.modelsUrl).toBe("https://api.example.com/v1/models");
+    // A standalone URL component still restores to its ref.
+    expect(providers.c?.modelsUrl).toBe("https://api.example.com/v1/${SEGMENT_TOKEN}/models");
+  });
 });
 
 describe("serializeConfig bedrock optionality", () => {

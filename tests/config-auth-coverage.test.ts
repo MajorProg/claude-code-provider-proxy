@@ -227,13 +227,47 @@ describe("loadConfig — dropped virtualModels warn (non-fatal)", () => {
       JSON.stringify({
         ...BASE_RAW,
         virtualModels: {
-          "sonnet-like": ["zai.anthropic.global.glm-5.3", "not-a-canonical-id"],
+          "sonnet-like": ["zai.anthropic.global.glm-5.3", "not-a-canonical-id", 42],
         },
       }),
     );
     const { result, warnings } = await captureWarnAsync(() => loadConfig(path, {}));
     expect(result.virtualModels).toEqual({ "sonnet-like": ["zai.anthropic.global.glm-5.3"] });
     expect(warnings.some((w) => w.includes('virtualModels["sonnet-like"] dropped'))).toBe(true);
+    const loadWarnings = result.loadWarnings ?? [];
+    expect(loadWarnings.some((w) => w.includes('virtualModels["sonnet-like"] dropped'))).toBe(true);
+    expect(loadWarnings.some((w) => w.includes("42"))).toBe(true);
+  });
+});
+
+describe("loadConfig — server.host 0.0.0.0 load warning", () => {
+  test("a 0.0.0.0 bind is flagged in loadWarnings (and still validates)", async () => {
+    const path = join(dir, "config.local.jsonc");
+    writeFileSync(path, JSON.stringify({ ...BASE_RAW, server: { host: "0.0.0.0", port: 8787 } }));
+    const { result } = await captureWarnAsync(() => loadConfig(path, {}));
+    expect(result.server.host).toBe("0.0.0.0");
+    expect((result.loadWarnings ?? []).some((w) => w.includes("0.0.0.0"))).toBe(true);
+  });
+});
+
+describe("loadConfig — dropped experiments with no positive weight warn", () => {
+  test("a tier whose weights are all invalid surfaces in loadWarnings", async () => {
+    const path = join(dir, "config.local.jsonc");
+    writeFileSync(
+      path,
+      JSON.stringify({
+        ...BASE_RAW,
+        virtualModels: { "sonnet-like": ["zai.anthropic.global.glm-5.3"] },
+        experiments: { "sonnet-like": { "zai.anthropic.global.glm-5.3": 0 } },
+      }),
+    );
+    const { result } = await captureWarnAsync(() => loadConfig(path, {}));
+    expect(result.experiments).toBeUndefined();
+    expect(
+      (result.loadWarnings ?? []).some(
+        (w) => w.includes('experiments["sonnet-like"]') && w.includes("no valid positive weights"),
+      ),
+    ).toBe(true);
   });
 });
 

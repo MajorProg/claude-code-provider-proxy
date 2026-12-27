@@ -7,6 +7,7 @@ import {
   awsRegionForPrefix,
   hostForRegion,
   loadConfig,
+  MAX_REGEX_PATTERN_LENGTH,
   serializeConfig,
   validateConfig,
 } from "../src/config.ts";
@@ -122,9 +123,13 @@ describe("assertSafeExternalOrigin (SEC-9 SSRF guard)", () => {
     expect(() => assertSafeExternalOrigin("https://[::ffff:169.254.169.254]")).toThrow(ConfigError);
   });
 
-  test("blocks loopback + RFC-1918 ranges", () => {
-    expect(() => assertSafeExternalOrigin("https://127.0.0.1")).toThrow(ConfigError);
-    expect(() => assertSafeExternalOrigin("https://[::1]")).toThrow(ConfigError);
+  test("permits loopback (same forms isSecureExternalUrl allows) and blocks RFC-1918", () => {
+    // Alignment with isSecureExternalUrl: localhost + loopback literals are the
+    // explicit local-dev allowance; internal/metadata IPs stay blocked.
+    expect(() => assertSafeExternalOrigin("https://127.0.0.1")).not.toThrow();
+    expect(() => assertSafeExternalOrigin("https://127.0.0.2")).not.toThrow();
+    expect(() => assertSafeExternalOrigin("https://[::1]")).not.toThrow();
+    expect(() => assertSafeExternalOrigin("http://127.0.0.1:9000")).not.toThrow();
     expect(() => assertSafeExternalOrigin("https://10.0.0.7")).toThrow(ConfigError);
     expect(() => assertSafeExternalOrigin("https://172.16.5.5")).toThrow(ConfigError);
     expect(() => assertSafeExternalOrigin("https://192.168.1.50")).toThrow(ConfigError);
@@ -204,6 +209,23 @@ describe("validateConfig", () => {
     expect(cfg.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(cfg.inboundAuth.keys[0] === "ccpp-ephemeral-deadbeef").toBe(false);
     expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+  });
+
+  test("the shipped .env.example placeholder key is filtered like an empty key", () => {
+    const placeholder = "change-me-to-a-strong-random-string";
+    const onlyPlaceholder = structuredClone(VALID_RAW);
+    (onlyPlaceholder.inboundAuth as { keys: string[] }).keys = [placeholder];
+    const minted = validateConfig(onlyPlaceholder);
+    expect(minted.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(minted.inboundAuth.keys).not.toContain(placeholder);
+    expect(minted.inboundAuth.ephemeralKey).toBe(true);
+
+    // Alongside a real key the placeholder is dropped, the real key survives.
+    const mixed = structuredClone(VALID_RAW);
+    (mixed.inboundAuth as { keys: string[] }).keys = [placeholder, "real-key"];
+    const kept = validateConfig(mixed);
+    expect(kept.inboundAuth.keys).toEqual(["real-key"]);
+    expect(kept.inboundAuth.ephemeralKey).toBeUndefined();
   });
 
   test("two validations mint different ephemeral keys", () => {
@@ -399,7 +421,6 @@ describe("validateConfig", () => {
       credentials: [
         { credential: "", label: "unset-env-ref" },
         { credential: "primary-key", label: "primary", name: "Chimera Developer 2" },
-        "not-a-record",
         { credential: "secondary-key", name: "" },
       ],
       auth: "bearer",
@@ -413,6 +434,36 @@ describe("validateConfig", () => {
       { credential: "secondary-key" },
     ]);
     expect(cfg.providers.external.zai?.credential).toBe("primary-key");
+  });
+
+  test("non-string / malformed credential pool entries fail fast (structural)", () => {
+    const providerWith = (credentials: unknown) => {
+      const raw = structuredClone(VALID_RAW) as typeof VALID_RAW & {
+        providers: Record<string, unknown>;
+      };
+      raw.providers.zai = {
+        type: "anthropic",
+        credentials,
+        auth: "bearer",
+        baseUrl: "https://api.z.ai/api/anthropic",
+        countTokens: true,
+        modelsUrl: "https://api.z.ai/api/paas/v4/models",
+      };
+      return raw;
+    };
+    expect(() => validateConfig(providerWith("not-an-array"))).toThrow(
+      /credentials must be an array/,
+    );
+    expect(() => validateConfig(providerWith([{ credential: 42 }]))).toThrow(
+      /credentials\[0\]\.credential must be a string/,
+    );
+    expect(() => validateConfig(providerWith(["not-a-record"]))).toThrow(
+      /credentials\[0\] must be an object/,
+    );
+    // Empty string stays missing-info (provider deactivated), not fatal.
+    expect(
+      validateConfig(providerWith([{ credential: "" }])).providers.external.zai?.credentials,
+    ).toEqual([]);
   });
 
   test("a provider with NO credential field at all is inactive, not fatal (pool-only shape)", () => {
@@ -1016,6 +1067,25 @@ describe("loadConfig — misplaced per-type provider fields warn (non-fatal)", (
     expect(cfg.loadWarnings).toBeUndefined();
   });
 
+  test("mapThinkingDisabledToLow without passthroughOutputConfig on anthropic warns", async () => {
+    writeProviders(`"meta": {
+      "type": "anthropic",
+      "credential": "k",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "mapThinkingDisabledToLow": true,
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    }`);
+    const cfg = await loadConfig(path, {});
+    const warnings = cfg.loadWarnings ?? [];
+    const warning = warnings.find((w) => w.includes("providers.meta.mapThinkingDisabledToLow"));
+    expect(warning).toBeDefined();
+    expect(warning).toContain("passthroughOutputConfig");
+    // The field still validates (non-fatal) but is visibly ignored.
+    expect(cfg.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+  });
+
   test("a well-typed provider produces no warning (loadWarnings undefined)", async () => {
     writeProviders(`"zai": {
       "type": "anthropic",
@@ -1115,6 +1185,279 @@ describe("validateConfig — defaultOutputConfigEffort", () => {
         validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER, defaultOutputConfigEffort: bad })),
       ).toThrow(ConfigError);
     }
+  });
+});
+
+describe("validateConfig — prototype-pollution hardening", () => {
+  function setOwn(target: object, key: string, value: unknown): void {
+    Object.defineProperty(target, key, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  }
+
+  test("dangerous provider/region/tier/candidate keys are rejected", () => {
+    for (const key of ["__proto__", "constructor", "prototype"]) {
+      const providersRaw = structuredClone(VALID_RAW) as typeof VALID_RAW & {
+        providers: Record<string, unknown>;
+      };
+      setOwn(providersRaw.providers, key, {
+        type: "anthropic",
+        credential: "k",
+        auth: "bearer",
+        baseUrl: "https://api.example.com",
+        countTokens: false,
+        modelsUrl: "https://api.example.com/models",
+      });
+      expect(() => validateConfig(providersRaw)).toThrow(/reserved prototype property name/);
+
+      const regionsRaw = structuredClone(VALID_RAW) as typeof VALID_RAW & {
+        providers: Record<string, unknown>;
+      };
+      const regions = { "eu-central-1": { modelsUrl: "https://eu.example.com/v1/models" } };
+      setOwn(regions, key, { modelsUrl: "https://eu.example.com/v1/models" });
+      regionsRaw.providers.alibaba = {
+        type: "anthropic",
+        credential: "k",
+        auth: "bearer",
+        countTokens: false,
+        regions,
+      };
+      expect(() => validateConfig(regionsRaw)).toThrow(/reserved prototype property name/);
+
+      const virtualRaw: Record<string, unknown> = {
+        ...structuredClone(VALID_RAW),
+        virtualModels: {},
+      };
+      setOwn(virtualRaw.virtualModels as object, key, ["zai.anthropic.global.glm-5.3"]);
+      expect(() => validateConfig(virtualRaw)).toThrow(/reserved prototype property name/);
+
+      const expTierRaw: Record<string, unknown> = {
+        ...structuredClone(VALID_RAW),
+        virtualModels: { "sonnet-like": ["zai.anthropic.global.glm-5.3"] },
+        experiments: {},
+      };
+      setOwn(expTierRaw.experiments as object, key, { "zai.anthropic.global.glm-5.3": 1 });
+      expect(() => validateConfig(expTierRaw)).toThrow(/reserved prototype property name/);
+
+      const expCandidateRaw: Record<string, unknown> = {
+        ...structuredClone(VALID_RAW),
+        virtualModels: { "sonnet-like": ["zai.anthropic.global.glm-5.3"] },
+        experiments: { "sonnet-like": {} },
+      };
+      setOwn(
+        (expCandidateRaw.experiments as Record<string, object>)["sonnet-like"] as object,
+        key,
+        1,
+      );
+      expect(() => validateConfig(expCandidateRaw)).toThrow(/reserved prototype property name/);
+    }
+  });
+
+  test("validated provider/region/tier maps use null prototypes", () => {
+    const raw = structuredClone(VALID_RAW) as typeof VALID_RAW & {
+      providers: Record<string, unknown>;
+    };
+    raw.providers.zai = {
+      type: "anthropic",
+      credential: "k",
+      auth: "bearer",
+      baseUrl: "https://api.z.ai/api/anthropic",
+      countTokens: true,
+      modelsUrl: "https://api.z.ai/api/paas/v4/models",
+      regions: {
+        "eu-central-1": { modelsUrl: "https://eu.example.com/v1/models" },
+      },
+    };
+    const cfg = validateConfig({
+      ...raw,
+      virtualModels: { "sonnet-like": ["zai.anthropic.global.glm-5.3"] },
+      experiments: { "sonnet-like": { "zai.anthropic.global.glm-5.3": 1 } },
+    });
+    expect(Object.getPrototypeOf(cfg.providers.external)).toBeNull();
+    expect(Object.getPrototypeOf(cfg.providers.external.zai?.regions)).toBeNull();
+    expect(Object.getPrototypeOf(cfg.virtualModels)).toBeNull();
+    expect(Object.getPrototypeOf(cfg.experiments)).toBeNull();
+    expect(Object.getPrototypeOf(cfg.experiments?.["sonnet-like"])).toBeNull();
+  });
+
+  test("hostTemplate placeholders named like Object.prototype members are unknown", () => {
+    for (const placeholder of ["constructor", "toString", "__proto__"]) {
+      const raw = rawWithProvider({
+        ...META_LIKE_PROVIDER,
+        hostTemplate: `{${placeholder}}.example.com`,
+        workspaceId: "ws",
+      });
+      expect(() => validateConfig(raw)).toThrow(/unknown placeholder/);
+    }
+  });
+});
+
+describe("validateConfig — regex safety bounds", () => {
+  test("zaiWire and contextWindows reject over-long patterns", () => {
+    const long = `^${"a".repeat(MAX_REGEX_PATTERN_LENGTH)}$`;
+    const zaiRaw = rawWithProvider({
+      ...META_LIKE_PROVIDER,
+      type: "openai",
+      passthroughOutputConfig: undefined,
+      zaiWire: { forcedThinkingModels: [long], reasoningEffortModels: [] },
+    });
+    expect(() => validateConfig(zaiRaw)).toThrow(/too long/);
+    const cwRaw = rawWithProvider({
+      ...META_LIKE_PROVIDER,
+      contextWindows: [{ pattern: long, tokens: 10 }],
+    });
+    expect(() => validateConfig(cwRaw)).toThrow(/too long/);
+  });
+
+  test("nested-quantifier patterns are rejected; safe nested shapes pass", () => {
+    for (const unsafe of ["(a+)+$", "(?:a*)*", "(a{1,2})+", "(?:[a-z]+)+"]) {
+      const zaiRaw = rawWithProvider({
+        ...META_LIKE_PROVIDER,
+        type: "openai",
+        passthroughOutputConfig: undefined,
+        zaiWire: { forcedThinkingModels: [unsafe], reasoningEffortModels: [] },
+      });
+      expect(() => validateConfig(zaiRaw)).toThrow(/nested quantifiers/);
+      const cwRaw = rawWithProvider({
+        ...META_LIKE_PROVIDER,
+        contextWindows: [{ pattern: unsafe, tokens: 10 }],
+      });
+      expect(() => validateConfig(cwRaw)).toThrow(/nested quantifiers/);
+    }
+    for (const safe of ["^glm-5\\.[2-9]", "^(?:ab)+$", "^[a-z+]+$", "^\\(a+\\)$", "^(a|b)+$"]) {
+      const cwRaw = rawWithProvider({
+        ...META_LIKE_PROVIDER,
+        contextWindows: [{ pattern: safe, tokens: 10 }],
+      });
+      expect(validateConfig(cwRaw).providers.external.p?.contextWindows).toEqual([
+        { pattern: safe, tokens: 10 },
+      ]);
+    }
+  });
+});
+
+describe("validateConfig — optional structural strings fail fast", () => {
+  test("provider-level hostTemplate/basePath/workspaceId/region non-strings throw", () => {
+    for (const [field, value] of [
+      ["hostTemplate", 42],
+      ["basePath", 7],
+      ["workspaceId", true],
+      ["region", []],
+    ] as const) {
+      expect(() =>
+        validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER, [field]: value })),
+      ).toThrow(new RegExp(`${field} must be a string`));
+    }
+  });
+
+  test("region-level hostTemplate/basePath/workspaceId/region non-strings throw", () => {
+    for (const [field, value] of [
+      ["hostTemplate", 42],
+      ["basePath", 7],
+      ["workspaceId", true],
+      ["region", []],
+    ] as const) {
+      const raw = rawWithProvider({
+        type: "anthropic",
+        credential: "k",
+        auth: "bearer",
+        countTokens: false,
+        regions: {
+          "eu-central-1": {
+            modelsUrl: "https://eu.example.com/v1/models",
+            [field]: value,
+          },
+        },
+      });
+      expect(() => validateConfig(raw)).toThrow(new RegExp(`${field} must be a string`));
+    }
+  });
+});
+
+describe("validateConfig — boolean / object type asserts", () => {
+  test("servingChangePing: absent/false/true pass, non-boolean throws", () => {
+    expect(validateConfig(structuredClone(VALID_RAW)).servingChangePing).toBe(false);
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), servingChangePing: true }).servingChangePing,
+    ).toBe(true);
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), servingChangePing: false }).servingChangePing,
+    ).toBe(false);
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), servingChangePing: "yes" }),
+    ).toThrow(/servingChangePing must be a boolean/);
+  });
+
+  test("chatPage.enabled: absent/boolean pass, wrong type or non-object throws", () => {
+    expect(validateConfig(structuredClone(VALID_RAW)).chatPage).toEqual({ enabled: false });
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), chatPage: { enabled: true } }).chatPage,
+    ).toEqual({ enabled: true });
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), chatPage: { enabled: false } }).chatPage,
+    ).toEqual({ enabled: false });
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), chatPage: { enabled: "yes" } }),
+    ).toThrow(/chatPage\.enabled must be a boolean/);
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), chatPage: "yes" })).toThrow(
+      /chatPage must be an object/,
+    );
+  });
+
+  test("logging.enabled: boolean passes, wrong type or non-object throws", () => {
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), logging: { enabled: true } }).logging.enabled,
+    ).toBe(true);
+    expect(
+      validateConfig({ ...structuredClone(VALID_RAW), logging: { enabled: false } }).logging
+        .enabled,
+    ).toBe(false);
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), logging: { enabled: "true" } }),
+    ).toThrow(/logging\.enabled must be a boolean/);
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), logging: "on" })).toThrow(
+      /logging must be an object/,
+    );
+  });
+});
+
+describe("validateConfig — external URL scheme/loopback alignment", () => {
+  test("malformed URLs and non-https/non-loopback-http schemes fail fast", () => {
+    for (const bad of ["ftp://api.example.com", "not a url", "http://api.example.com"]) {
+      expect(() =>
+        validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER, baseUrl: bad })),
+      ).toThrow(ConfigError);
+      expect(() =>
+        validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER, modelsUrl: bad })),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  test("explicit loopback forms accepted by validation are accepted by the runtime guard", () => {
+    for (const url of ["http://localhost:9000", "http://127.0.0.1:9000", "http://[::1]:9000"]) {
+      const cfg = validateConfig(
+        rawWithProvider({ ...META_LIKE_PROVIDER, baseUrl: url, modelsUrl: `${url}/models` }),
+      );
+      expect(cfg.providers.external.p?.baseUrl).toBe(url);
+      // The runtime SSRF guard agrees with validation on every accepted form.
+      expect(() => assertSafeExternalOrigin(url)).not.toThrow();
+    }
+  });
+
+  test("leading-dot degraded modelsUrl still loads while the provider is inactive", () => {
+    const degraded = validateConfig(
+      rawWithProvider({
+        ...META_LIKE_PROVIDER,
+        hostTemplate: "{workspaceId}.{region}.maas.aliyuncs.com",
+        workspaceId: "",
+        region: "eu-central-1",
+        modelsUrl: "https://.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/models",
+      }),
+    );
+    expect(degraded.providers.external.p?.inactiveReason).toContain("workspaceId is empty");
   });
 });
 

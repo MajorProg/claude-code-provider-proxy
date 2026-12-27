@@ -78,6 +78,13 @@ describe("bare ${VAR} (lenient: missing info degrades)", () => {
     const cfg = await loadConfig(path, { TEST_QUOTED_KEY: 'be"d\\rock' });
     expect(cfg.providers.bedrock?.credential).toBe('be"d\\rock');
   });
+
+  test("escapes control characters in env values into valid JSON", async () => {
+    writeConfig("${TEST_CTRL_KEY}");
+    const value = "line1\nline2\r\ttab\u0001end";
+    const cfg = await loadConfig(path, { TEST_CTRL_KEY: value });
+    expect(cfg.providers.bedrock?.credential).toBe(value);
+  });
 });
 
 describe("${VAR:-default} (bash-like default)", () => {
