@@ -18,10 +18,12 @@ import {
   CredentialCooldownStore,
   executeWithFailover,
   isContextTooLong,
+  isProviderThinkingReplayRequired,
   poolEntryIdentities,
 } from "../src/failover.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { Catalog } from "../src/model/catalog.ts";
+import { classifyUpstreamError } from "../src/paths/relay.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
 import { type FetchMock, installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 
@@ -1664,6 +1666,60 @@ describe("fully-cooled count_tokens", () => {
       expect(body.error?.type).toBe("rate_limit_error");
     } finally {
       store.clear();
+    }
+  });
+});
+
+describe("provider-specific thinking-replay 400 is failover-eligible", () => {
+  // DeepSeek deepseek-v4-pro rejects a history assistant tool_use that lacks
+  // its thinking block (live 2026-12-27); the same body is valid on the next
+  // tier candidate, so the 400 must advance instead of surfacing.
+  const DEEPSEEK_THINKING = {
+    status: 400,
+    json: {
+      type: "error",
+      error: {
+        type: "invalid_request_error",
+        message:
+          "The `content[].thinking` in the thinking mode must be passed back to the API. (request_id: x)",
+      },
+    },
+  };
+
+  test("classifier marks only the thinking-replay 400 body (and relay tags the class)", () => {
+    const body = JSON.stringify(DEEPSEEK_THINKING.json);
+    expect(
+      isProviderThinkingReplayRequired(
+        new UpstreamError(400, "Upstream 400", { upstreamBody: body }),
+      ),
+    ).toBe(true);
+    expect(
+      isProviderThinkingReplayRequired(
+        new UpstreamError(400, "Upstream 400", { upstreamBody: '{"error":{"message":"other"}}' }),
+      ),
+    ).toBe(false);
+    expect(
+      isProviderThinkingReplayRequired(
+        new UpstreamError(429, "Upstream 429", { upstreamBody: body }),
+      ),
+    ).toBe(false);
+    expect(classifyUpstreamError(400, body)).toBe("thinking_replay_required");
+  });
+
+  test("a thinking-replay 400 advances to the next key/candidate", async () => {
+    const mock = installFetchMock([DEEPSEEK_THINKING, ANTHROPIC_OK]);
+    try {
+      const res = await handler()(
+        postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests.map((r) => r.url)).toEqual([
+        "https://api.z.ai/api/anthropic/v1/messages",
+        "https://api.z.ai/api/anthropic/v1/messages",
+      ]);
+      expect(mock.requests[1]?.headers.authorization).toBe("Bearer secondary-key");
+    } finally {
+      mock.restore();
     }
   });
 });

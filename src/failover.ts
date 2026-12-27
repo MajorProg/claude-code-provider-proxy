@@ -533,6 +533,26 @@ export function isProviderConversionBug(err: UpstreamError): boolean {
 }
 
 /**
+ * Body signature of a provider-model-specific THINKING REPLAY contract: some
+ * reasoning models (live 2026-12-27: DeepSeek deepseek-v4-pro) reject a history
+ * whose assistant `tool_use` message lacks its `thinking` block with HTTP 400
+ * "The `content[].thinking` in the thinking mode must be passed back to the
+ * API." The body is valid for other tier candidates (z.ai / eurouter), so the
+ * same request succeeds on the next candidate — treat it as failover-eligible
+ * (never a generic 400, and never silently synthesizing thinking blocks).
+ */
+const THINKING_REPLAY_400_PATTERNS: readonly RegExp[] = [
+  /content\[\]\.thinking.*must be passed back/i,
+];
+
+/** True when a 400's body signals the provider's thinking-replay requirement. */
+export function isProviderThinkingReplayRequired(err: UpstreamError): boolean {
+  if (err.status !== 400) return false;
+  const body = err.upstreamBody ?? "";
+  return THINKING_REPLAY_400_PATTERNS.some((re) => re.test(body));
+}
+
+/**
  * Body signature of z.ai's account-scoped Fair Usage 429 (code 1313): "Your
  * account's current usage pattern does not comply with the Fair Usage Policy,
  * and your request frequency has been limited" — applies to every key of the
@@ -558,6 +578,9 @@ function isFailoverEligible(err: unknown): boolean {
     // A 400 matching a known provider conversion bug: the same valid request
     // succeeds on the next candidate — don't surface the provider's bug.
     if (isProviderConversionBug(err)) return true;
+    // A 400 enforcing a model-specific thinking-replay contract (e.g.
+    // DeepSeek deepseek-v4-pro): the body is valid elsewhere in the tier.
+    if (isProviderThinkingReplayRequired(err)) return true;
     return false;
   }
   return err instanceof UpstreamRequestError;

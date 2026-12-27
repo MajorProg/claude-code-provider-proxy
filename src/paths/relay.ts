@@ -485,6 +485,12 @@ const UPSTREAM_ERROR_CLASS_PATTERNS: readonly { readonly cls: string; readonly r
     cls: "reasoning_disabled_unsupported",
     re: /reasoning[_\s-]?effort\s+['"]none['"]\s+is not supported/i,
   },
+  {
+    // Provider-model-specific thinking replay contract (DeepSeek v4-pro
+    // rejects a history assistant tool_use without its thinking block).
+    cls: "thinking_replay_required",
+    re: /content\[\]\.thinking.*must be passed back/i,
+  },
 ];
 
 /** Classify an upstream error body into a known class slug, or undefined. */
