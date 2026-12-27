@@ -10,6 +10,7 @@
  *   - /api/logs/sessions/<id>/<seq> -> one turn (index metadata + decompressed body)
  *   - /api/logs/system              -> prompt/instruction versions + per-version stats
  *   - /api/logs/system/<hash>       -> one version's full content + stats
+ *   - /api/logs/analytics?days=7    -> day × tier × provider aggregates (tab)
  * Built on the shared Tailwind/Alpine shell (window.adminFetch/esc/mdRender/textOf).
  */
 import { renderShell } from "./shell.ts";
@@ -28,6 +29,7 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
       <div class="flex p-2 gap-1 border-b border-slate-200 dark:border-slate-700">
         <button @click="tab='sessions';load()" :class="tab==='sessions'?'bg-indigo-600 text-white':'bg-slate-100 dark:bg-slate-700'" class="flex-1 px-2 py-1.5 rounded text-sm">Sessions</button>
         <button @click="tab='prompts';load()" :class="tab==='prompts'?'bg-indigo-600 text-white':'bg-slate-100 dark:bg-slate-700'" class="flex-1 px-2 py-1.5 rounded text-sm">Prompt Versions</button>
+        <button @click="tab='analytics';load()" :class="tab==='analytics'?'bg-indigo-600 text-white':'bg-slate-100 dark:bg-slate-700'" class="flex-1 px-2 py-1.5 rounded text-sm">Analytics</button>
       </div>
       <div class="overflow-y-auto p-1.5 grow">
         <template x-if="items.length===0"><div class="text-slate-400 text-sm p-2" x-text="loading?'loading…':'nothing captured'"></div></template>
@@ -80,7 +82,10 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
     async load(){
       this.loading=true;this.items=[];this.sel=null;this.detail='';
       try{
-        if(this.tab==='prompts'){
+        if(this.tab==='analytics'){
+          const {data}=await this.j('/api/logs/analytics?days=7');
+          this.detail=this.renderAnalytics(data||[]);
+        }else if(this.tab==='prompts'){
           const {data}=await this.j('/api/logs/system');
           this.items=data.map(v=>({key:v.hash,title:v.hash.slice(0,16),meta:(v.stats?v.stats.turns:0)+' turns · '+v.seenCount+'x seen · '+this.fmtBytes((v.systemBytes||0)+(v.toolsBytes||0)),kind:'prompt',hash:v.hash}));
         }else{
@@ -104,6 +109,18 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
           this.$nextTick(()=>this.wireTurns(it.id));
         }
       }catch(e){console.error('logs: select failed',e);this.detail='<div class="text-red-500">error: '+window.esc(e)+'</div>';}
+    },
+    renderAnalytics(rows){
+      if(!rows.length)return '<div class="text-slate-400 text-sm">No turns in the last 7 days.</div>';
+      let h='<h2 class="text-lg font-semibold mb-3">Analytics — last 7 days (day × tier × provider)</h2>';
+      h+='<div class="overflow-x-auto"><table class="text-sm w-full"><thead><tr class="text-left text-slate-500">';
+      for(const c of ['day','tier','provider','requests','input','output','cache read','thinking','tools','avg ms','errors'])h+='<th class="pr-3 py-1">'+window.esc(c)+'</th>';
+      h+='</tr></thead><tbody>';
+      for(const r of rows){
+        h+='<tr class="border-t border-slate-200 dark:border-slate-700"><td class="pr-3 py-1">'+window.esc(r.day)+'</td><td class="pr-3 py-1 break-all">'+window.esc(r.tier)+'</td><td class="pr-3 py-1">'+window.esc(r.provider)+'</td><td class="pr-3 py-1">'+window.esc(r.requests)+'</td><td class="pr-3 py-1">'+window.esc(r.inputTokens)+'</td><td class="pr-3 py-1">'+window.esc(r.outputTokens)+'</td><td class="pr-3 py-1">'+window.esc(r.cacheReadTokens)+'</td><td class="pr-3 py-1">'+window.esc(r.thinkingTokens)+'</td><td class="pr-3 py-1">'+window.esc(r.toolUseCount)+'</td><td class="pr-3 py-1">'+window.esc(r.avgLatencyMs)+'</td><td class="pr-3 py-1">'+window.esc(r.errors)+'</td></tr>';
+      }
+      h+='</tbody></table></div>';
+      return h;
     },
     turnSummary(t){
       let s='<details class="mb-2 border border-slate-200 dark:border-slate-700 rounded-md" data-turn="'+window.esc(t.seq)+'">';
@@ -153,6 +170,8 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
         h+=this.badge('out '+(body.usage?body.usage.outputTokens:'?')+' tok');
         h+=this.badge(body.streamed?'streamed':'non-stream');
         h+=this.badge((body.backend||'')+'/'+(body.translationPath||''));
+        if(body.telemetry&&body.telemetry.thinkingTokens!=null)h+=this.badge('thinking '+body.telemetry.thinkingTokens+' tok');
+        if(body.telemetry&&body.telemetry.toolUseCount>0)h+=this.badge('tool_use x'+body.telemetry.toolUseCount);
       }
       if(m.modelServed)h+=this.badge('served '+m.modelServed);
       if(m.latencyMs!=null)h+=this.badge(m.latencyMs+' ms');

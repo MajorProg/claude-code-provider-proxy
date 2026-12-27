@@ -21,8 +21,9 @@
 import { DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES, DEFAULT_LOG_MAX_TURN_BYTES } from "../config.ts";
 import { coerceToolInput, isCustomTool } from "../paths/relay.ts";
 import type { LogStore } from "./log-store.ts";
-import type { BodyState, PromptSurface, TurnRecord } from "./log-types.ts";
+import type { BodyState, PromptSurface, TurnRecord, TurnTelemetry } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
+import { metricsRegistry } from "./metrics.ts";
 
 /**
  * Summarize a request's `tools` array into a ToolTrace: which tools were
@@ -104,6 +105,16 @@ export interface CaptureContext {
    * the turn index instead of mapping native model ids back to providers.
    */
   readonly modelServed?: string;
+  /**
+   * Inbound effort the client sent (`output_config.effort`, else
+   * `ccpp_reasoning_effort`), extracted at the trust boundary by the caller.
+   * A short enum string only — never prompt content.
+   */
+  readonly effort?: string;
+  /** Inbound `thinking.type` (`enabled|disabled|adaptive`), when sent. */
+  readonly thinkingType?: string;
+  /** Failover attempts beyond the first that served this turn (metrics). */
+  readonly failoverAttempts?: number;
   readonly requestedAt: string;
 }
 
@@ -128,7 +139,124 @@ interface AnthropicMessageBody {
     input_tokens?: number;
     output_tokens?: number;
     cache_read_input_tokens?: number;
+    output_tokens_details?: { thinking_tokens?: number; reasoning_tokens?: number };
+    reasoning_tokens?: number;
+    thinking_tokens?: number;
   };
+}
+
+/** Bound a telemetry enum string (effort/thinking type) to a short safe token. */
+function telemetryEnum(v: unknown): string | undefined {
+  if (typeof v !== "string") return undefined;
+  const cleaned = v.trim().slice(0, 64);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/**
+ * Extract the inbound effort/thinking enums from a parsed request body:
+ * `output_config.effort` first, else the `ccpp_reasoning_effort` extension;
+ * `thinking.type` for the thinking mode. Best-effort — absent/garbled fields
+ * yield undefined. Exported for the dispatchers + tests.
+ */
+export function extractRequestTelemetry(body: unknown): {
+  effort?: string;
+  thinkingType?: string;
+} {
+  if (typeof body !== "object" || body === null) return {};
+  const record = body as Record<string, unknown>;
+  const outputConfig =
+    typeof record.output_config === "object" && record.output_config !== null
+      ? (record.output_config as Record<string, unknown>)
+      : undefined;
+  const thinking =
+    typeof record.thinking === "object" && record.thinking !== null
+      ? (record.thinking as Record<string, unknown>)
+      : undefined;
+  const effort = telemetryEnum(outputConfig?.effort) ?? telemetryEnum(record.ccpp_reasoning_effort);
+  const thinkingType = telemetryEnum(thinking?.type);
+  return {
+    ...(effort !== undefined ? { effort } : {}),
+    ...(thinkingType !== undefined ? { thinkingType } : {}),
+  };
+}
+
+/**
+ * Thinking/reasoning tokens from an Anthropic-wire `usage` object: primarily
+ * `output_tokens_details.thinking_tokens` (Meta/DeepSeek native wire), with
+ * `reasoning_tokens` spellings as best-effort fallbacks for IR-shaped usage.
+ * Undefined when the upstream reported none (0 is a real, reportable value
+ * and is preserved).
+ */
+export function extractThinkingTokens(usage: unknown): number | undefined {
+  if (typeof usage !== "object" || usage === null) return undefined;
+  const u = usage as Record<string, unknown>;
+  const details =
+    typeof u.output_tokens_details === "object" && u.output_tokens_details !== null
+      ? (u.output_tokens_details as Record<string, unknown>)
+      : undefined;
+  for (const candidate of [
+    details?.thinking_tokens,
+    details?.reasoning_tokens,
+    u.reasoning_tokens,
+    u.thinking_tokens,
+  ]) {
+    if (typeof candidate === "number" && Number.isFinite(candidate) && candidate >= 0) {
+      return Math.floor(candidate);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Assemble the {@link TurnTelemetry} for one captured turn. `toolUseCount` is
+ * always known at capture time (0 when the assistant emitted no tool_use), so
+ * it is always set; the other fields appear only when actually observed.
+ * Returns undefined when there is nothing worth persisting (defensive — the
+ * count normally guarantees an object).
+ */
+function buildTelemetry(
+  ctx: CaptureContext,
+  thinkingTokens: number | undefined,
+  toolUseCount: number,
+): TurnTelemetry {
+  const effort = telemetryEnum(ctx.effort);
+  const thinkingType = telemetryEnum(ctx.thinkingType);
+  return {
+    ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    ...(thinkingType !== undefined ? { thinkingType } : {}),
+    toolUseCount,
+  };
+}
+
+/** Provider label for metrics: first canonical segment of the served model. */
+function metricsProvider(model: string): string {
+  const dot = model.indexOf(".");
+  return dot > 0 ? model.slice(0, dot) : "unknown";
+}
+
+/**
+ * Record one captured turn into the Prometheus registry. Called once per
+ * captured turn at capture completion (stream end included); the server
+ * completion hook skips turns that reached capture, so successes count once.
+ */
+function observeCapturedTurn(ctx: CaptureContext, turn: TurnRecord): void {
+  try {
+    const model = turn.modelServed ?? ctx.canonicalModel;
+    metricsRegistry.observeTurn({
+      provider: metricsProvider(model),
+      model,
+      status: 200,
+      inputTokens: turn.usage.inputTokens,
+      outputTokens: turn.usage.outputTokens,
+      cacheReadTokens: turn.cacheReadTokens,
+      thinkingTokens: turn.telemetry?.thinkingTokens,
+      latencyMs: turn.latencyMs,
+      failoverAttempts: ctx.failoverAttempts ?? (turn.failover ? 1 : 0),
+    });
+  } catch {
+    // Metrics are best-effort telemetry; never disturb capture.
+  }
 }
 
 /**
@@ -545,6 +673,7 @@ async function captureNonStreaming(
       ...(typeof body.usage?.cache_read_input_tokens === "number"
         ? { cacheReadTokens: body.usage.cache_read_input_tokens }
         : {}),
+      telemetry: buildTelemetry(ctx, extractThinkingTokens(body.usage), toolCalls.length),
       toolCalls,
       bodyState: meter.bodyState,
       requestedAt: ctx.requestedAt,
@@ -552,6 +681,7 @@ async function captureNonStreaming(
       ...(latencyMs !== undefined ? { latencyMs } : {}),
     };
     await store.recordTurn(turn);
+    observeCapturedTurn(ctx, turn);
   } finally {
     meter.dispose();
   }
@@ -595,6 +725,12 @@ export class AnthropicStreamAccumulator {
    * reported zero.
    */
   cacheReadTokens: number | null = null;
+  /**
+   * Thinking/reasoning tokens from `usage.output_tokens_details.thinking_tokens`
+   * (message_start or message_delta). Null when the upstream reported none —
+   * distinct from a reported zero.
+   */
+  thinkingTokens: number | null = null;
   stopReason: string | null = null;
 
   constructor(budget: CaptureBudget = sharedCaptureBudget) {
@@ -660,6 +796,8 @@ export class AnthropicStreamAccumulator {
       if (typeof msg?.usage?.cache_read_input_tokens === "number") {
         this.cacheReadTokens = msg.usage.cache_read_input_tokens;
       }
+      const thinking = extractThinkingTokens(msg?.usage);
+      if (thinking !== undefined) this.thinkingTokens = thinking;
     } else if (type === "content_block_start") {
       const index = ev.index as number;
       const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
@@ -709,6 +847,8 @@ export class AnthropicStreamAccumulator {
       if (typeof usage?.cache_read_input_tokens === "number") {
         this.cacheReadTokens = usage.cache_read_input_tokens;
       }
+      const thinking = extractThinkingTokens(usage);
+      if (thinking !== undefined) this.thinkingTokens = thinking;
     }
   }
 
@@ -922,6 +1062,7 @@ function captureStreaming(
         stopReason: acc.stopReason,
         usage: { inputTokens: acc.inputTokens, outputTokens: acc.outputTokens },
         ...(acc.cacheReadTokens !== null ? { cacheReadTokens: acc.cacheReadTokens } : {}),
+        telemetry: buildTelemetry(ctx, acc.thinkingTokens ?? undefined, acc.toolCalls.length),
         toolCalls: acc.toolCalls,
         bodyState,
         requestedAt: ctx.requestedAt,
@@ -929,6 +1070,7 @@ function captureStreaming(
         ...(latencyMs !== undefined ? { latencyMs } : {}),
       };
       await store.recordTurn(turn);
+      observeCapturedTurn(ctx, turn);
     } catch (err) {
       await reader.cancel(err).catch(() => {});
       logger.warn("log capture failed (streaming)", {

@@ -143,6 +143,7 @@ describe("schema + pragmas", () => {
       "prompt_versions",
       "sessions",
       "sqlite_sequence",
+      "turn_telemetry",
       "turns",
     ]);
 

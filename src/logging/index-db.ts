@@ -42,6 +42,7 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import {
+  type AnalyticsRow,
   BODY_STATES,
   type BodyState,
   ERROR_CLASSES,
@@ -55,6 +56,8 @@ import {
   type SessionSummary,
   type ToolCallShape,
   type TurnMeta,
+  type TurnTelemetry,
+  type TurnTelemetryRecord,
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
 
@@ -148,6 +151,19 @@ const SCHEMA_SQL: readonly string[] = [
      to_label TEXT,
      reason TEXT
    )`,
+  // Extended per-turn telemetry (thinking tokens, inbound effort/thinking,
+  // tool_use count). A NEW table — not new columns on `turns` — because there
+  // is no column migration for existing index.db files: `CREATE TABLE IF NOT
+  // EXISTS` adds it on open to old databases too, and legacy turns simply have
+  // no row (analytics LEFT JOINs and COALESCEs to 0). Written in the SAME
+  // transaction as the turn row, keyed by its `turn_id`.
+  `CREATE TABLE IF NOT EXISTS turn_telemetry (
+     turn_id INTEGER PRIMARY KEY REFERENCES turns(turn_id),
+     thinking_tokens INTEGER,
+     effort TEXT,
+     thinking_type TEXT,
+     tool_use_count INTEGER
+   )`,
   "CREATE INDEX IF NOT EXISTS idx_turns_requested_at ON turns(requested_at)",
   "CREATE INDEX IF NOT EXISTS idx_turns_prompt_version ON turns(prompt_version)",
   "CREATE INDEX IF NOT EXISTS idx_turns_model_served ON turns(model_served)",
@@ -181,6 +197,74 @@ const SQL_DELETE_FAILOVER = "DELETE FROM failover_events WHERE turn_id = ?";
 
 const SQL_INSERT_FAILOVER = `INSERT INTO failover_events (turn_id, from_label, to_label, reason)
   VALUES (?, ?, ?, ?)`;
+
+/**
+ * One telemetry row for a turn. Upserted (not plain INSERT) so a spool replay
+ * of the same batch is idempotent, mirroring the failover-events replace
+ * semantics in the same transaction.
+ */
+const SQL_UPSERT_TELEMETRY = `INSERT INTO turn_telemetry
+  (turn_id, thinking_tokens, effort, thinking_type, tool_use_count)
+  VALUES (?, ?, ?, ?, ?)
+  ON CONFLICT(turn_id) DO UPDATE SET
+    thinking_tokens = excluded.thinking_tokens,
+    effort = excluded.effort,
+    thinking_type = excluded.thinking_type,
+    tool_use_count = excluded.tool_use_count`;
+
+const SQL_GET_TELEMETRY = `SELECT turn_id, thinking_tokens, effort, thinking_type, tool_use_count
+  FROM turn_telemetry WHERE turn_id = ?`;
+
+/**
+ * Analytics aggregation: day × requested tier × provider over the last N days.
+ *
+ *   - day: `substr(requested_at, 1, 10)` (ISO date prefix).
+ *   - tier: `model_requested` verbatim, EXCEPT virtual ids
+ *     (`virtual.<backend>.<profile>.<tier>`) which collapse to the tier name
+ *     (the segment after the third dot) — the candidate that served varies,
+ *     the tier the client asked for is the reporting dimension.
+ *   - provider: first dot-segment of the canonical `model_served`. Legacy rows
+ *     whose `model_served` is a BARE native id (`muse-ember-1.1`,
+ *     `glm-5.4` — dots, but the second segment is not a known backend) report
+ *     as `legacy:<native id>` instead of a bogus first segment; unknown/null
+ *     served models report as `unknown`.
+ *   - errors: rows with a non-NULL `error_class`.
+ *   - thinking/tool counts come from `turn_telemetry` (LEFT JOIN — legacy
+ *     turns without a telemetry row contribute 0).
+ */
+const ANALYTICS_TIER_EXPR = `CASE
+  WHEN t.model_requested IS NULL THEN 'unknown'
+  WHEN t.model_requested LIKE 'virtual.%.%.%' THEN
+    substr(
+      substr(substr(t.model_requested, 9), instr(substr(t.model_requested, 9), '.') + 1),
+      instr(substr(substr(t.model_requested, 9), instr(substr(t.model_requested, 9), '.') + 1), '.') + 1)
+  ELSE t.model_requested END`;
+
+const ANALYTICS_PROVIDER_EXPR = `CASE
+  WHEN t.model_served IS NULL THEN 'unknown'
+  WHEN t.model_served LIKE '%.anthropic.%.%'
+    OR t.model_served LIKE '%.openai.%.%'
+    OR t.model_served LIKE '%.converse.%.%'
+    OR t.model_served LIKE '%.mantle.%.%'
+  THEN substr(t.model_served, 1, instr(t.model_served, '.') - 1)
+  ELSE 'legacy:' || t.model_served END`;
+
+const SQL_ANALYTICS = `SELECT substr(t.requested_at, 1, 10) AS day,
+    ${ANALYTICS_TIER_EXPR} AS tier,
+    ${ANALYTICS_PROVIDER_EXPR} AS provider,
+    COUNT(*) AS requests,
+    COALESCE(SUM(t.input_tokens), 0) AS inputTokens,
+    COALESCE(SUM(t.output_tokens), 0) AS outputTokens,
+    COALESCE(SUM(t.cache_read_tokens), 0) AS cacheReadTokens,
+    COALESCE(SUM(tel.thinking_tokens), 0) AS thinkingTokens,
+    COALESCE(SUM(tel.tool_use_count), 0) AS toolUseCount,
+    AVG(t.latency_ms) AS avgLatencyMs,
+    COALESCE(SUM(CASE WHEN t.error_class IS NOT NULL THEN 1 ELSE 0 END), 0) AS errors
+  FROM turns t
+  LEFT JOIN turn_telemetry tel ON tel.turn_id = t.turn_id
+  WHERE t.requested_at >= ?
+  GROUP BY day, tier, provider
+  ORDER BY day ASC, tier ASC, provider ASC`;
 
 /**
  * Prompt-version METADATA row. The three legacy inline JSON columns are written
@@ -362,6 +446,11 @@ export interface TurnRow {
   readonly subagentOf?: number | null;
   /** Credential-pool transitions observed while serving this turn. */
   readonly failoverEvents?: readonly FailoverEvent[];
+  /**
+   * Extended telemetry for this turn, written to `turn_telemetry` in the same
+   * transaction. Omitted/null = no telemetry row.
+   */
+  readonly telemetry?: TurnTelemetry | null;
 }
 
 /**
@@ -480,6 +569,28 @@ interface SessionDbRow {
   outputTokens: number;
   firstAt: string;
   lastAt: string;
+}
+
+interface TelemetryDbRow {
+  turn_id: number;
+  thinking_tokens: number | null;
+  effort: string | null;
+  thinking_type: string | null;
+  tool_use_count: number | null;
+}
+
+interface AnalyticsDbRow {
+  day: string;
+  tier: string;
+  provider: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  thinkingTokens: number;
+  toolUseCount: number;
+  avgLatencyMs: number | null;
+  errors: number;
 }
 
 interface StatsAggDbRow {
@@ -779,6 +890,46 @@ export class IndexDb {
   getTurn(sessionId: string, seq: number): TurnMeta | null {
     const row = this.#prep(SQL_GET_TURN).get(sessionId, seq) as TurnDbRow | null;
     return row ? toTurnMeta(row) : null;
+  }
+
+  /** Extended telemetry for one turn by `turn_id`, or null when none was captured. */
+  getTurnTelemetry(turnId: number): TurnTelemetryRecord | null {
+    const row = this.#prep(SQL_GET_TELEMETRY).get(turnId) as TelemetryDbRow | null;
+    if (!row) return null;
+    return {
+      turnId: row.turn_id,
+      ...(row.thinking_tokens !== null ? { thinkingTokens: row.thinking_tokens } : {}),
+      ...(row.effort !== null ? { effort: row.effort } : {}),
+      ...(row.thinking_type !== null ? { thinkingType: row.thinking_type } : {}),
+      ...(row.tool_use_count !== null ? { toolUseCount: row.tool_use_count } : {}),
+    };
+  }
+
+  /**
+   * Per-day × tier × provider aggregates over the last `days` days (window:
+   * `requested_at >= now - days`), computed in SQL over `turns` LEFT JOIN
+   * `turn_telemetry`. See SQL_ANALYTICS for the tier/provider derivation
+   * (virtual tiers collapse to the tier name; bare legacy native ids report
+   * as `legacy:<id>`). `avgLatencyMs` is 0 for a bucket with no latency data.
+   * Read-only; safe to call on the reader connection while the writer commits.
+   */
+  analytics(days: number, now: Date = new Date()): AnalyticsRow[] {
+    const bounded = Number.isFinite(days) ? Math.min(90, Math.max(1, Math.floor(days))) : 7;
+    const cutoff = new Date(now.getTime() - bounded * MS_PER_DAY).toISOString();
+    const rows = this.#prep(SQL_ANALYTICS).all(cutoff) as AnalyticsDbRow[];
+    return rows.map((r) => ({
+      day: r.day,
+      tier: r.tier,
+      provider: r.provider,
+      requests: r.requests,
+      inputTokens: r.inputTokens,
+      outputTokens: r.outputTokens,
+      cacheReadTokens: r.cacheReadTokens,
+      thinkingTokens: r.thinkingTokens,
+      toolUseCount: r.toolUseCount,
+      avgLatencyMs: r.avgLatencyMs === null ? 0 : Math.round(r.avgLatencyMs),
+      errors: r.errors,
+    }));
   }
 
   /**
@@ -1084,6 +1235,18 @@ export class IndexDb {
         turnId = found?.turn_id ?? 0;
       }
       ids.push(turnId);
+      // Extended telemetry rides in the SAME transaction, keyed to the turn.
+      // Upserted so a spool replay replaces rather than duplicates.
+      const telemetry = row.telemetry;
+      if (turnId > 0 && telemetry != null) {
+        this.#prep(SQL_UPSERT_TELEMETRY).run(
+          turnId,
+          telemetry.thinkingTokens ?? null,
+          telemetry.effort ?? null,
+          telemetry.thinkingType ?? null,
+          telemetry.toolUseCount ?? null,
+        );
+      }
       const events = row.failoverEvents;
       if (turnId > 0 && events && events.length > 0) {
         // Replace any prior rows for this turn so a spool replay is idempotent
