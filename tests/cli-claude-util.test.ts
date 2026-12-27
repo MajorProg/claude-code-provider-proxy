@@ -178,6 +178,32 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME" in full).toBe(false);
   });
 
+  test("writes managed client switches only when provided; drops stale ones from prevEnv", () => {
+    const none = buildClaudeEnv(baseInput, {
+      ENABLE_TOOL_SEARCH: "true",
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+      KEEP_ME: "yes",
+    });
+    expect("ENABLE_TOOL_SEARCH" in none).toBe(false);
+    expect("CLAUDE_CODE_AUTO_MODE_SERVER" in none).toBe(false);
+    expect(none.KEEP_ME).toBe("yes");
+
+    const withExtra = buildClaudeEnv(
+      {
+        ...baseInput,
+        extraEnv: {
+          ENABLE_TOOL_SEARCH: "true",
+          CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+          CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: "64",
+        },
+      },
+      {},
+    );
+    expect(withExtra.ENABLE_TOOL_SEARCH).toBe("true");
+    expect(withExtra.CLAUDE_CODE_AUTO_MODE_SERVER).toBe("0");
+    expect(withExtra.CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS).toBe("64");
+  });
+
   test("drops stale alias-metadata keys from prevEnv when unset in .env", () => {
     const env = buildClaudeEnv(baseInput, {
       ANTHROPIC_DEFAULT_OPUS_MODEL_NAME: "Old name",

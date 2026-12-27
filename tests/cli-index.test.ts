@@ -113,6 +113,7 @@ describe("claudeModels", () => {
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
       aliasMeta: {},
+      extraEnv: {},
     });
   });
 
@@ -147,6 +148,7 @@ describe("claudeModels", () => {
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
       aliasMeta: {},
+      extraEnv: {},
     });
   });
 
@@ -212,6 +214,24 @@ describe("claudeModels", () => {
       ].join("\n"),
     );
     expect(claudeModels(env).maxContextTokens).toBe("1000000");
+  });
+
+  test("reads optional Claude Code client switches into extraEnv (trimmed, blanks skipped)", () => {
+    const env = join(dir, ".env");
+    writeFileSync(
+      env,
+      [
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "ENABLE_TOOL_SEARCH= true ",
+        "CLAUDE_CODE_AUTO_MODE_SERVER=0",
+        "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS=",
+        "",
+      ].join("\n"),
+    );
+    expect(claudeModels(env).extraEnv).toEqual({
+      ENABLE_TOOL_SEARCH: "true",
+      CLAUDE_CODE_AUTO_MODE_SERVER: "0",
+    });
   });
 
   test("maxContextTokens is undefined when the key is absent or blank", () => {

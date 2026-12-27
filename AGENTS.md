@@ -93,7 +93,11 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `ANTHROPIC_DEFAULT_OPUS_MODEL` — on third-party providers that's also Claude
   Code's auto-fallback target — `ANTHROPIC_DEFAULT_FABLE_MODEL`,
   `ANTHROPIC_DEFAULT_MODEL`,
-  `CLAUDE_CODE_SUBAGENT_MODEL`, `ANTHROPIC_CUSTOM_MODEL_OPTION`; the pure env
+  `CLAUDE_CODE_SUBAGENT_MODEL`, `ANTHROPIC_CUSTOM_MODEL_OPTION`; optional
+  client feature switches managed from `.env` (`ENABLE_TOOL_SEARCH`,
+  `CLAUDE_CODE_AUTO_MODE_SERVER`, `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS` —
+  `CLAUDE_EXTRA_ENV_VARS`; written/removed in settings.json when set/cleared
+  in `.env`); the pure env
   builder `buildClaudeEnv` in `src/cli/claude.ts` is the testable seam), never
   in `src/`. `ANTHROPIC_SMALL_FAST_MODEL` is deprecated upstream — kept only as
   a legacy fallback while `.env` still carries it.

@@ -49,6 +49,22 @@ export function aliasMetaVarBase(alias: ClaudeAlias): string {
   return `ANTHROPIC_DEFAULT_${alias.toUpperCase()}_MODEL`;
 }
 
+/**
+ * Extra Claude Code client env switches managed from .env (optional — only
+ * written to ~/.claude/settings.json when set in .env; removed again when
+ * cleared from .env). These are client-side feature flags, not model ids:
+ *   - ENABLE_TOOL_SEARCH: Anthropic tool-search beta (deferred/lazy tools).
+ *   - CLAUDE_CODE_AUTO_MODE_SERVER: `0` disables the auto-mode classifier call.
+ *   - CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS: subagent fan-out cap.
+ */
+export const CLAUDE_EXTRA_ENV_VARS = [
+  "ENABLE_TOOL_SEARCH",
+  "CLAUDE_CODE_AUTO_MODE_SERVER",
+  "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
+] as const;
+export type ClaudeExtraEnvVar = (typeof CLAUDE_EXTRA_ENV_VARS)[number];
+export type ClaudeExtraEnv = Readonly<Partial<Record<ClaudeExtraEnvVar, string>>>;
+
 export interface ClaudeSettingsInput {
   baseUrl: string;
   authToken: string;
@@ -93,6 +109,11 @@ export interface ClaudeSettingsInput {
    * gateways, keyed by alias (e.g. "opus" → { name, capabilities }).
    */
   aliasMeta?: ClaudeAliasMetaMap;
+  /**
+   * Optional Claude Code client feature switches forwarded verbatim from .env
+   * (see {@link CLAUDE_EXTRA_ENV_VARS}). Omitted keys are not written.
+   */
+  extraEnv?: ClaudeExtraEnv;
 }
 
 /**
@@ -125,6 +146,9 @@ export function buildClaudeEnv(
     delete cleanedPrev[`${base}_DESCRIPTION`];
     delete cleanedPrev[`${base}_SUPPORTED_CAPABILITIES`];
   }
+  // Managed client switches: .env is the sole source — drop stale values from
+  // a prior settings.json so clearing one in .env also removes it here.
+  for (const name of CLAUDE_EXTRA_ENV_VARS) delete cleanedPrev[name];
   return {
     ...cleanedPrev,
     ANTHROPIC_BASE_URL: input.baseUrl,
@@ -152,6 +176,12 @@ export function buildClaudeEnv(
     ...metaEntries("fable"),
     ...metaEntries("sonnet"),
     ...metaEntries("haiku"),
+    ...Object.fromEntries(
+      CLAUDE_EXTRA_ENV_VARS.flatMap((name) => {
+        const value = input.extraEnv?.[name];
+        return value ? [[name, value]] : [];
+      }),
+    ),
   };
 }
 

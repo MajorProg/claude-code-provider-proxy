@@ -42,9 +42,11 @@ import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.
 import {
   aliasMetaVarBase,
   CLAUDE_ALIASES,
+  CLAUDE_EXTRA_ENV_VARS,
   type ClaudeAlias,
   type ClaudeAliasMeta,
   type ClaudeAliasMetaMap,
+  type ClaudeExtraEnv,
   type ClaudeSettingsInput,
   writeClaudeSettings,
 } from "./claude.ts";
@@ -246,6 +248,7 @@ export function claudeModels(envPath: string): {
   customModelOptionName: string | undefined;
   customModelOptionDescription: string | undefined;
   aliasMeta: ClaudeAliasMetaMap;
+  extraEnv: ClaudeExtraEnv;
 } {
   const mainModel = getEnvValue(envPath, "ANTHROPIC_MODEL")?.trim();
   if (!mainModel) {
@@ -284,6 +287,12 @@ export function claudeModels(envPath: string): {
     };
     if (Object.keys(entry).length > 0) aliasMeta[alias] = entry;
   }
+  // Optional Claude Code client switches (only set when present + non-empty).
+  const extraEnv: Partial<Record<(typeof CLAUDE_EXTRA_ENV_VARS)[number], string>> = {};
+  for (const name of CLAUDE_EXTRA_ENV_VARS) {
+    const value = opt(name);
+    if (value !== undefined) extraEnv[name] = value;
+  }
   return {
     mainModel,
     fastModel: legacyFast ?? mainModel,
@@ -299,6 +308,7 @@ export function claudeModels(envPath: string): {
     customModelOptionName: opt("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"),
     customModelOptionDescription: opt("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION"),
     aliasMeta,
+    extraEnv,
   };
 }
 
@@ -329,6 +339,7 @@ function claudeSettingsInput(
       ? { customModelOptionDescription: models.customModelOptionDescription }
       : {}),
     aliasMeta: models.aliasMeta,
+    extraEnv: models.extraEnv,
   };
 }
 
