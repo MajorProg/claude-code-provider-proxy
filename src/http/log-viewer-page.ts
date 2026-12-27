@@ -51,7 +51,12 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
   const script = `
   function logs(){return{
     tab:'sessions', items:[], sel:null, detail:'', loading:false,
+    loadSeq:0, selSeq:0,
     init(){this.load();},
+    // Encode a path segment. Server detail routes decodeURIComponent'd params
+    // and currently allow only [A-Za-z0-9_-] for session ids (the writer
+    // stores [A-Za-z0-9._-]); dotted session ids need a server-side route fix.
+    seg(s){return encodeURIComponent(String(s));},
     async j(u){const r=await window.adminFetch(u);if(!r.ok)throw new Error('GET '+u+' failed: '+r.status);return r.json();},
     // ZIP exports are gated (they contain captured content), so they can't be
     // plain <a> downloads — fetch with the admin key, then save the blob.
@@ -80,35 +85,50 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
     },
     errBadge(ec){return ec?' '+this.badge('error: '+ec,'bg-rose-100 dark:bg-rose-900/40 text-rose-800 dark:text-rose-200'):'';},
     async load(){
+      const seq=++this.loadSeq;
+      // A tab switch / new load invalidates any in-flight select response too.
+      this.selSeq++;
       this.loading=true;this.items=[];this.sel=null;this.detail='';
       try{
         if(this.tab==='analytics'){
           const {data}=await this.j('/api/logs/analytics?days=7');
+          if(seq!==this.loadSeq)return;
           this.detail=this.renderAnalytics(data||[]);
         }else if(this.tab==='prompts'){
           const {data}=await this.j('/api/logs/system');
+          if(seq!==this.loadSeq)return;
           this.items=data.map(v=>({key:v.hash,title:v.hash.slice(0,16),meta:(v.stats?v.stats.turns:0)+' turns · '+v.seenCount+'x seen · '+this.fmtBytes((v.systemBytes||0)+(v.toolsBytes||0)),kind:'prompt',hash:v.hash}));
         }else{
           const {data}=await this.j('/api/logs/sessions');
+          if(seq!==this.loadSeq)return;
           this.items=data.map(s=>({key:s.id,title:s.id,meta:s.turnCount+' turns · in '+s.inputTokens+' / out '+s.outputTokens+' tok',kind:'session',id:s.id}));
         }
-      }catch(e){console.error('logs: load failed',e);this.items=[];this.detail='<div class="text-red-500">error: '+window.esc(e)+'</div>';}
-      this.loading=false;
+      }catch(e){
+        if(seq!==this.loadSeq)return;
+        console.error('logs: load failed',e);this.items=[];this.detail='<div class="text-red-500">error: '+window.esc(e)+'</div>';
+      }
+      if(seq===this.loadSeq)this.loading=false;
     },
     async select(it){
+      const seq=++this.selSeq;
       this.sel=it;this.detail='<div class="text-slate-400">loading…</div>';
       try{
         if(it.kind==='prompt'){
-          const rec=await this.j('/api/logs/system/'+encodeURIComponent(it.hash));
+          const rec=await this.j('/api/logs/system/'+this.seg(it.hash));
+          if(seq!==this.selSeq)return;
           this.detail=this.renderPrompt(rec);
         }else{
-          const {data}=await this.j('/api/logs/sessions/'+encodeURIComponent(it.id));
+          const {data}=await this.j('/api/logs/sessions/'+this.seg(it.id));
+          if(seq!==this.selSeq)return;
           let h='<h2 class="text-lg font-semibold mb-3">Session '+window.esc(it.id)+'</h2>';
           for(const t of data){h+=this.turnSummary(t);}
           this.detail=h;
-          this.$nextTick(()=>this.wireTurns(it.id));
+          this.$nextTick(()=>{ if(seq===this.selSeq) this.wireTurns(it.id); });
         }
-      }catch(e){console.error('logs: select failed',e);this.detail='<div class="text-red-500">error: '+window.esc(e)+'</div>';}
+      }catch(e){
+        if(seq!==this.selSeq)return;
+        console.error('logs: select failed',e);this.detail='<div class="text-red-500">error: '+window.esc(e)+'</div>';
+      }
     },
     renderAnalytics(rows){
       if(!rows.length)return '<div class="text-slate-400 text-sm">No turns in the last 7 days.</div>';
@@ -143,9 +163,10 @@ export function renderLogViewerHtml(chatEnabled: boolean): string {
           if(box.dataset.loaded)return;box.dataset.loaded='1';box.innerHTML='<div class="text-slate-400 text-sm">loading…</div>';
           try{
             const seq=d.getAttribute('data-turn');
-            const r=await this.j('/api/logs/sessions/'+encodeURIComponent(id)+'/'+encodeURIComponent(seq));
+            const r=await this.j('/api/logs/sessions/'+this.seg(id)+'/'+this.seg(seq));
+            if(!box.isConnected)return;
             box.innerHTML=this.renderTurn(r.meta,r.body);
-          }catch(e){console.error('logs: turn load failed',e);box.dataset.loaded='';box.innerHTML='<div class="text-red-500">error: '+window.esc(e)+'</div>';}
+          }catch(e){console.error('logs: turn load failed',e);box.dataset.loaded='';if(box.isConnected)box.innerHTML='<div class="text-red-500">error: '+window.esc(e)+'</div>';}
         });
       });
     },

@@ -56,6 +56,7 @@ export function renderChatPageHtml(): string {
     models:[], model:'', providerFilter:'', modelSearch:'',
     system:'You are a helpful assistant.', stream:true,
     input:'', messages:[], pending:false, usageLine:'',
+    gen:0, ctrl:null,
     async init(){
       try{const {data}=await (await fetch('/v1/models')).json();
         this.models=data.map(m=>m.id).sort();
@@ -76,7 +77,14 @@ export function renderChatPageHtml(): string {
       const list=this.filteredModels();
       if(!list.includes(this.model)) this.model=list.length?list[0]:'';
     },
-    reset(){this.messages=[];this.usageLine='';},
+    // Reset aborts any in-flight stream and bumps the generation so late
+    // chunks/errors from the old request are ignored instead of writing into
+    // the cleared thread or wedging pending=true.
+    reset(){
+      this.gen++;
+      if(this.ctrl){try{this.ctrl.abort();}catch(_){}this.ctrl=null;}
+      this.messages=[];this.usageLine='';this.pending=false;
+    },
     async send(){
       const text=this.input.trim(); if(!text||this.pending)return;
       this.input=''; this.messages.push({role:'user',text});
@@ -84,36 +92,82 @@ export function renderChatPageHtml(): string {
       // so Alpine tracks updates (a captured local object ref would not react).
       const idx=this.messages.push({role:'assistant',text:''})-1;
       this.pending=true;
+      const gen=this.gen;
+      const ctrl=typeof AbortController!=='undefined'?new AbortController():null;
+      this.ctrl=ctrl;
       // Build Anthropic messages array from the thread (drop the empty placeholder).
       const apiMessages=this.messages.slice(0,idx).map(m=>({role:m.role,content:m.text}));
+      const current=()=>gen===this.gen&&!!this.messages[idx];
       try{
-        const res=await window.adminFetch('/api/chat',{method:'POST',headers:{'content-type':'application/json'},
-          body:JSON.stringify({model:this.model,system:this.system,messages:apiMessages,stream:this.stream})});
-        if(!res.ok){this.messages[idx].text='**error '+res.status+'**: '+(await res.text());this.pending=false;return;}
+        const opts={method:'POST',headers:{'content-type':'application/json'},
+          body:JSON.stringify({model:this.model,system:this.system,messages:apiMessages,stream:this.stream})};
+        if(ctrl)opts.signal=ctrl.signal;
+        const res=await window.adminFetch('/api/chat',opts);
+        if(!current())return;
+        if(!res.ok){
+          const errText=await res.text();
+          if(!current())return;
+          this.messages[idx].text='**error '+res.status+'**: '+errText;
+          return;
+        }
         if(this.stream&&res.headers.get('content-type')?.includes('event-stream')){
-          await this.readStream(res,idx);
+          await this.readStream(res,idx,gen);
         }else{
           const j=await res.json();
+          if(!current())return;
           this.messages[idx].text=(j.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('')||'(no text in response)';
           if(j.usage)this.usageLine='in '+j.usage.input_tokens+' / out '+j.usage.output_tokens+' tok';
           this.scroll();
         }
-      }catch(e){this.messages[idx].text='**error**: '+e;}
-      this.pending=false;
-    },
-    async readStream(res,idx){
-      const reader=res.body.getReader();const dec=new TextDecoder();let buf='';let inTok=0,outTok=0;
-      for(;;){const {done,value}=await reader.read();if(done)break;buf+=dec.decode(value,{stream:true});
-        let nl;while((nl=buf.indexOf('\\n'))>=0){const line=buf.slice(0,nl);buf=buf.slice(nl+1);
-          if(!line.startsWith('data:'))continue;const p=line.slice(5).trim();if(!p)continue;
-          try{const ev=JSON.parse(p);
-            if(ev.type==='content_block_delta'&&ev.delta&&ev.delta.type==='text_delta'){this.messages[idx].text+=ev.delta.text;this.scroll();}
-            else if(ev.type==='message_start'&&ev.message&&ev.message.usage){inTok=ev.message.usage.input_tokens||0;}
-            else if(ev.type==='message_delta'&&ev.usage){if(ev.usage.output_tokens!=null)outTok=ev.usage.output_tokens;if(ev.usage.input_tokens)inTok=ev.usage.input_tokens;}
-          }catch(_){}
-        }
+      }catch(e){
+        if(gen!==this.gen)return;
+        if(this.messages[idx])this.messages[idx].text='**error**: '+e;
+        else this.usageLine='error: '+e;
+      }finally{
+        if(gen===this.gen){this.pending=false;this.ctrl=null;}
       }
-      if(!this.messages[idx].text)this.messages[idx].text='(no content received)';
+    },
+    async readStream(res,idx,gen){
+      const reader=res.body.getReader();const dec=new TextDecoder();let buf='',evName='';let inTok=0,outTok=0,streamError='';
+      const alive=()=>gen===this.gen&&!!this.messages[idx];
+      const handleLine=(line)=>{
+        if(line.endsWith('\\r'))line=line.slice(0,-1);
+        if(line.startsWith('event:')){evName=line.slice(6).trim();return;}
+        if(!line.startsWith('data:'))return;
+        const p=line.slice(5).trim();if(!p)return;
+        let ev=null;try{ev=JSON.parse(p);}catch(_){return;}
+        if(evName==='error'||(ev&&ev.type==='error')){
+          const errObj=ev&&ev.error;
+          streamError=typeof errObj==='string'?errObj:(errObj&&(errObj.message||errObj.type))||(ev&&ev.message)||'stream error';
+          return;
+        }
+        if(!alive())return;
+        if(ev&&ev.type==='content_block_delta'&&ev.delta&&ev.delta.type==='text_delta'&&typeof ev.delta.text==='string'){
+          this.messages[idx].text+=ev.delta.text;this.scroll();
+        }
+        else if(ev&&ev.type==='message_start'&&ev.message&&ev.message.usage){inTok=ev.message.usage.input_tokens||0;}
+        else if(ev&&ev.type==='message_delta'&&ev.usage){if(ev.usage.output_tokens!=null)outTok=ev.usage.output_tokens;if(ev.usage.input_tokens)inTok=ev.usage.input_tokens;}
+      };
+      const feed=(chunk)=>{
+        buf+=chunk;let nl;
+        while((nl=buf.indexOf('\\n'))>=0){
+          const line=buf.slice(0,nl);buf=buf.slice(nl+1);
+          if(line===''||line==='\\r'){evName='';continue;}
+          handleLine(line);
+        }
+      };
+      for(;;){
+        const {done,value}=await reader.read();
+        if(done)break;
+        if(gen!==this.gen){try{await reader.cancel();}catch(_){}return;}
+        feed(dec.decode(value,{stream:true}));
+      }
+      feed(dec.decode());
+      if(buf.trim()){handleLine(buf);buf='';}
+      if(gen!==this.gen)return;
+      const m=this.messages[idx];if(!m)return;
+      if(streamError)m.text=(m.text?m.text+'\\n\\n':'')+'**error**: '+streamError;
+      if(!m.text)m.text='(no content received)';
       this.usageLine='in '+inTok+' / out '+outTok+' tok';
     },
     scroll(){this.$nextTick(()=>{const t=document.getElementById('thread');if(t)t.scrollTop=t.scrollHeight;});}

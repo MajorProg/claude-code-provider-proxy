@@ -16,7 +16,13 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
   const body = `
   <div class="max-w-3xl">
     <h1 class="text-xl font-semibold mb-1">Configuration</h1>
-    <p class="text-sm text-slate-500 mb-4">Edits are saved to the config file and hot-reloaded (no restart). Local pod — no gating.</p>
+    <p class="text-sm text-slate-500 mb-4">Edits are saved to the config file and hot-reloaded (no restart). Writes are gated by the inbound key.</p>
+
+    <!-- Load failures (bad/stale key, server error) surface here instead of
+         corrupting the form state. -->
+    <div x-show="cfgError||statusError||authError" x-cloak
+      class="mb-4 rounded-lg border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-900/30 px-4 py-3 text-sm text-rose-700 dark:text-rose-300"
+      x-text="cfgError||statusError||authError"></div>
 
     <!-- Ephemeral inbound key: auth is enforced on a per-run key that rotates
          on every restart AND every save — the operator must know. -->
@@ -206,13 +212,45 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
   const script = `
   function configPage(){return{
     cfg:null, loaded:false, saving:false, msg:'', msgOk:true, status:{regions:[]}, auth:{}, reveal:{},
+    cfgError:'', statusError:'', authError:'',
     async init(){ await this.loadStatus(); await this.loadCfg(); await this.loadAuth(); setInterval(()=>this.loadStatus(),15000); },
-    async loadCfg(){ try{ this.cfg=await (await window.adminFetch('/api/config')).json(); this.loaded=true; }catch(e){ this.msg='load failed: '+e; this.msgOk=false; } },
+    async loadCfg(){
+      try{
+        const res=await window.adminFetch('/api/config');
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const j=await res.json();
+        if(!j||typeof j!=='object'||!j.providers||typeof j.providers!=='object') throw new Error('unexpected config shape');
+        this.cfg=j; this.loaded=true; this.cfgError='';
+      }catch(e){ this.msg='load failed: '+e; this.msgOk=false; this.cfgError='config load failed: '+e; }
+    },
     // External providers are every providers.* key except "bedrock" (the on-disk
     // flat shape). Expose helpers so the form edits them in place.
     externalKeys(){ return Object.keys(this.cfg.providers).filter(k=>k!=='bedrock'); },
-    async loadStatus(){ try{ this.status=await (await window.adminFetch('/api/config/status')).json(); }catch(e){ console.error('config status load failed',e); } },
-    async loadAuth(){ try{ this.auth=await (await window.adminFetch('/api/config/auth')).json(); }catch(e){ console.error('config auth load failed',e); } },
+    async loadStatus(){
+      try{
+        const res=await window.adminFetch('/api/config/status');
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const j=await res.json();
+        if(!j||typeof j!=='object'||!Array.isArray(j.regions)) throw new Error('unexpected status shape');
+        this.status=j; this.statusError='';
+      }catch(e){ console.error('config status load failed',e); this.statusError='status load failed: '+e; }
+    },
+    async loadAuth(){
+      try{
+        const res=await window.adminFetch('/api/config/auth');
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const j=await res.json();
+        if(!j||typeof j!=='object'||Array.isArray(j)) throw new Error('unexpected auth shape');
+        this.auth=j; this.authError='';
+      }catch(e){ console.error('config auth load failed',e); this.authError='auth load failed: '+e; }
+    },
+    // Prefer a structured field from the save response; fall back to parsing
+    // the current server message until the server exposes it directly.
+    extractEphemeralKey(j){
+      if(j&&typeof j.ephemeralInboundKey==='string'&&j.ephemeralInboundKey) return j.ephemeralInboundKey;
+      const m=j&&typeof j.message==='string'?/new ephemeral inbound key:\\s*(\\S+)/.exec(j.message):null;
+      return m?m[1]:null;
+    },
     // Status-strip tones: ok=green, skipped/disabled=amber (actionable: set the
     // key), error=rose (discovery failed — detail shown on the card).
     tone(s){ return s==='ok' ? 'border-emerald-400/60 bg-emerald-50 dark:bg-emerald-900/20'
@@ -237,11 +275,19 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
       this.saving=true; this.msg='';
       try{
         const res=await window.adminFetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(this.cfg)});
-        const j=await res.json();
-        // Reload the form too: on an ephemeral-key deployment every save
-        // rotates the inbound key, so the form must show the new one.
-        if(res.ok){ this.msg=j.message||'saved'; this.msgOk=true; await this.loadStatus(); await this.loadAuth(); await this.loadCfg(); }
-        else { this.msg=(j.error&&j.error.message)||j.error||'save failed'; this.msgOk=false; }
+        let j=null; try{ j=await res.json(); }catch(_){ j=null; }
+        if(res.ok){
+          // Adopt a rotated ephemeral inbound key BEFORE any reload fetch:
+          // with PROXY_INBOUND_KEY unset every save rotates the key and the
+          // old one is rejected, so a reload with the stale key loops on 401.
+          const newKey=this.extractEphemeralKey(j);
+          if(newKey){ try{ sessionStorage.setItem('ccpp_admin_key',newKey); }catch(_){} }
+          await this.loadStatus(); await this.loadAuth(); await this.loadCfg();
+          // Set the success message AFTER the reloads so a reload failure
+          // (e.g. the operator cancelling a key prompt) cannot clobber it.
+          this.msg=(j&&j.message)||'saved'; this.msgOk=true;
+        }
+        else { this.msg=(j&&j.error&&j.error.message)||(j&&j.error)||('save failed: HTTP '+res.status); this.msgOk=false; }
       }catch(e){ this.msg='save failed: '+e; this.msgOk=false; }
       this.saving=false;
     }

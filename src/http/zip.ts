@@ -63,16 +63,12 @@ export class ZipLimitError extends Error {
 }
 
 /**
- * Reject an entry name that could escape the extraction directory: an absolute
- * path (leading `/`) or any `..` path segment. This is DEFENSE IN DEPTH — a
- * caller must already produce safe names (the log-export route sanitizes the
- * session segment), but buildZip is the last line before archive bytes reach an
- * operator's unzip, so it refuses a traversal name outright rather than
- * emitting an entry that a non-sanitizing unzip would write outside the target.
+ * Reject names that could escape the extraction dir (absolute, backslash,
+ * colon/drive, `..`). Defense in depth before an operator's unzip.
  */
 function assertSafeEntryName(name: string): void {
-  if (name.startsWith("/")) {
-    throw new Error(`ZIP entry name "${name}" is an absolute path`);
+  if (name.startsWith("/") || name.includes("\\") || name.includes(":")) {
+    throw new Error(`ZIP entry name "${name}" is an absolute path or has a backslash/colon`);
   }
   if (name.split("/").includes("..")) {
     throw new Error(`ZIP entry name "${name}" contains a '..' path traversal segment`);
@@ -80,7 +76,11 @@ function assertSafeEntryName(name: string): void {
 }
 
 /** Build a ZIP archive (store method) from the given entries. */
-export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): Uint8Array {
+export function buildZip(
+  entries: readonly ZipEntry[],
+  now: Date = new Date(),
+  totalBytesLimit: number = ZIP_TOTAL_BYTES_LIMIT,
+): Uint8Array {
   if (entries.length > ZIP_ENTRY_LIMIT || entries.length > ZIP_MAX_ENTRIES) {
     throw new ZipLimitError(
       `ZIP entry count ${entries.length} exceeds the limit (${Math.min(ZIP_ENTRY_LIMIT, ZIP_MAX_ENTRIES)})`,
@@ -96,26 +96,26 @@ export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): 
   }
   const prepared: Prepared[] = [];
   const localChunks: Uint8Array[] = [];
-  let offset = 0;
+  let offset = 0,
+    centralBytes = 0;
 
   for (const entry of entries) {
     assertSafeEntryName(entry.name);
-    const nameBytes = encoder.encode(entry.name);
+    const nameBytes = encodeEntryName(entry.name);
     const data = typeof entry.data === "string" ? encoder.encode(entry.data) : entry.data;
-    // A single entry larger than 4GiB would overflow the uint32 size fields, so
-    // reject it with a message naming the offending entry (the total-bytes cap
-    // below would also catch it, but this reports WHICH entry is oversized).
+    // Reject a single entry >4GiB (overflows uint32 size fields); the cap below
+    // would also catch it, but this names WHICH entry is oversized.
     if (data.length > ZIP_MAX_UINT32) {
       throw new ZipLimitError(`ZIP entry "${entry.name}" is too large for a v2.0 ZIP (>4GiB)`);
     }
-    // The running total doubles as the local-header-offset guard: every byte
-    // counted into `offset` was already checked against ZIP_TOTAL_BYTES_LIMIT,
-    // so `offset` can never exceed that cap. While the cap (512MiB) stays below
-    // ZIP_MAX_UINT32 (4GiB), the offset therefore cannot approach the uint32
-    // limit and no separate 4GiB offset check is needed. Re-examine this if the
-    // cap is ever raised toward 4GiB or the writer gains ZIP64 support.
-    if (offset + data.length > ZIP_TOTAL_BYTES_LIMIT) {
-      throw new ZipLimitError(`ZIP archive exceeds the ${ZIP_TOTAL_BYTES_LIMIT} byte cap`);
+    // Full-archive cap: zipWouldExceed charges local header + data + central
+    // record + EOCD; every byte of `offset` was already checked, so the
+    // offset can never exceed the cap. While the cap stays below
+    // ZIP_MAX_UINT32 (4GiB) the local-header offset cannot approach the
+    // uint32 limit, so no separate 4GiB offset check is needed. Re-examine
+    // this if the cap is raised toward 4GiB or ZIP64 support is added.
+    if (zipWouldExceed(offset, centralBytes, nameBytes.length, data.length, totalBytesLimit)) {
+      throw new ZipLimitError(`ZIP archive exceeds the ${totalBytesLimit} byte cap`);
     }
     const crc = crc32(data);
 
@@ -123,7 +123,7 @@ export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): 
     const dv = new DataView(header.buffer);
     dv.setUint32(0, 0x04034b50, true); // local file header signature
     dv.setUint16(4, 20, true); // version needed
-    dv.setUint16(6, 0, true); // flags
+    dv.setUint16(6, 0x0800, true); // flags: UTF-8 name (bit 11)
     dv.setUint16(8, 0, true); // method: 0 = store
     dv.setUint16(10, time, true);
     dv.setUint16(12, date, true);
@@ -137,6 +137,7 @@ export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): 
     prepared.push({ nameBytes, data, crc, offset });
     localChunks.push(header, data);
     offset += header.length + data.length;
+    centralBytes += 46 + nameBytes.length;
   }
 
   // Central directory.
@@ -148,7 +149,7 @@ export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): 
     dv.setUint32(0, 0x02014b50, true); // central dir signature
     dv.setUint16(4, 20, true); // version made by
     dv.setUint16(6, 20, true); // version needed
-    dv.setUint16(8, 0, true); // flags
+    dv.setUint16(8, 0x0800, true); // flags: UTF-8 name (bit 11)
     dv.setUint16(10, 0, true); // method
     dv.setUint16(12, time, true);
     dv.setUint16(14, date, true);
@@ -195,4 +196,29 @@ export function buildZip(entries: readonly ZipEntry[], now: Date = new Date()): 
   }
   out.set(eocd, pos);
   return out;
+}
+
+/** Encode an entry name and reject names whose UTF-8 byte length overflows the
+ *  uint16 name-length field (the archive would be corrupt). */
+function encodeEntryName(name: string): Uint8Array {
+  const bytes = encoder.encode(name);
+  if (bytes.length > 0xffff) {
+    throw new ZipLimitError(
+      `ZIP entry name "${name.slice(0, 32)}..." is too long for a v2.0 ZIP (>65535 bytes)`,
+    );
+  }
+  return bytes;
+}
+
+/** Header/central-directory-inclusive archive size check: charging the current
+ *  entry's local header + data + central record + the 22-byte EOCD against the
+ *  bytes already emitted keeps the cap on the full archive, not payload alone. */
+function zipWouldExceed(
+  offset: number,
+  centralBytes: number,
+  nameLen: number,
+  dataLen: number,
+  limit: number,
+): boolean {
+  return offset + 30 + nameLen + dataLen + centralBytes + 46 + nameLen + 22 > limit;
 }
