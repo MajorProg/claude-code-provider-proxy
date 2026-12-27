@@ -104,6 +104,7 @@ describe("claudeModels", () => {
       sonnetModel: "bedrock.converse.global.anthropic.claude-x",
       haikuModel: "bedrock.mantle.us.qwen.q",
       opusModel: "bedrock.converse.global.anthropic.claude-x",
+      fableModel: "bedrock.converse.global.anthropic.claude-x",
       defaultModel: "bedrock.converse.global.anthropic.claude-x",
       subagentModel: "bedrock.mantle.us.qwen.q",
       legacySmallFast: true,
@@ -111,6 +112,7 @@ describe("claudeModels", () => {
       customModelOption: undefined,
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
+      aliasMeta: {},
     });
   });
 
@@ -124,6 +126,7 @@ describe("claudeModels", () => {
         "ANTHROPIC_DEFAULT_SONNET_MODEL= bedrock.mantle.eu.anthropic.claude-sonnet-5 ",
         "ANTHROPIC_DEFAULT_HAIKU_MODEL=bedrock.mantle.eu.anthropic.claude-haiku-4-5",
         "ANTHROPIC_DEFAULT_OPUS_MODEL=virtual.anthropic.global.opus-like",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL=virtual.anthropic.global.fable-like",
         "ANTHROPIC_DEFAULT_MODEL=virtual.anthropic.global.sonnet-like",
         "CLAUDE_CODE_SUBAGENT_MODEL=virtual.anthropic.global.haiku-like",
         "",
@@ -135,6 +138,7 @@ describe("claudeModels", () => {
       sonnetModel: "bedrock.mantle.eu.anthropic.claude-sonnet-5",
       haikuModel: "bedrock.mantle.eu.anthropic.claude-haiku-4-5",
       opusModel: "virtual.anthropic.global.opus-like",
+      fableModel: "virtual.anthropic.global.fable-like",
       defaultModel: "virtual.anthropic.global.sonnet-like",
       subagentModel: "virtual.anthropic.global.haiku-like",
       legacySmallFast: false,
@@ -142,7 +146,39 @@ describe("claudeModels", () => {
       customModelOption: undefined,
       customModelOptionName: undefined,
       customModelOptionDescription: undefined,
+      aliasMeta: {},
     });
+  });
+
+  test("reads per-alias display/capability metadata into aliasMeta", () => {
+    const env = join(dir, ".env");
+    writeFileSync(
+      env,
+      [
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME= Opus tier ",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES=thinking,effort",
+        "ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION=GLM-first",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME=Sonnet tier",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL_SUPPORTED_CAPABILITIES=thinking",
+        "",
+      ].join("\n"),
+    );
+    expect(claudeModels(env).aliasMeta).toEqual({
+      opus: { name: "Opus tier", capabilities: "thinking,effort" },
+      fable: { description: "GLM-first" },
+      sonnet: { name: "Sonnet tier" },
+      haiku: { capabilities: "thinking" },
+    });
+  });
+
+  test("blank metadata vars are ignored and omit the alias entry", () => {
+    const env = join(dir, ".env");
+    writeFileSync(
+      env,
+      "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\nANTHROPIC_DEFAULT_OPUS_MODEL_NAME=   \n",
+    );
+    expect(claudeModels(env).aliasMeta).toEqual({});
   });
 
   test("reads the custom-model-option family when present", () => {
@@ -322,6 +358,55 @@ describe("configDiagnostics (doctor's config check)", () => {
     expect(zai?.level).toBe("ok");
     expect(eu?.level).toBe("warn");
     expect(eu?.line).toContain("workspaceId is empty");
+  });
+
+  test("warns for a non-region provider whose credential is a placeholder", () => {
+    const cfg = validateConfig({
+      ...BASE,
+      inboundAuth: { keys: ["k"] },
+      providers: {
+        zai: {
+          type: "anthropic",
+          credential: "REPLACE_ME",
+          auth: "bearer",
+          baseUrl: "https://api.z.ai/api/anthropic",
+          modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        },
+      },
+    });
+    const lines = configDiagnostics(cfg);
+    expect(
+      lines.some((l) => l.level === "warn" && l.line.includes("zai: skipped — credential")),
+    ).toBe(true);
+  });
+
+  test("warns for a region whose inherited credential is a placeholder", () => {
+    const cfg = validateConfig({
+      ...BASE,
+      inboundAuth: { keys: ["k"] },
+      providers: {
+        alibaba: {
+          type: "anthropic",
+          credential: "REPLACE_ME",
+          auth: "x-api-key",
+          countTokens: true,
+          regions: {
+            "eu-central-1": {
+              hostTemplate: "{workspaceId}.eu-central-1.maas.aliyuncs.com",
+              workspaceId: "ws-1",
+              region: "eu-central-1",
+              modelsUrl: "https://ws-1.eu-central-1.maas.aliyuncs.com/compatible-mode/v1/models",
+            },
+          },
+        },
+      },
+    });
+    const lines = configDiagnostics(cfg);
+    expect(
+      lines.some(
+        (l) => l.level === "warn" && l.line.includes("alibaba:eu-central-1: skipped — credential"),
+      ),
+    ).toBe(true);
   });
 });
 

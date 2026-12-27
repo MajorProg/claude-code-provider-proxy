@@ -91,7 +91,8 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   shared `PROXY_INBOUND_KEY` and auto-derives `BIND_IP`; the Claude Code model
   ids live in `.env` (the full `ANTHROPIC_*` family incl.
   `ANTHROPIC_DEFAULT_OPUS_MODEL` — on third-party providers that's also Claude
-  Code's auto-fallback target — plus `ANTHROPIC_DEFAULT_MODEL`,
+  Code's auto-fallback target — `ANTHROPIC_DEFAULT_FABLE_MODEL`,
+  `ANTHROPIC_DEFAULT_MODEL`,
   `CLAUDE_CODE_SUBAGENT_MODEL`, `ANTHROPIC_CUSTOM_MODEL_OPTION`; the pure env
   builder `buildClaudeEnv` in `src/cli/claude.ts` is the testable seam), never
   in `src/`. `ANTHROPIC_SMALL_FAST_MODEL` is deprecated upstream — kept only as
@@ -269,18 +270,53 @@ when wiring or debugging a provider.
   `virtual.anthropic.global.<tier>` expands to the first available candidate
   from the config `virtualModels` map; pre-stream failover advances next pool
   key → next candidate on upstream 401/403/429, connect exhaustion, or a 400
-  whose body matches known "context too long" wording or a known provider
-  conversion-bug signature (z.ai 1210) (never generic 5xx),
-  capped by `maxFailoverAttempts` (default 4), always primary first — except
+  whose body matches known "context too long" wording (incl. z.ai's documented
+  1261 "Prompt too long") or a known provider conversion-bug signature (z.ai
+  1210) (never generic 5xx), capped by `maxFailoverAttempts` (default 8 —
+  sized to cover the shipped 5-key zai pool plus the remaining tier
+  candidates; keep it >= the largest tier plan or later keys/candidates are
+  never tried),
+  always primary first — except
   keys in the cross-request 429 cooldown (`CredentialCooldownStore` — TTL is
-  the quota-reset time parsed from the 429 body when present (z.ai 1310
-  "limit will reset at", clamped to 24h), else 5 min; survives hot-reloads). The serving key's LABEL is logged + stored in
+  the quota-reset time parsed from the 429 body when present (z.ai 1308/1310/
+  1316-1321 "limit will reset at", clamped to 1h), else 5 min ±45s per-key
+  jitter so a benched herd reinstates staggered, not as a synchronized burst;
+  survives hot-reloads). Message-path 429s are owned by the engine, not
+  `postJson`: a rate limit is the upstream's decision about the
+  credential/account, so the body is never re-sent on the same key; the message
+  path disables in-place 5xx retries too (a 5xx after the model generated would
+  be a second billed generation), so a message body is never replayed on ANY
+  status — only pre-response connection errors retry (count_tokens, which does
+  not generate, still retries 5xx). A provider whose pool keys all belong to one
+  account may
+  set `accountScoped: true` — then a 429 proving an ACCOUNT-level block (a
+  parsed reset stamp or the Fair-Usage 1313 signature) benches the whole pool
+  at once instead of cascading one 429 per key. When EVERY usable key of every
+  routable candidate is cooled,
+  the request answers **429 `rate_limit_error` + `Retry-After`** (the real
+  remaining window to the earliest reinstatement) — never a 404: z.ai's rate
+  shaping is ACCOUNT-scoped, so one burst benches the whole pool within
+  ~90s while the provider's dashboard still looks healthy (live-verified
+  2026-10-03/04, three same-key marks within 24 ms on cooldown expiry). Each
+  429 also records a QUOTA MARK (parsed reset stamp + arrival time,
+  `CredentialCooldownStore.quotaSnapshot()`) that OUTLIVES the clamped
+  cooldown — the Providers tab shows the real provider-side reset date (z.ai
+  weekly stamps can be days out) under each key even after it reinstates.
+  Live cooldowns + quota marks persist across restarts/reboots via
+  `<logging.dir>/cooldown-state.json` (labels + epoch ms only, atomic
+  tmp+rename write, loaded at boot; absent/corrupt => warn + fresh — never
+  a boot dependency; inside the Docker-mounted ./logs volume).
+  The serving key's LABEL is logged + stored in
   `TurnRecord.servingKeyLabel` — never the key value. `servingChangePing`
   (config, default off) additionally emits a terminal BEL + marked warn line
   when the serving account CHANGES across requests (failover/cooldown
   reinstatement/provider shift), exposes `servingAccount` on /status.json,
   and pairs with the host-side `bun run cli ping [sound]` watcher (afplay on
   macOS) that plays a real sound on the default audio device on change.
+- **Usage semantics on the mantle path:** OpenAI-wire `prompt_tokens` INCLUDES
+  the cached subset; the Anthropic face reports `input_tokens` EXCLUDING cached
+  reads (subtracted at the emitter, streaming and JSON alike). Converse /
+  passthrough are already exclusive and unchanged.
 - **Discovery always uses bearer.** External-provider `/models` discovery sends
   `Authorization: Bearer` regardless of the provider's message-path `auth` —
   some providers reject `x-api-key` on `/models` (`401`), but the OpenAI
@@ -291,16 +327,35 @@ when wiring or debugging a provider.
   may set `hostTemplate` (`{workspaceId}`/`{region}` placeholders) + `workspaceId`
   + `region` + `basePath` instead of a flat `baseUrl`; `externalProviderOrigin()`
   builds the origin.
+- **z.ai openai wire (`zaiWire` provider block):** a `type: "openai"` z.ai
+  provider may set `zaiWire` with model-regex lists (`forcedThinkingModels`,
+  `reasoningEffortModels`) — the model families are operator-side research in
+  config, never source. Ported from the chimera-employee llm-router
+  (live-verified there 2026-10-10), the mantle translator then: replays
+  assistant `thinking` blocks as `reasoning_content` and always sends
+  `thinking:{type:"enabled",clear_thinking:false}` (Preserved Thinking
+  activation — the standard endpoint ships it OFF); forwards a `disabled`
+  request only on optional-thinking models (dropped + logged-once on forced
+  families); maps an inbound `ccpp_reasoning_effort` ladder value
+  (low|medium|high|xhigh|max → low|high|max) onto `reasoning_effort`; forwards
+  a sanitized `request_id` (6–64 chars `[A-Za-z0-9_-]`, echoed to the client
+  as `x-ccpp-upstream-request-id`); REQUIRES inbound `max_tokens` (z.ai
+  defaults a missing field to 65,536 output tokens); and classifies abnormal
+  in-stream termination finish_reasons into typed Anthropic errors
+  (network_error→`api_error`, sensitive→`invalid_request_error`,
+  model_context_window_exceeded→`request_too_large`) — typed SSE error event
+  (streaming) / 502 UpstreamError with the raw body (JSON).
 
 Per-provider, verified live:
 
 | Provider | `type` | Auth | Endpoint | `count_tokens` | Discovery | Notes |
 |---|---|---|---|---|---|---|
 | DeepSeek | anthropic | x-api-key | `api.deepseek.com/anthropic` | ✅ | `api.deepseek.com/v1/models` | Single global endpoint. |
-| z.ai / GLM | anthropic | bearer | `api.z.ai/api/anthropic` | ✅ | `api.z.ai/api/paas/v4/models` | Single global endpoint. |
+| z.ai / GLM | anthropic | bearer | `api.z.ai/api/anthropic` | ✅ | `api.z.ai/api/paas/v4/models` | Documented Claude-Code endpoint (docs.z.ai devpack). Coding plan: glm-5.3 + glm-5.3-flash only; quota = 5h window + weekly; 429 error codes 1302/1305/1308/1310/1311/1313/1113 (reset stamps parsed; 1313 Fair-Usage is account-scoped); 1261 = context-length 400; public rate-limits page removed (console-only). Set `accountScoped: true` for single-account pools. OpenAI wire: see the `zaiWire` bullet above (Preserved Thinking, effort, request_id, stream-error finish_reasons, inclusive prompt_tokens). |
 | Gemini | openai | bearer | `generativelanguage.googleapis.com/v1beta/openai` | ❌ | `.../v1beta/openai/models` | Discovery returns `models/gemini-…`; the `models/` prefix is stripped. |
 | Alibaba / Qwen | anthropic | x-api-key | `dashscope-intl.aliyuncs.com/apps/anthropic` | ✅ | `.../compatible-mode/v1/models` | Host-templated; EU (Frankfurt) by default. |
 | EUrouter | openai | bearer | `api.eurouter.ai/v1` | ❌ | `.../v1/models` | EU data-residency router (not openrouter.ai). |
+| Meta (Model API) | anthropic | x-api-key | `api.meta.ai` | ✅ | `api.meta.ai/v1/models` | Dashboard dev.meta.ai; keys start `LLM_…` and belong to `api.meta.ai` (NOT `api.llama.com` — that rejects them 401). Anthropic-Messages-compatible (passthrough path P): returns `redacted_thinking` + `text` blocks, native Anthropic SSE, `/v1/messages/count_tokens` works. Models are `muse-*` (e.g. `muse-spark-1.3`, `muse-ember-1.1`); `count_tokens` verified. **`output_config` accepted** (opt-in `passthroughOutputConfig`; everyone else keeps stripping it): `output_config.effort` `low..max` on the Messages surface (`minimal` is rejected there), default `max` for Ember/Wonder, `high` for Spark. `thinking:{type:"disabled"}` → 400 `reasoning_effort 'none' is not supported` (logged with `upstreamErrorClass=reasoning_disabled_unsupported`; opt-in `mapThinkingDisabledToLow` rewrites it to `output_config.effort:"low"`). |
 | Mistral | openai | bearer | `api.mistral.ai/v1` | ❌ | `.../v1/models` | OpenAI-compatible. |
 | Moonshot / Kimi | anthropic | bearer | `api.moonshot.ai/anthropic` | ❌ | `api.moonshot.ai/v1/models` | Returns `thinking` blocks. |
 
@@ -324,8 +379,9 @@ Per-provider, verified live:
 
 ### Threat model (operator-trust boundary)
 
-The management surface (`/api/config*`, `/api/logs/*`, `/api/chat`, and the
-`/config`/`/logs`/`/chat` HTML shells' API calls) is gated behind the inbound
+The management surface (`/api/config*`, `/api/providers/status`, `/api/logs/*`,
+`/api/chat`, and the `/config`/`/providers`/`/logs`/`/chat` HTML shells' API
+calls) is gated behind the inbound
 key (`authenticateInbound`); `POST /api/config` and `POST /api/chat` additionally
 require the CSRF header + same-origin `Origin`. Within that gate, two exposures
 are **accepted by design** — the holder of a valid inbound key is treated as a

@@ -9,8 +9,9 @@
  * The base URL is always 127.0.0.1: Claude Code runs on the same host as the
  * proxy in both local and Docker run modes.
  *
- * Also pins ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL to
- * the same canonical proxy ids as ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL.
+ * Also pins ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL /
+ * ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_FABLE_MODEL to the same
+ * canonical proxy ids as ANTHROPIC_MODEL / ANTHROPIC_SMALL_FAST_MODEL.
  * Without these, Claude Code's auto-mode permission classifier calls the bare
  * upstream alias "claude-sonnet-5" directly (see docs.claude.com/en/permission
  * -modes, "the classifier runs on Claude Sonnet 5 by default"), which the
@@ -29,8 +30,24 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ok, warn } from "./util.ts";
+
+/** Aliases Claude Code resolves through ANTHROPIC_DEFAULT_<ALIAS>_MODEL. */
+export const CLAUDE_ALIASES = ["opus", "fable", "sonnet", "haiku"] as const;
+export type ClaudeAlias = (typeof CLAUDE_ALIASES)[number];
+/** Optional display/capability metadata for one pinned alias. */
+export interface ClaudeAliasMeta {
+  name?: string;
+  description?: string;
+  capabilities?: string;
+}
+export type ClaudeAliasMetaMap = Readonly<Partial<Record<ClaudeAlias, ClaudeAliasMeta>>>;
+
+/** Env-var base for an alias, e.g. ANTHROPIC_DEFAULT_OPUS_MODEL. */
+export function aliasMetaVarBase(alias: ClaudeAlias): string {
+  return `ANTHROPIC_DEFAULT_${alias.toUpperCase()}_MODEL`;
+}
 
 export interface ClaudeSettingsInput {
   baseUrl: string;
@@ -48,6 +65,8 @@ export interface ClaudeSettingsInput {
    * (e.g. virtual.anthropic.global.opus-like) or fallbacks error out.
    */
   opusModel: string;
+  /** Pins the `fable` alias (ANTHROPIC_DEFAULT_FABLE_MODEL, Claude Code ≥ 2.1.35x). */
+  fableModel: string;
   /** ANTHROPIC_DEFAULT_MODEL (lowest-priority default for new sessions). */
   defaultModel: string;
   /** CLAUDE_CODE_SUBAGENT_MODEL (subagents / teammates / workflows). */
@@ -73,14 +92,7 @@ export interface ClaudeSettingsInput {
    * Optional display/capability triplets for pinned aliases on third-party
    * gateways, keyed by alias (e.g. "opus" → { name, capabilities }).
    */
-  aliasMeta?: Readonly<
-    Partial<
-      Record<
-        "opus" | "sonnet" | "haiku",
-        { name?: string; description?: string; capabilities?: string }
-      >
-    >
-  >;
+  aliasMeta?: ClaudeAliasMetaMap;
 }
 
 /**
@@ -95,7 +107,8 @@ export function buildClaudeEnv(
   prevEnv: Record<string, unknown>,
 ): Record<string, unknown> {
   /** Optional _NAME/_DESCRIPTION/_SUPPORTED_CAPABILITIES triplet for one alias. */
-  const metaEntries = (alias: "opus" | "sonnet" | "haiku", varBase: string) => {
+  const metaEntries = (alias: ClaudeAlias) => {
+    const varBase = aliasMetaVarBase(alias);
     const m = input.aliasMeta?.[alias];
     return {
       ...(m?.name ? { [`${varBase}_NAME`]: m.name } : {}),
@@ -103,8 +116,17 @@ export function buildClaudeEnv(
       ...(m?.capabilities ? { [`${varBase}_SUPPORTED_CAPABILITIES`]: m.capabilities } : {}),
     };
   };
+  // .env is the sole source of alias metadata: drop stale values from a prior
+  // settings.json so removing a var in .env also removes it from the output.
+  const cleanedPrev: Record<string, unknown> = { ...prevEnv };
+  for (const alias of CLAUDE_ALIASES) {
+    const base = aliasMetaVarBase(alias);
+    delete cleanedPrev[`${base}_NAME`];
+    delete cleanedPrev[`${base}_DESCRIPTION`];
+    delete cleanedPrev[`${base}_SUPPORTED_CAPABILITIES`];
+  }
   return {
-    ...prevEnv,
+    ...cleanedPrev,
     ANTHROPIC_BASE_URL: input.baseUrl,
     ANTHROPIC_AUTH_TOKEN: input.authToken,
     ANTHROPIC_API_KEY: "",
@@ -113,6 +135,7 @@ export function buildClaudeEnv(
     ANTHROPIC_DEFAULT_SONNET_MODEL: input.sonnetModel,
     ANTHROPIC_DEFAULT_HAIKU_MODEL: input.haikuModel,
     ANTHROPIC_DEFAULT_OPUS_MODEL: input.opusModel,
+    ANTHROPIC_DEFAULT_FABLE_MODEL: input.fableModel,
     CLAUDE_CODE_SUBAGENT_MODEL: input.subagentModel,
     // Deprecated upstream; written ONLY while .env still uses it, for older
     // Claude Code versions. cmdSetup/cmdConfigClaude print a deprecation notice.
@@ -125,9 +148,10 @@ export function buildClaudeEnv(
     ...(input.customModelOptionDescription
       ? { ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: input.customModelOptionDescription }
       : {}),
-    ...metaEntries("opus", "ANTHROPIC_DEFAULT_OPUS_MODEL"),
-    ...metaEntries("sonnet", "ANTHROPIC_DEFAULT_SONNET_MODEL"),
-    ...metaEntries("haiku", "ANTHROPIC_DEFAULT_HAIKU_MODEL"),
+    ...metaEntries("opus"),
+    ...metaEntries("fable"),
+    ...metaEntries("sonnet"),
+    ...metaEntries("haiku"),
   };
 }
 
@@ -168,13 +192,20 @@ export function backupClaudeSettings(settingsFile: string, now: Date = new Date(
  *
  * Note ANTHROPIC_API_KEY is intentionally set to "" — a non-empty value makes
  * Claude Code bypass the proxy (README "mandatory gotcha").
+ *
+ * `settingsFile` defaults to the standard {@link claudeSettingsPath}
+ * (~/.claude/settings.json); the parameter exists so an in-process test can
+ * point the writer at a temp dir without touching the operator's live config.
  */
-export function writeClaudeSettings(input: ClaudeSettingsInput): {
+export function writeClaudeSettings(
+  input: ClaudeSettingsInput,
+  settingsFile?: string,
+): {
   backup: string | null;
   file: string;
 } {
-  const file = claudeSettingsPath();
-  const dir = join(homedir(), ".claude");
+  const file = settingsFile ?? claudeSettingsPath();
+  const dir = dirname(file);
   mkdirSync(dir, { recursive: true });
 
   const backup = backupClaudeSettings(file);

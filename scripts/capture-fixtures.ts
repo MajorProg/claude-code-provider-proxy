@@ -26,7 +26,7 @@ import { join } from "node:path";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
-import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
+import { Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
 import { handleConverseMessages } from "../src/paths/converse.ts";
 import { handleMantleMessages } from "../src/paths/mantle.ts";
 import {
@@ -65,10 +65,15 @@ const realFetch = globalThis.fetch.bind(globalThis);
  * Wrap fetch to save the raw upstream response for one call, then restore.
  * Returns a tee so the handler still consumes the body normally.
  */
-async function capture(name: string, kind: "json" | "sse" | "b64", run: () => Promise<unknown>) {
+async function capture(
+  name: string,
+  kind: "json" | "sse" | "b64",
+  run: () => Promise<unknown>,
+  opts: { allowError?: boolean } = {},
+) {
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const res = await realFetch(input as string, init);
-    if (!res.ok || !res.body) return res;
+    if ((!res.ok && opts.allowError !== true) || !res.body) return res;
     const [a, b] = res.body.tee();
     // Drain branch `b` to a fixture; hand branch `a` back to the caller.
     void (async () => {
@@ -107,7 +112,85 @@ async function capture(name: string, kind: "json" | "sse" | "b64", run: () => Pr
   }
 }
 
+/**
+ * Meta Model API fixtures (live `api.meta.ai`, Anthropic-compatible surface).
+ * Captures the real responses for the `output_config` capability path:
+ *   - meta-messages.json                  200 with output_config.effort "max"
+ *   - meta-error-effort-400.json          400 for an invalid effort value (field was forwarded)
+ *   - meta-error-thinking-disabled-400.json 400 for thinking:{type:"disabled"} (mapping off)
+ */
+async function captureMeta() {
+  const metaKey = process.env.META_API_KEY;
+  if (!metaKey) throw new Error("need META_API_KEY in env");
+  const metaConfig = (mapThinking: boolean): ProxyConfig =>
+    validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["test"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        meta: {
+          type: "anthropic",
+          credential: "unused",
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          countTokens: true,
+          passthroughOutputConfig: true,
+          ...(mapThinking ? { mapThinkingDisabledToLow: true } : {}),
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+    });
+  const routeFor = (config: ProxyConfig) =>
+    route(config, new Catalog([]), parseCanonicalId("meta.anthropic.global.muse-ember-1.1"));
+  // Route with mapping OFF for the 400 fixtures; with mapping ON for the 200.
+  const target = routeFor(metaConfig(true));
+  const targetNoMap = routeFor(metaConfig(false));
+  const req = {
+    model: "x",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: "Reply with exactly: hello fixture" }],
+  };
+  await capture("meta-messages", "json", () =>
+    handlePassthroughMessages(target, inboundHeaders, metaKey, {
+      ...req,
+      output_config: { effort: "max" },
+    }),
+  );
+  await capture(
+    "meta-error-effort-400",
+    "json",
+    () =>
+      handlePassthroughMessages(target, inboundHeaders, metaKey, {
+        ...req,
+        max_tokens: 64,
+        output_config: { effort: "bogus" },
+      }).catch(() => {}),
+    { allowError: true },
+  );
+  await capture(
+    "meta-error-thinking-disabled-400",
+    "json",
+    () =>
+      handlePassthroughMessages(targetNoMap, inboundHeaders, metaKey, {
+        ...req,
+        max_tokens: 64,
+        thinking: { type: "disabled" },
+      }).catch(() => {}),
+    { allowError: true },
+  );
+}
+
 async function main() {
+  if (process.env.CAPTURE_META_ONLY === "1") {
+    await captureMeta();
+    await new Promise((r) => setTimeout(r, 500));
+    console.log("done (meta). Fixtures in tests/fixtures/");
+    return;
+  }
   const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
   const secretAccessKey = process.env.AWS_SECRET_ACCESS_KEY;
   if (!accessKeyId || !secretAccessKey) throw new Error("need AWS creds in env");
@@ -198,6 +281,9 @@ async function main() {
       messages: [{ role: "user", content: "Reply with exactly: hello fixture" }],
     }),
   );
+
+  // Meta Model API (Anthropic-compatible, output_config capability).
+  if (process.env.META_API_KEY) await captureMeta();
 
   // Let the tee-drain tasks flush.
   await new Promise((r) => setTimeout(r, 500));

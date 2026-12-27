@@ -22,11 +22,19 @@
  * Cross-request cooldown: a 429 response marks the offending (provider, key
  * label) pair degraded for COOLDOWN_MS. Subsequent requests skip degraded
  * entries in buildAttempts, so they go straight to the next working key
- * without burning a live attempt on a known-rate-limited credential. The
- * cooldown expires automatically via a TTL map; no restart is needed.
+ * without burning a live attempt on a known-rate-limited credential. A
+ * provider opted into `accountScoped` whose 429 body proves an ACCOUNT-level
+ * block (parsed reset stamp / Fair-Usage 1313) benches every pool key at once.
+ * The cooldown expires automatically via a TTL map; no restart is needed.
  */
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { CredentialPoolEntry, ProxyConfig } from "./config.ts";
-import { BadRequestError, ProviderDisabledError, UpstreamError } from "./errors.ts";
+import {
+  BadRequestError,
+  ProviderCooldownError,
+  ProviderDisabledError,
+  UpstreamError,
+} from "./errors.ts";
 import { UpstreamRequestError } from "./http/upstream.ts";
 import { errorMessage, logger } from "./logging/logger.ts";
 import {
@@ -42,12 +50,23 @@ import { type RouteTarget, VIRTUAL_PROVIDER, route, routeCandidates } from "./ro
 const FAILOVER_STATUSES: readonly number[] = [401, 403, 429];
 
 /** How long (ms) a key is held out of rotation after receiving a 429. */
-const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+export const COOLDOWN_MS = 5 * 60 * 1000; // 5 minutes
+/**
+ * Per-key jitter on the blind cooldown (±this many ms). Without it, keys
+ * benched by one burst all reinstate at the same instant and the queued
+ * request herd hits a single key simultaneously — re-tripping an
+ * account-scoped rate limit (live 2026-10-03 16:22:58: three marks for the
+ * same key within 24 ms). Jitter spreads reinstatements. NOT applied to a
+ * parsed quota-reset time (that one is exact by definition).
+ */
+export const COOLDOWN_JITTER_MS = 45 * 1000;
 /**
  * Upper bound for a cooldown, even when the 429 body names a later reset
- * time: a renewed/changed plan gets re-probed within a day at the latest.
+ * time: the front key is re-probed within an hour at the latest, so a
+ * recharged account, a renewed plan, or an over-pessimistic stamp returns
+ * to the front of the pool automatically — without a restart.
  */
-const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;
+const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 /** Safety margin past a parsed reset time (clock skew, second-granularity). */
 const RESET_MARGIN_MS = 60 * 1000;
 
@@ -66,6 +85,31 @@ export function parseQuotaResetAt(body: string): number | undefined {
   return Number.isNaN(t) ? undefined : t;
 }
 
+/** One benched (provider, key label) pair, as shown by the providers status UI. */
+export interface CooldownEntry {
+  readonly provider: string;
+  readonly label: string;
+  /** Epoch ms when the key reinstates. */
+  readonly untilMs: number;
+}
+
+/**
+ * Last-known quota picture for a (provider, key label) pair, as shown by the
+ * providers status UI. Outlives the cooldown itself: the operational cooldown
+ * is clamped to MAX_COOLDOWN_MS so the front key is re-probed hourly, but the
+ * REAL provider-side quota-reset stamp (z.ai weekly limits can be days out)
+ * stays visible after the key reinstates — an operator seeing "ready" must
+ * still be able to tell WHY the key keeps 429ing.
+ */
+export interface QuotaMarkRecord {
+  readonly provider: string;
+  readonly label: string;
+  /** Parsed quota-reset stamp (epoch ms); undefined for a blind 429 (no stamp). */
+  readonly quotaResetAt?: number;
+  /** When the 429 that produced this record arrived (epoch ms). */
+  readonly last429At: number;
+}
+
 /**
  * Cross-request cooldown store for rate-limited credentials.
  *
@@ -81,59 +125,245 @@ export function parseQuotaResetAt(body: string): number | undefined {
  * never the credential value itself.
  */
 export class CredentialCooldownStore {
-  private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
-  private readonly expiries = new Map<string, number>();
-
+  private readonly entries = new Map<
+    string,
+    { entry: CooldownEntry; timer: ReturnType<typeof setTimeout> }
+  >();
   /**
-   * Mark a (provider, label) pair as degraded. `resetAtMs` (epoch ms, parsed
-   * from the 429 body) makes the cooldown expire exactly then — clamped to
-   * [0, MAX_COOLDOWN_MS]; a past/reset-imminent time falls back to the plain
-   * 5-minute cooldown.
+   * Quota marks are NOT timer-cleared — they persist after the cooldown
+   * expires (overwritten by the next 429) so the UI keeps showing the real
+   * provider-side reset date, and (with {@link statePath}) across restarts.
    */
-  mark(provider: string, label: string, resetAtMs?: number): void {
+  private readonly quotaMarks = new Map<string, QuotaMarkRecord>();
+  /**
+   * Optional persistence file (labels + epoch ms only — never credentials).
+   * When set, live cooldowns and quota marks survive a restart/reboot: they
+   * are loaded in the constructor and rewritten (atomic tmp+rename) on every
+   * mutation. Absent/unreadable/corrupt file => start fresh with a warning —
+   * persistence is an observability nicety, never a boot dependency.
+   */
+  private readonly statePath: string | undefined;
+  private persistWarned = false;
+
+  constructor(opts: { statePath?: string } = {}) {
+    this.statePath = opts.statePath;
+    if (this.statePath !== undefined) this.loadFromDisk(this.statePath);
+  }
+
+  /** (Re)arm a cooldown entry with its own unref'd expiry timer. */
+  private schedule(provider: string, label: string, untilMs: number): void {
     const key = `${provider}:${label}`;
-    const existing = this.timers.get(key);
-    if (existing !== undefined) clearTimeout(existing);
-    const now = Date.now();
-    let ttl = COOLDOWN_MS;
-    if (resetAtMs !== undefined) {
-      const parsed = resetAtMs + RESET_MARGIN_MS - now;
-      if (parsed > 0) ttl = Math.min(parsed, MAX_COOLDOWN_MS);
-    }
-    const timer = setTimeout(() => {
-      this.timers.delete(key);
-      logger.info("credential cooldown expired, reinstating key", { provider, keyLabel: label });
-    }, ttl);
+    const existing = this.entries.get(key);
+    if (existing !== undefined) clearTimeout(existing.timer);
+    const timer = setTimeout(
+      () => {
+        this.entries.delete(key);
+        logger.info("credential cooldown expired, reinstating key", { provider, keyLabel: label });
+      },
+      Math.max(0, untilMs - Date.now()),
+    );
     // Don't keep the process alive if the server shuts down between requests.
     if (typeof timer === "object" && timer !== null && "unref" in timer) {
       (timer as { unref(): void }).unref();
     }
-    this.timers.set(key, timer);
-    this.expiries.set(key, now + ttl);
+    this.entries.set(key, { entry: { provider, label, untilMs }, timer });
+  }
+  /**
+   * Mark a (provider, label) pair as degraded. `resetAtMs` (epoch ms, parsed
+   * from the 429 body) makes the cooldown expire exactly then — clamped to
+   * [0, MAX_COOLDOWN_MS]; a past/reset-imminent time falls back to the plain
+   * 5-minute cooldown. The blind default carries per-key jitter so keys
+   * benched by one burst reinstate at staggered times instead of as a herd.
+   * `rng` is injectable for deterministic tests (defaults to Math.random).
+   */
+  mark(provider: string, label: string, resetAtMs?: number, rng: () => number = Math.random): void {
+    const key = `${provider}:${label}`;
+    const now = Date.now();
+    let ttl = COOLDOWN_MS + (rng() - 0.5) * 2 * COOLDOWN_JITTER_MS;
+    if (resetAtMs !== undefined) {
+      const parsed = resetAtMs + RESET_MARGIN_MS - now;
+      if (parsed > 0) ttl = Math.min(parsed, MAX_COOLDOWN_MS);
+    }
+    this.schedule(provider, label, now + ttl);
+    this.quotaMarks.set(key, {
+      provider,
+      label,
+      last429At: now,
+      ...(resetAtMs !== undefined ? { quotaResetAt: resetAtMs } : {}),
+    });
+    this.persist();
     logger.warn("credential marked degraded (429 cooldown)", {
       provider,
       keyLabel: label,
-      cooldownMs: ttl,
+      cooldownMs: Math.round(ttl),
       ...(resetAtMs !== undefined ? { quotaResetAt: new Date(resetAtMs).toISOString() } : {}),
     });
   }
 
   /** True when this (provider, label) pair is currently in cooldown. */
   isDegraded(provider: string, label: string): boolean {
-    return this.timers.has(`${provider}:${label}`);
+    return this.entries.has(`${provider}:${label}`);
   }
 
   /** Epoch ms when this pair's cooldown expires, or undefined when clean. */
   degradedUntil(provider: string, label: string): number | undefined {
-    return this.expiries.get(`${provider}:${label}`);
+    return this.entries.get(`${provider}:${label}`)?.entry.untilMs;
+  }
+
+  /**
+   * Milliseconds until the earliest of the named providers' degraded keys
+   * reinstates (min over their expiries, floor 0), or undefined when none of
+   * them is degraded. Feeds ProviderCooldownError's Retry-After with the REAL
+   * remaining window — never a static "retry shortly".
+   */
+  earliestReinstatementMs(providers: Iterable<string>): number | undefined {
+    const wanted = new Set(providers);
+    let earliest: number | undefined;
+    for (const { entry } of this.entries.values()) {
+      if (!wanted.has(entry.provider)) continue;
+      const remaining = entry.untilMs - Date.now();
+      if (earliest === undefined || remaining < earliest) earliest = remaining;
+    }
+    return earliest === undefined ? undefined : Math.max(0, earliest);
+  }
+
+  /**
+   * Live cooldown entries (benched right now), for the providers status UI.
+   * Copy-on-read: the caller gets plain data decoupled from internal timers.
+   */
+  snapshot(): CooldownEntry[] {
+    const now = Date.now();
+    const out: CooldownEntry[] = [];
+    for (const { entry } of this.entries.values()) {
+      if (entry.untilMs > now) out.push({ ...entry });
+    }
+    return out;
+  }
+
+  /**
+   * Last-known quota marks (most recent 429 per key), for the providers
+   * status UI — includes keys that are NOT currently benched, so the real
+   * quota-reset date stays visible after the clamped cooldown expires.
+   */
+  quotaSnapshot(): QuotaMarkRecord[] {
+    return [...this.quotaMarks.values()].map((r) => ({ ...r }));
+  }
+
+  /**
+   * Restore state written by a previous process. A missing file is the
+   * normal first-boot case (silent); anything unreadable or structurally
+   * unexpected logs one warning and starts fresh — persistence must never
+   * gate the boot. Cooldowns already past their expiry are dropped (the
+   * point is honoring REMAINING windows, not resurrecting stale ones).
+   */
+  private loadFromDisk(statePath: string): void {
+    let raw: string;
+    try {
+      raw = readFileSync(statePath, "utf8");
+    } catch {
+      return; // absent = first boot (or never marked) — nothing to restore
+    }
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed === null || typeof parsed !== "object") throw new Error("not an object");
+      const doc = parsed as { cooldowns?: unknown; quotaMarks?: unknown };
+      const now = Date.now();
+      let restoredCooldowns = 0;
+      if (Array.isArray(doc.cooldowns)) {
+        for (const c of doc.cooldowns) {
+          if (!isPersistedCooldown(c) || c.untilMs <= now) continue;
+          this.schedule(c.provider, c.label, c.untilMs);
+          restoredCooldowns++;
+        }
+      }
+      let restoredMarks = 0;
+      if (Array.isArray(doc.quotaMarks)) {
+        for (const q of doc.quotaMarks) {
+          if (!isPersistedQuotaMark(q)) continue;
+          this.quotaMarks.set(`${q.provider}:${q.label}`, {
+            provider: q.provider,
+            label: q.label,
+            last429At: q.last429At,
+            ...(q.quotaResetAt !== undefined ? { quotaResetAt: q.quotaResetAt } : {}),
+          });
+          restoredMarks++;
+        }
+      }
+      if (restoredCooldowns + restoredMarks > 0) {
+        logger.info("restored cooldown state from previous run", {
+          statePath,
+          cooldowns: restoredCooldowns,
+          quotaMarks: restoredMarks,
+        });
+      }
+    } catch (err) {
+      logger.warn("cooldown state file unreadable, starting fresh", {
+        statePath,
+        error: errorMessage(err),
+      });
+    }
+  }
+
+  /** Atomically write current state (tmp file + rename); warn once on failure. */
+  private persist(): void {
+    if (this.statePath === undefined || this.persistWarned) return;
+    const now = Date.now();
+    const doc = {
+      version: 1,
+      cooldowns: [...this.entries.values()]
+        .filter(({ entry }) => entry.untilMs > now)
+        .map(({ entry: { provider, label, untilMs } }) => ({ provider, label, untilMs })),
+      quotaMarks: this.quotaSnapshot(),
+    };
+    const tmp = `${this.statePath}.tmp`;
+    try {
+      writeFileSync(tmp, `${JSON.stringify(doc)}\n`);
+      renameSync(tmp, this.statePath);
+    } catch (err) {
+      this.persistWarned = true;
+      logger.warn("cooldown state persistence unavailable (continuing in-memory)", {
+        statePath: this.statePath,
+        error: errorMessage(err),
+      });
+    }
   }
 
   /** Clear all cooldowns (used in tests to reset state between cases). */
   clear(): void {
-    for (const timer of this.timers.values()) clearTimeout(timer);
-    this.timers.clear();
-    this.expiries.clear();
+    for (const { timer } of this.entries.values()) clearTimeout(timer);
+    this.entries.clear();
+    this.quotaMarks.clear();
+    this.persist();
   }
+}
+
+function isPersistedCooldown(
+  v: unknown,
+): v is { provider: string; label: string; untilMs: number } {
+  if (v === null || typeof v !== "object") return false;
+  const r = v as Record<string, unknown>;
+  return (
+    typeof r.provider === "string" &&
+    r.provider !== "" &&
+    typeof r.label === "string" &&
+    r.label !== "" &&
+    typeof r.untilMs === "number" &&
+    Number.isFinite(r.untilMs)
+  );
+}
+
+function isPersistedQuotaMark(
+  v: unknown,
+): v is { provider: string; label: string; last429At: number; quotaResetAt?: number } {
+  if (v === null || typeof v !== "object") return false;
+  const r = v as Record<string, unknown>;
+  if (typeof r.provider !== "string" || r.provider === "") return false;
+  if (typeof r.label !== "string" || r.label === "") return false;
+  if (typeof r.last429At !== "number" || !Number.isFinite(r.last429At)) return false;
+  return (
+    r.quotaResetAt === undefined ||
+    (typeof r.quotaResetAt === "number" && Number.isFinite(r.quotaResetAt))
+  );
 }
 
 /**
@@ -150,11 +380,14 @@ export class CredentialCooldownStore {
  *   - Alibaba/Qwen:  "range of input length should be [1, N]"
  *   - OpenAI-compat: error.code === "context_length_exceeded"
  *   - Anthropic-compat: "prompt is too long", "too many tokens"
+ *   - z.ai:          error code 1261, message "Prompt too long" (documented
+ *                    wording has no "is" — hence its own pattern)
  *   - Generic:       "input length" + "exceed" (catches "[1, N]" variants)
  */
 const CONTEXT_TOO_LONG_PATTERNS: readonly RegExp[] = [
   /context[_\s]length[_\s]exceeded/i,
   /prompt is too long/i,
+  /prompt too long/i,
   /too many tokens/i,
   /input length.*exceed/i,
   /range of input length/i,
@@ -189,6 +422,22 @@ export function isProviderConversionBug(err: UpstreamError): boolean {
   if (err.status !== 400) return false;
   const body = err.upstreamBody ?? "";
   return PROVIDER_BUG_400_PATTERNS.some((re) => re.test(body));
+}
+
+/**
+ * Body signature of z.ai's account-scoped Fair Usage 429 (code 1313): "Your
+ * account's current usage pattern does not comply with the Fair Usage Policy,
+ * and your request frequency has been limited" — applies to every key of the
+ * account, and (unlike the stamped quota codes) carries no reset time.
+ */
+const FAIR_USAGE_1313_PATTERN: readonly RegExp[] = [/\[1313\]/, /"code"\s*:\s*"1313"/];
+
+/** True when a 429 body proves an ACCOUNT-level block (not a per-key one). */
+function isAccountScopedLimitBody(body: string, resetAtMs: number | undefined): boolean {
+  // A parsed quota-reset stamp (z.ai 1308/1310/1316-1321) is plan-quota
+  // exhaustion — plan quota belongs to the ACCOUNT, not the API key.
+  if (resetAtMs !== undefined) return true;
+  return FAIR_USAGE_1313_PATTERN.some((re) => re.test(body));
 }
 
 /** True when the error qualifies for a failover attempt. */
@@ -251,8 +500,9 @@ interface Attempt {
  * caller's exec via the entry (undefined = mint/handle externally).
  *
  * Entries currently in cooldown are skipped; if ALL entries for a target are
- * degraded the target itself is skipped (produces a log warning). This keeps
- * the attempt count predictable and avoids wasting the cap on known-bad keys.
+ * degraded the target itself is skipped (produces a log warning and records
+ * the provider in `cooledProviders`). This keeps the attempt count
+ * predictable and avoids wasting the cap on known-bad keys.
  */
 function buildAttempts(
   config: ProxyConfig,
@@ -260,7 +510,7 @@ function buildAttempts(
   id: CanonicalId,
   maxAttempts: number,
   cooldownStore?: CredentialCooldownStore | undefined,
-): Attempt[] {
+): { attempts: Attempt[]; cooledProviders: Set<string> } {
   const tierEntries =
     id.provider === VIRTUAL_PROVIDER ? (config.virtualModels?.[id.nativeModelId] ?? []) : null;
   // Per-candidate REAL canonical id (tier entry string, or the request's own
@@ -279,6 +529,7 @@ function buildAttempts(
   }
 
   const attempts: Attempt[] = [];
+  const cooledProviders = new Set<string>();
   for (let t = 0; t < targets.length; t++) {
     const target = targets[t] as RouteTarget;
     const sourceId = sourceIds[t] ?? formatCanonicalId(id);
@@ -294,9 +545,11 @@ function buildAttempts(
           continue;
         }
         attempts.push({ target, entry, sourceId });
-        if (attempts.length >= maxAttempts) return attempts.slice(0, maxAttempts);
+        if (attempts.length >= maxAttempts)
+          return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
       }
       if (skipped > 0 && skipped === target.credentials.length) {
+        cooledProviders.add(target.provider);
         logger.warn("all credentials for provider are in cooldown, skipping candidate", {
           provider: target.provider,
           model: target.invocationId,
@@ -304,10 +557,11 @@ function buildAttempts(
       }
     } else {
       attempts.push({ target, entry: undefined, sourceId });
-      if (attempts.length >= maxAttempts) return attempts.slice(0, maxAttempts);
+      if (attempts.length >= maxAttempts)
+        return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
     }
   }
-  return attempts.slice(0, maxAttempts);
+  return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
 }
 
 /**
@@ -334,7 +588,7 @@ export async function executeWithFailover(opts: {
   cooldownStore?: CredentialCooldownStore | undefined;
 }): Promise<FailoverOutcome> {
   const { config, catalog, canonicalId, signal, exec, cooldownStore } = opts;
-  let attempts = buildAttempts(
+  let { attempts, cooledProviders } = buildAttempts(
     config,
     catalog,
     canonicalId,
@@ -353,9 +607,22 @@ export async function executeWithFailover(opts: {
     if (opts.countTokensOnly) {
       throw new BadRequestError("count_tokens is not supported for this backend/model");
     }
+    // An empty plan caused by cooldowns is a RATE LIMIT, not a missing
+    // provider: every usable key of every routable candidate is benched and
+    // will reinstate on its own. Answer 429 + Retry-After (real remaining
+    // window) so Anthropic-shaped clients back off and retry — a 404 here
+    // turns a minutes-long rate window into a fatal, operator-visible
+    // outage (live 2026-10-03/04: z.ai account-scoped shaping benched all
+    // three pool keys within 87s and every request 404'd until a restart).
+    if (cooledProviders.size > 0 && cooldownStore !== undefined) {
+      throw new ProviderCooldownError(
+        [...cooledProviders],
+        cooldownStore.earliestReinstatementMs(cooledProviders),
+      );
+    }
     const t = route(config, catalog, canonicalId);
-    // route() succeeded, yet the plan is empty: every usable pool key of the
-    // (first available) target is sitting in 429 cooldown. Actionable 404,
+    // route() succeeded, yet the plan is empty without cooldown involvement
+    // (e.g. an unlabeled pool that cooldown tracking skips). Actionable 404,
     // not an opaque 500.
     throw new ProviderDisabledError(
       t.provider,
@@ -364,8 +631,16 @@ export async function executeWithFailover(opts: {
   }
 
   let lastError: unknown;
+  // An account-scoped 429 benches every key of its provider at once (see the
+  // catch below). Remaining planned attempts against that SAME provider are
+  // known-futile: each would burn a live upstream request only to re-learn the
+  // account-level block. Record the benched provider so those attempts are
+  // skipped, advancing straight to the next provider's attempt (or, when none
+  // remain, rethrowing the 429).
+  let skipProvider: string | undefined;
   for (let i = 0; i < attempts.length; i++) {
     const { target, entry, sourceId } = attempts[i] as Attempt;
+    if (skipProvider !== undefined && target.provider === skipProvider) continue;
     // Correlate engine lines with the inbound request (absent in unit tests).
     const reqId = currentRequestContext()?.requestId;
     try {
@@ -410,13 +685,29 @@ export async function executeWithFailover(opts: {
       // When the 429 body names the quota-reset time (z.ai 1310 "Your limit
       // will reset at <UTC stamp>"), the cooldown expires exactly then —
       // clamped to MAX_COOLDOWN_MS — instead of the blind 5-minute default.
-      if (
-        cooldownStore !== undefined &&
-        err instanceof UpstreamError &&
-        err.status === 429 &&
-        entry?.label !== undefined
-      ) {
-        cooldownStore.mark(target.provider, entry.label, parseQuotaResetAt(err.upstreamBody ?? ""));
+      // Provider opted into `accountScoped` + a body that proves an
+      // ACCOUNT-level block (stamped quota exhaustion or Fair-Usage 1313):
+      // the limit applies to every pool key, so bench them ALL at once instead
+      // of burning one 429 per key to discover it (live 2026-10-04: the whole
+      // 3-key pool cascaded within 87s on one z.ai account).
+      if (cooldownStore !== undefined && err instanceof UpstreamError && err.status === 429) {
+        const body = err.upstreamBody ?? "";
+        const resetAtMs = parseQuotaResetAt(body);
+        const accountScoped =
+          config.providers.external[target.provider]?.accountScoped === true &&
+          isAccountScopedLimitBody(body, resetAtMs);
+        if (accountScoped && target.credentials !== undefined) {
+          for (const poolEntry of target.credentials) {
+            if (poolEntry.label !== undefined) {
+              cooldownStore.mark(target.provider, poolEntry.label, resetAtMs);
+            }
+          }
+          // Every key of this provider's account is now benched: skip its
+          // remaining planned attempts this request (no cascade of 429s).
+          skipProvider = target.provider;
+        } else if (entry?.label !== undefined) {
+          cooldownStore.mark(target.provider, entry.label, resetAtMs);
+        }
       }
       if (!isFailoverEligible(err) || i === attempts.length - 1) throw err;
       logger.warn("failover attempt failed, advancing", {

@@ -13,7 +13,7 @@ export type LogLevel = "debug" | "info" | "warn" | "error";
 
 const LEVEL_ORDER: Record<LogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
 
-function parseLevel(raw: string | undefined): LogLevel {
+export function parseLevel(raw: string | undefined): LogLevel {
   const v = (raw ?? "").toLowerCase();
   if (v === "debug" || v === "info" || v === "warn" || v === "error") return v;
   return "info";

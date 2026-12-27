@@ -122,7 +122,7 @@ Bedrock disabled).
 
 Key exports: `loadConfig`, `saveConfig`, `serializeConfig`, `validateConfig`,
 `interpolateEnv`, `hostForRegion`, `awsRegionForPrefix`, `awsRegionForKey`,
-`externalProviderOrigin`, `DEFAULT_BEDROCK_HOSTS`. Types: `ProxyConfig`,
+`externalProviderOrigin`, `DEFAULT_BEDROCK_HOSTS`. Types: `ProxyConfig`, `ZaiWireConfig`,
 `BedrockProviderConfig`, `ExternalProviderConfig`, `RegionKey`,
 `ProfilePreference`, `LoggingConfig`.
 
@@ -209,8 +209,14 @@ mappers and `mapConverseStopReason` (also used by the streaming bridge). Uses
 `handleMantleMessages`. Translates Anthropic ⇄ OpenAI Chat Completions via the
 IR: `anthropicToOpenAIRequest`, `openAIResponseToIr`, plus `mapOpenAIFinishReason`
 (also used by the streaming bridge). Uses `assertUpstreamOk` / `parseUpstreamJson`
-and the shared `irToAnthropicResponse` (imported from `relay.ts`). Ignores
-Mantle's `obfuscation` padding field.
+and the shared `irToAnthropicResponse` (imported from `relay.ts`, with the
+OpenAI-inclusive input-token form normalized to Anthropic semantics). Ignores
+Mantle's `obfuscation` padding field. Providers with a `zaiWire` config block
+(z.ai over the OpenAI wire) additionally get: assistant thinking replay as
+`reasoning_content` + Preserved Thinking activation, `ccpp_reasoning_effort` →
+z.ai `reasoning_effort`, sanitized `request_id` forwarding (echoed as
+`x-ccpp-upstream-request-id`), a required `max_tokens`, and typed
+classification of z.ai error finish_reasons (stream + JSON).
 
 ---
 
@@ -292,11 +298,23 @@ for best-effort diagnostics. Never logs secrets — callers pass identifiers onl
 (requestId, provider, model, status, latencyMs).
 
 ### `logging/log-store.ts`
-`LogStore` persists, when enabled, deduplicated system prompts (by sha256 hash)
-and per-turn session files. Types: `TurnRecord`, `TurnUsage`, `SystemPromptMeta`.
-Every method is a no-op when logging is disabled; writes are best-effort. Writes
-go through `writeJsonAtomic` (write to a unique temp file then `rename` over the
-target, so a crash mid-write can never leave a truncated JSON file for readers).
+`LogStore` is the request-path seam for the turn log. Capture is MODULAR,
+gated by `logging.enabled` plus two independent switches in `logging.capture`:
+`systemPrompts` records the deduped instruction surface (system prompt + tool
+schemas + injected envelopes) in the prompt library, and `chatTurns` records
+per-turn index rows and body files. Prompt capture is ON by default; chat-turn
+capture is OFF by default because a turn body carries the whole conversation,
+so a session of N turns stores O(N^2) bytes.
+`recordTurn`/`recordPromptSurface` are enqueue-only: a writer thread owns every
+blocking step (body compression, atomic file write, batched `index.db` commit),
+so storage never sits on the inference path. Bodies are zstd-compressed at
+write when `logging.compression.enabled` (the default) and stored as plain
+`.json` when it is off; readers branch on the stored extension, so both forms
+coexist and flipping the switch never strands previously written bodies. All
+reads are served from the SQLite index; every method is a no-op when logging is
+disabled, and writes are best-effort. Retention (`logging.retentionDays`)
+prunes TURN BODIES only: the prompt library (`prompt_versions`,
+`prompt_version_content`, `prompt_parts`) is never deleted or aged out.
 `stop()` (idempotent) marks the store stopped so `isEnabled()` returns false and
 `record*` calls become no-ops — called on hot-reload before the replacement
 runtime swaps in, mirroring `CatalogManager.stop()`; in-flight writes settle.
