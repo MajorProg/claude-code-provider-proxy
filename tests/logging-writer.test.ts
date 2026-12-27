@@ -21,7 +21,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { IndexDb } from "../src/logging/index-db.ts";
 import type {
   PromptSurface,
@@ -324,6 +324,20 @@ describe("InlineWriter: prompt-only jobs (chat-turn capture off)", () => {
     expect(db.listPromptVersions()).toEqual([]);
     db.close();
   });
+
+  test("prompt sightings obey the byte budget: a shed sighting is dropped whole", async () => {
+    // A 1-byte budget is exhausted by the first sighting; the second is shed.
+    const w = new InlineWriter(config({ inFlightBudgetBytes: 1 }));
+    w.writePrompt(surface);
+    w.writePrompt(surface);
+    await w.flush();
+
+    const db = reader();
+    expect(db.listPromptVersions().map((v) => v.hash)).toEqual([surface.hash]);
+    db.close();
+    expect(w.stats().shedCount).toBe(1);
+    await w.close();
+  });
 });
 
 describe("InlineWriter: safety + lifecycle", () => {
@@ -362,6 +376,79 @@ describe("InlineWriter: safety + lifecycle", () => {
     const w = createWriter(config(), "inline");
     expect(w).toBeInstanceOf(InlineWriter);
     await w.close();
+  });
+});
+
+describe("InlineWriter: session-id collisions and filename safety", () => {
+  test("ids that sanitize to the same segment stay in separate directories", async () => {
+    const w = new InlineWriter(config());
+    w.write(job("a/b", 1));
+    w.write(job("a_b", 1));
+    await w.flush();
+
+    const db = reader();
+    const slash = db.listTurns("a/b")[0];
+    const underscore = db.listTurns("a_b")[0];
+    // Both sanitize to "a_b" naively; the collision guard must keep them apart.
+    expect(slash?.bodyFile).not.toBe(underscore?.bodyFile);
+    expect(dirname(slash?.bodyFile ?? "")).not.toBe(dirname(underscore?.bodyFile ?? ""));
+    expect(slash?.bodyFile?.startsWith("sessions/")).toBe(true);
+    expect(underscore?.bodyFile?.startsWith("sessions/")).toBe(true);
+    db.close();
+    await w.close();
+  });
+
+  test("a hostile requestedAt cannot introduce a path separator in the file name", async () => {
+    const w = new InlineWriter(config());
+    w.write(job("s1", 1, { turn: turn("s1", { requestedAt: "../../escape" }) }));
+    await w.flush();
+
+    const db = reader();
+    const rel = db.listTurns("s1")[0]?.bodyFile ?? "";
+    expect(rel.startsWith("sessions/")).toBe(true);
+    expect(rel).not.toContain("..");
+    // The turn really landed under a sanitized name inside the session dir.
+    expect(existsSync(join(root, rel))).toBe(true);
+    db.close();
+    await w.close();
+  });
+});
+
+describe("InlineWriter: retention crash-window orphans", () => {
+  test("a later sweep deletes files a crashed prune left behind", async () => {
+    const w = new InlineWriter(config({ retentionDays: 1 }));
+    w.write(job("s1", 1, { turn: turn("s1", { requestedAt: "2020-01-01T00:00:00.000Z" }) }));
+    await w.flush();
+
+    const db = reader();
+    const rel = db.listTurns("s1")[0]?.bodyFile ?? "";
+    const abs = join(root, rel);
+    expect(existsSync(abs)).toBe(true);
+
+    // Mark the row pruned WITHOUT deleting its file — the crash window.
+    db.pruneBodiesOlderThan(30, new Date("2999-01-01T00:00:00.000Z"));
+    db.close();
+    expect(existsSync(abs)).toBe(true); // still orphaned on disk
+
+    // The next sweep must delete the orphan even though the row is already pruned
+    // (pruneBodiesOlderThan no longer selects it).
+    expect(await w.pruneBodies()).toBe(1);
+    expect(existsSync(abs)).toBe(false);
+    await w.close();
+  });
+
+  test("an orphan-sweep listing failure is swallowed (retention stays best-effort)", async () => {
+    const w = new InlineWriter(config({ retentionDays: 1 }));
+    const original = IndexDb.prototype.listSessions;
+    IndexDb.prototype.listSessions = () => {
+      throw new Error("list boom");
+    };
+    try {
+      expect(await w.pruneBodies()).toBe(0);
+    } finally {
+      await w.close();
+      IndexDb.prototype.listSessions = original;
+    }
   });
 });
 

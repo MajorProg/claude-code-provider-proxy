@@ -454,31 +454,28 @@ function rejectingCancelResponse(frames = 1): Response {
   return new Response(stream, { headers: { "content-type": "text/event-stream" } });
 }
 
-/**
- * A store whose `recordSystemPrompt` never resolves, so the capture task parks
- * there: its timeout/abort listeners stay armed and it never reaches the read
- * loop or `recordTurn`. The call counters let a test prove that parking.
- */
-function parkingStore(timeoutMs: number): {
-  store: LogStore;
-  calls: { system: number; turns: number };
-} {
-  const calls = { system: 0, turns: 0 };
-  const store = {
-    isEnabled: () => true,
-    capturesTurns: () => true,
-    capturesPrompts: () => true,
-    recordPromptSurface: () => {},
-    captureTimeoutMs: timeoutMs,
-    recordSystemPrompt: () => {
-      calls.system++;
-      return new Promise<string>(() => {}); // never resolves
+/** A streaming response that emits a few frames then HANGS (a stalled upstream). */
+function hangingResponse(frames = 3): Response {
+  const enc = new TextEncoder();
+  let emitted = 0;
+  const stream = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (emitted < frames) {
+        controller.enqueue(
+          enc.encode(
+            sse("content_block_delta", {
+              index: 0,
+              delta: { type: "text_delta", text: `chunk${emitted}` },
+            }),
+          ),
+        );
+        emitted++;
+        return;
+      }
+      return new Promise<void>(() => {}); // hang: no more pulls, never close
     },
-    recordTurn: async () => {
-      calls.turns++;
-    },
-  } as unknown as LogStore;
-  return { store, calls };
+  });
+  return new Response(stream, { headers: { "content-type": "text/event-stream" } });
 }
 
 /** Poll (bounded) for a session's first recorded turn. */
@@ -524,40 +521,36 @@ describe("capture: streaming teardown cancel paths", () => {
     await s.close();
   });
 
-  test("an aborted request parks before the read loop and records nothing", async () => {
+  test("an inbound abort cancels a hung log branch and records truncated", async () => {
+    const s = store();
     const controller = new AbortController();
-    const { store: s, calls } = parkingStore(5_000);
-    const out = captureTurn(s, context("abort"), erroringResponse(1), controller.signal);
-    const reader = out.body?.getReader();
-    await reader?.read();
-    // Pull the source error through the tee so the LOG branch is errored too.
-    await reader?.read().catch(() => {});
-    controller.abort(); // fires onAbort -> cancels the (errored) log branch
+    captureTurn(s, context("abort"), hangingResponse(), controller.signal);
+    controller.abort(); // fires onAbort -> cancels the (hung) log branch
 
-    await sleep(40);
-    // The task parked on the system-prompt write and never recorded a turn.
-    expect(calls.system).toBe(1);
-    expect(calls.turns).toBe(0);
+    const meta = await firstTurn(s, "abort");
+    // The cut is observable: the cancel produced a truncated turn, not a silent
+    // nothing or a bogus "full" body.
+    expect(meta?.bodyState).toBe("truncated");
+    await s.close();
   });
 
-  test("the capture timeout cancels an errored log branch and records nothing", async () => {
-    const { store: s, calls } = parkingStore(20);
-    const out = captureTurn(s, context("tmo"), erroringResponse(1), undefined);
-    const reader = out.body?.getReader();
-    await reader?.read();
-    await reader?.read().catch(() => {}); // error the log branch
-    await sleep(60); // let the wall-clock timeout fire on the errored branch
+  test("the capture timeout cancels a hung log branch and records truncated", async () => {
+    const s = store({ captureTimeoutMs: 20 });
+    captureTurn(s, context("tmo"), hangingResponse(), undefined);
 
-    expect(calls.system).toBe(1);
-    expect(calls.turns).toBe(0);
+    const meta = await firstTurn(s, "tmo");
+    expect(meta?.bodyState).toBe("truncated");
+    await s.close();
   });
 
-  test("a timeout that the client then cancels still records a truncated turn", async () => {
+  test("a timeout on a rejecting-cancel source still records truncated", async () => {
     const s = store({ captureTimeoutMs: 15 });
     const out = captureTurn(s, context("late"), rejectingCancelResponse(1), undefined);
-    // Let the timeout cancel the log branch with the client branch still open;
-    // the source's rejecting cancel is what the timeout's swallow handler eats.
-    await sleep(60);
+
+    // Let the idle timeout cancel the log branch, then read + cancel the client
+    // branch so the source's own rejecting cancel is torn down too.
+    const meta = await firstTurn(s, "late");
+    expect(meta?.bodyState).toBe("truncated");
 
     const reader = out.body?.getReader();
     try {
@@ -565,15 +558,11 @@ describe("capture: streaming teardown cancel paths", () => {
     } catch {
       // may error
     }
-    // A late client disconnect cancels the already-torn-down source.
     try {
       await reader?.cancel();
     } catch {
       // the source cancel rejection surfaces here
     }
-
-    const meta = await firstTurn(s, "late");
-    expect(meta?.bodyState).toBe("truncated");
     await s.close();
   });
 });

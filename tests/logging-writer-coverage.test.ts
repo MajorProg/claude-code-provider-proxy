@@ -487,7 +487,9 @@ describe("WorkerWriter: scripted thread", () => {
     }
     expect(await pruneP).toBe(0);
 
-    // An error with no correlation id has no waiter to resolve; it must not throw.
+    // An error with no correlation id is an INIT failure: it must not throw —
+    // the writer recovers by treating it as a crash (respawn) rather than
+    // wedging on a zombie worker that never became ready.
     wk.emit({ type: "error", id: null, message: "uncorrelated worker failure" });
 
     await w.close();
@@ -522,7 +524,7 @@ describe("WorkerWriter: scripted thread", () => {
     expect(w.stats().queueDepth).toBe(2);
     expect(w.stats().shedCount).toBe(2);
 
-    await new Promise((r) => setTimeout(r, 120)); // respawn backoff (crashes === 1)
+    await waitFor(() => ScriptedWorker.latest !== w1); // respawn backoff (crashes === 1)
     const w2 = ScriptedWorker.latest as ScriptedWorker;
     expect(w2).not.toBe(w1);
 
@@ -563,7 +565,7 @@ describe("WorkerWriter: scripted thread", () => {
     w1.emitEvent("close");
     expect(w.stats().queueDepth).toBe(0);
 
-    await new Promise((r) => setTimeout(r, 120));
+    await waitFor(() => ScriptedWorker.latest !== w1);
     const w2 = ScriptedWorker.latest as ScriptedWorker;
     expect(w2).not.toBe(w1);
     w2.emit({ type: "ready" });
@@ -576,7 +578,7 @@ describe("WorkerWriter: scripted thread", () => {
     const w1 = ScriptedWorker.latest as ScriptedWorker;
     w1.emitEvent("messageerror");
 
-    await new Promise((r) => setTimeout(r, 120));
+    await waitFor(() => ScriptedWorker.latest !== w1);
     expect(ScriptedWorker.latest).not.toBe(w1);
     (ScriptedWorker.latest as ScriptedWorker).emit({ type: "ready" });
     await w.close();
@@ -593,9 +595,95 @@ describe("WorkerWriter: scripted thread", () => {
     ScriptedWorker.throwNext = true; // the replacement cannot be constructed
     w1.emitError(new Error("boom"));
 
-    await new Promise((r) => setTimeout(r, 120));
+    await waitFor(() => ScriptedWorker.throwNext === false); // the respawn attempt ran
     // The job was neither written in-process nor dropped: it stays queued.
     expect(w.stats().queueDepth).toBe(1);
+  });
+
+  test("an error reply for a job re-queues it body-less and pumps (no wedge)", async () => {
+    ScriptedWorker.autoReady = false;
+    ScriptedWorker.autoJobs = false; // no written/committed ack for jobs
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+
+    w.write(job("s1", 1));
+    const first = wk.posted.find((m) => m.type === "job");
+    expect(first?.type).toBe("job");
+    const jobId = first?.type === "job" ? first.id : -1;
+
+    // The worker reports the job failed to apply: its in-flight slot must be
+    // released and the job re-queued body-less, not left wedging the window.
+    wk.emit({ type: "error", id: jobId, message: "apply boom" });
+
+    expect(w.stats().queueDepth).toBe(1);
+    expect(w.stats().shedCount).toBe(1);
+    const reposted = wk.posted.filter((m) => m.type === "job");
+    expect(reposted).toHaveLength(2);
+    expect(
+      reposted[1]?.type === "job" ? (reposted[1] as { body: ArrayBuffer | null }).body : null,
+    ).toBeNull();
+
+    // Acknowledge + commit the rebuilt job so the writer can drain and close.
+    const id2 = reposted[1]?.type === "job" ? reposted[1].id : -1;
+    wk.emit({ type: "written", id: id2 });
+    wk.emit({ type: "committed", flushCount: 1, turns: 1, ids: [id2] });
+    expect(w.stats().writtenCount).toBe(1);
+    await w.close();
+  });
+
+  test("an id:null error (init failure) respawns the worker instead of wedging", async () => {
+    ScriptedWorker.autoReady = false;
+    const w = new WorkerWriter(config());
+    const w1 = ScriptedWorker.latest as ScriptedWorker;
+    w1.emit({ type: "error", id: null, message: "init boom" });
+
+    await waitFor(() => ScriptedWorker.latest !== w1); // respawn backoff
+    (ScriptedWorker.latest as ScriptedWorker).emit({ type: "ready" });
+    await w.close();
+  });
+
+  test("#request answers a not-ready worker (close before the ready ack)", async () => {
+    ScriptedWorker.autoReady = false;
+    const w = new WorkerWriter(config());
+    const w1 = ScriptedWorker.latest as ScriptedWorker;
+    await w.close(); // never ready: close drives #request's not-ready branch
+    expect(w1.terminated).toBe(true);
+    w.write(job("s1", 1));
+    expect(w.stats().queueDepth).toBe(0);
+  });
+
+  test("a prompt sighting over a zero budget is shed by the WorkerWriter", async () => {
+    ScriptedWorker.autoReady = false;
+    const w = new WorkerWriter(config({ inFlightBudgetBytes: 0 }));
+    w.writePrompt(computePromptSurface({ system: "sys", tools: [], messages: [] }));
+    expect(w.stats().shedCount).toBe(1);
+    await w.close();
+  });
+
+  test("an error reply for a prompt re-queues it intact (the else branch)", async () => {
+    ScriptedWorker.autoReady = false;
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+
+    w.writePrompt(computePromptSurface({ system: "sys", tools: [], messages: [] }));
+    const first = wk.posted.find((m) => m.type === "prompt");
+    expect(first?.type).toBe("prompt");
+    const promptId = first?.type === "prompt" ? first.id : -1;
+
+    // A prompt carries no body, so a job error re-queues it intact — never shed.
+    wk.emit({ type: "error", id: promptId, message: "prompt apply boom" });
+    const reposted = wk.posted.filter((m) => m.type === "prompt");
+    expect(reposted).toHaveLength(2);
+    expect(w.stats().queueDepth).toBe(1);
+    expect(w.stats().shedCount).toBe(0);
+
+    const id2 = reposted[1]?.type === "prompt" ? reposted[1].id : -1;
+    wk.emit({ type: "written", id: id2 });
+    wk.emit({ type: "committed", flushCount: 1, turns: 1, ids: [id2] });
+    expect(w.stats().writtenCount).toBe(1);
+    await w.close();
   });
 });
 
@@ -666,6 +754,17 @@ const PRUNE_TICK = 6 * 60 * 60 * 1000;
 /** Drain the microtasks the un-awaited `void pruneBodies()` schedules. */
 async function settle(): Promise<void> {
   for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
+
+/** Poll (bounded) for a condition instead of sleeping a fixed real-time delay. */
+async function waitFor(cond: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) {
+      throw new Error("condition not met within the poll bound");
+    }
+    await new Promise((r) => setTimeout(r, 10));
+  }
 }
 
 describe("turn-writer retention timer", () => {

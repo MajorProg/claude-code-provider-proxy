@@ -313,3 +313,65 @@ describe("LogStore: disabled / unwritable", () => {
     await s.close();
   });
 });
+
+describe("LogStore: spool replay seeds sequences before new turns", () => {
+  test("a spooled turn is replayed BEFORE seq seeding, so a new turn does not collide", async () => {
+    // A previous run failed to commit turn seq 1 for "s1" and spooled it. On the
+    // next open the reader must replay it BEFORE seedSeq, or the new turn below
+    // would be assigned seq 1 and dropped by UNIQUE(session_id, seq).
+    writeFileSync(
+      join(root, "index-spool.jsonl"),
+      `${JSON.stringify({
+        kind: "turns",
+        payload: [
+          {
+            sessionId: "s1",
+            seq: 1,
+            requestedAt: "2026-09-12T10:00:00.000Z",
+            respondedAt: "2026-09-12T10:00:01.000Z",
+            modelServed: "m",
+          },
+        ],
+      })}\n`,
+    );
+    const s = store();
+    await s.recordTurn(turn("s1"));
+    await s.flush();
+
+    const seqs = (await s.listTurns("s1")).map((t) => t.seq);
+    expect(seqs).toEqual([1, 2]);
+    await s.close();
+  });
+});
+
+describe("LogStore: read-error fallbacks and teardown drops", () => {
+  test("getTurnTelemetry after close degrades to null (read-error catch)", async () => {
+    const s = store();
+    await s.close();
+    expect(await s.getTurnTelemetry(1)).toBeNull();
+  });
+
+  test("analytics after close degrades to [] (read-error catch)", async () => {
+    const s = store();
+    await s.close();
+    expect(await s.analytics(7)).toEqual([]);
+  });
+
+  test("recordTurn after stop is dropped cleanly (never thrown)", async () => {
+    const s = store();
+    s.stop();
+    await s.recordTurn(turn("s1"));
+    await s.close();
+    expect(s.isEnabled()).toBe(false);
+    expect(await s.listTurns("s1")).toEqual([]);
+  });
+
+  test("concurrent close calls share one teardown and both resolve", async () => {
+    const s = store();
+    await s.recordTurn(turn("s1"));
+    await Promise.all([s.close(), s.close()]);
+    expect(s.isEnabled()).toBe(false);
+    await s.recordTurn(turn("s1")); // no-op after close
+    expect(await s.listTurns("s1")).toEqual([]);
+  });
+});

@@ -15,6 +15,7 @@
  * Hermetic: temp directories only, never the repo `./logs`.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,6 +73,16 @@ function turn(sessionId: string, at: string, inTok: number, outTok: number): Tur
   };
 }
 
+/** The collision-guard session digest the writer appends to body-file names. */
+function sessionHash(id: string): string {
+  return createHash("sha256").update(id).digest("hex").slice(0, 12);
+}
+
+/** The filename-safe timestamp the writer derives from `requestedAt`. */
+function fileStamp(at: string): string {
+  return at.replace(/[^a-zA-Z0-9_-]/g, "-");
+}
+
 describe("index-backed listing", () => {
   test("listSessions orders by last activity (desc) and aggregates tokens", async () => {
     const s = store();
@@ -112,7 +123,9 @@ describe("exportSessionTurns", () => {
 
     const entries = await s.exportSessionTurns("all");
     expect(entries).toHaveLength(1);
-    expect(entries[0]?.name).toBe("sessions/sess-a/00001-2026-09-12T10-00-00-000Z.json");
+    expect(entries[0]?.name).toBe(
+      `sessions/sess-a/00001-${sessionHash("sess-a")}-2026-09-12T10-00-00-000Z.json`,
+    );
     const rec = JSON.parse(entries[0]?.content ?? "{}") as { sessionId: string };
     expect(rec.sessionId).toBe("sess-a");
     await s.close();
@@ -126,14 +139,14 @@ describe("exportSessionTurns", () => {
     await s.flush();
 
     expect((await s.exportSessionTurns("all")).map((e) => e.name)).toEqual([
-      "sessions/sess-a/00001-2020-01-01T00-00-00-000Z.json",
-      `sessions/sess-a/00002-${fresh.replace(/[:.]/g, "-")}.json`,
+      `sessions/sess-a/00001-${sessionHash("sess-a")}-2020-01-01T00-00-00-000Z.json`,
+      `sessions/sess-a/00002-${sessionHash("sess-a")}-${fileStamp(fresh)}.json`,
     ]);
     expect((await s.exportSessionTurns("1h")).map((e) => e.name)).toEqual([
-      `sessions/sess-a/00002-${fresh.replace(/[:.]/g, "-")}.json`,
+      `sessions/sess-a/00002-${sessionHash("sess-a")}-${fileStamp(fresh)}.json`,
     ]);
     expect((await s.exportSessionTurns("today")).map((e) => e.name)).toEqual([
-      `sessions/sess-a/00002-${fresh.replace(/[:.]/g, "-")}.json`,
+      `sessions/sess-a/00002-${sessionHash("sess-a")}-${fileStamp(fresh)}.json`,
     ]);
     await s.close();
   });
