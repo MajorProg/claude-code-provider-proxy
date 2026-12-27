@@ -1,3 +1,5 @@
+import { createHmac, randomBytes } from "node:crypto";
+
 /**
  * Session-sticky candidate affinity + deterministic experiment arms for
  * virtual tiers (docs/VIRTUAL_MODELS.md).
@@ -12,16 +14,25 @@
  * in full.
  *
  * Experiment arms: `config.experiments` assigns per-tier candidate weights.
- * A session's arm is chosen by a stable hash of (tier, sessionId), so the
- * same session always lands on the same arm while different sessions split
- * across candidates proportionally to the weights. The arm is ordered first;
- * failover still spans every candidate behind it.
+ * A session's arm is chosen by a keyed HMAC-SHA256 of (tier, sessionId), so
+ * the same session always lands on the same arm within the process while
+ * different sessions split across candidates proportionally to the weights
+ * and a client-chosen session id cannot deliberately pick (or reverse-map) an
+ * arm without knowing the secret. The arm is ordered first; failover still
+ * spans every candidate behind it.
+ *
+ * Keying: the HMAC key is a per-process random salt unless the operator sets
+ * `CCPP_EXPERIMENT_ARM_SALT` (a high-entropy value shared by every proxy
+ * instance). Without that env var the arm assignment is deterministic per
+ * process only — a restart may re-shuffle arms, which is fine for the
+ * in-memory sticky store; deployments with several proxy instances behind a
+ * load balancer should set the shared env var so the same session gets the
+ * same arm on every instance.
  *
  * Both mechanisms are inert without a session id (the
  * `x-claude-code-session-id` header): no header → configured order, exactly
  * as before.
  */
-
 /** Default cap on remembered (sessionId, tier) pins (LRU-evicted beyond this). */
 export const SESSION_AFFINITY_MAX_ENTRIES = 1000;
 /** Default pin lifetime measured from the last successful serve (60 minutes). */
@@ -109,32 +120,46 @@ export class SessionAffinityStore {
   }
 }
 
+/** Environment variable for an optional shared experiment-arm HMAC key. */
+const EXPERIMENT_ARM_SALT_ENV = "CCPP_EXPERIMENT_ARM_SALT";
+
 /**
- * FNV-1a 32-bit hash over the UTF-8 bytes of `input`. Stable across processes
- * and restarts (no seed randomization), which is what makes experiment arms
- * deterministic per session.
+ * Process-wide HMAC key for experiment-arm bucketing: the operator-provided
+ * `CCPP_EXPERIMENT_ARM_SALT` when set, else 32 random bytes minted at boot.
  */
-export function fnv1a32(input: string): number {
-  let hash = 0x811c9dc5;
-  for (const byte of new TextEncoder().encode(input)) {
-    hash ^= byte;
-    hash = Math.imul(hash, 0x01000193) >>> 0;
-  }
-  return hash >>> 0;
+const PROCESS_EXPERIMENT_ARM_SALT: string =
+  (process.env[EXPERIMENT_ARM_SALT_ENV] ?? "").trim() || randomBytes(32).toString("hex");
+
+/**
+ * Keyed 32-bit bucket for (tier, sessionId): the first 4 bytes of
+ * HMAC-SHA256(salt, `${tier}\0${sessionId}`) interpreted big-endian. A keyed
+ * HMAC makes the bucket unpredictable to clients without the salt while
+ * remaining deterministic for a given salt. `salt` defaults to the
+ * process-wide key and is injectable for deterministic tests.
+ */
+export function experimentArmBucket(
+  tier: string,
+  sessionId: string,
+  salt: string = PROCESS_EXPERIMENT_ARM_SALT,
+): number {
+  const digest = createHmac("sha256", salt).update(`${tier}\0${sessionId}`).digest();
+  return digest.readUInt32BE(0);
 }
 
 /**
  * Deterministically select a tier's experiment arm for a session: hash
- * (tier, sessionId) into a uniform bucket over the total positive weight of
- * the tier's candidates (walked in config order), and return the candidate
- * whose weight span contains the bucket. Zero/absent weights never win;
- * returns undefined when no candidate carries a positive weight.
+ * (tier, sessionId) with a keyed HMAC into a uniform bucket over the total
+ * positive weight of the tier's candidates (walked in config order), and
+ * return the candidate whose weight span contains the bucket. Zero/absent
+ * weights never win; returns undefined when no candidate carries a positive
+ * weight.
  */
 export function selectExperimentArm(
   tier: string,
   sessionId: string,
   candidates: readonly string[],
   weights: Readonly<Record<string, number>>,
+  salt: string = PROCESS_EXPERIMENT_ARM_SALT,
 ): string | undefined {
   let total = 0;
   for (const candidate of candidates) {
@@ -142,12 +167,16 @@ export function selectExperimentArm(
     if (w !== undefined && Number.isInteger(w) && w > 0) total += w;
   }
   if (total <= 0) return undefined;
-  let bucket = fnv1a32(`${tier}\0${sessionId}`) % total;
+  let remaining = experimentArmBucket(tier, sessionId, salt) % total;
+  let chosen: string | undefined;
   for (const candidate of candidates) {
     const w = weights[candidate];
     if (w === undefined || !Number.isInteger(w) || w <= 0) continue;
-    if (bucket < w) return candidate;
-    bucket -= w;
+    if (remaining < w) {
+      chosen = candidate;
+      break;
+    }
+    remaining -= w;
   }
-  return undefined; // unreachable (bucket < total), for the type checker
+  return chosen;
 }

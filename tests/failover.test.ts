@@ -16,8 +16,11 @@ import {
   COOLDOWN_JITTER_MS,
   COOLDOWN_MS,
   CredentialCooldownStore,
+  executeWithFailover,
   isContextTooLong,
+  poolEntryIdentities,
 } from "../src/failover.ts";
+import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
 import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
@@ -1388,5 +1391,285 @@ describe("failover plan edge cases", () => {
         exec: async () => new Response("never", { status: 200 }),
       }),
     ).rejects.toThrow(/no available candidate/);
+  });
+});
+
+// ── credential-pool entry identity (unlabeled + duplicate labels) ───────────
+
+describe("credential-pool entry identity", () => {
+  function poolConfig(credentials: unknown, accountScoped = false): ProxyConfig {
+    return validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        zai: {
+          type: "anthropic",
+          credentials,
+          ...(accountScoped ? { accountScoped: true } : {}),
+          auth: "bearer",
+          baseUrl: "https://api.z.ai/api/anthropic",
+          countTokens: true,
+          modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        },
+        alibaba: {
+          type: "anthropic",
+          credential: "alibaba-key",
+          auth: "x-api-key",
+          baseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+          countTokens: true,
+          modelsUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+        },
+      },
+      virtualModels: {
+        "sonnet-like": ["zai.anthropic.global.glm-5.3", "alibaba.anthropic.global.qwen3-max"],
+      },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+  }
+
+  function poolHandler(config: ProxyConfig, store: CredentialCooldownStore) {
+    const runtime = { ...makeRuntime(config), cooldownStore: store } as unknown as Runtime;
+    return createFetchHandler(
+      () => runtime,
+      async () => undefined,
+    );
+  }
+
+  test("poolEntryIdentities: labels kept, unlabeled indexed, duplicates disambiguated", () => {
+    expect(
+      poolEntryIdentities([
+        { credential: "a", label: "primary" },
+        { credential: "b" },
+        { credential: "c" },
+        { credential: "d", label: "primary" },
+        { credential: "e", label: "unnamed-#2" },
+      ]),
+    ).toEqual(["primary", "unnamed-#2", "unnamed-#3", "primary#2", "unnamed-#2#2"]);
+    expect(poolEntryIdentities([])).toEqual([]);
+  });
+
+  test("an UNLABELED pool entry gets a cooldown identity and is skipped next request", async () => {
+    const store = new CredentialCooldownStore();
+    const handle = poolHandler(poolConfig([{ credential: "k1" }, { credential: "k2" }]), store);
+    let mock = installFetchMock([
+      { status: 429, json: {} },
+      { status: 200, json: ANTHROPIC_OK },
+    ]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests.map((r) => r.headers.authorization)).toEqual(["Bearer k1", "Bearer k2"]);
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "unnamed-#1")).toBe(true);
+    expect(store.isDegraded("zai", "unnamed-#2")).toBe(false);
+
+    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests).toHaveLength(1);
+      expect(mock.requests[0]?.headers.authorization).toBe("Bearer k2");
+    } finally {
+      mock.restore();
+      store.clear();
+    }
+  });
+
+  test("duplicate labels do not collide: a 429 on the first does not bench the second", async () => {
+    const store = new CredentialCooldownStore();
+    const handle = poolHandler(
+      poolConfig([
+        { credential: "k1", label: "same" },
+        { credential: "k2", label: "same" },
+      ]),
+      store,
+    );
+    const mock = installFetchMock([
+      { status: 429, json: {} },
+      { status: 200, json: ANTHROPIC_OK },
+    ]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests.map((r) => r.headers.authorization)).toEqual(["Bearer k1", "Bearer k2"]);
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "same")).toBe(true);
+    expect(store.isDegraded("zai", "same#2")).toBe(false);
+    store.clear();
+  });
+
+  test("account-scoped 429 benches UNLABELED pool entries and short-circuits", async () => {
+    const store = new CredentialCooldownStore();
+    const config = poolConfig([{ credential: "k1" }, { credential: "k2" }], true);
+    // Only the zai candidate: one request benches both entries and rethrows 429.
+    const onlyZai = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: { zai: config.providers.external.zai },
+      virtualModels: { "sonnet-like": ["zai.anthropic.global.glm-5.3"] },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    const handle = poolHandler(onlyZai, store);
+    const boundary = {
+      status: 429,
+      json: {
+        type: "error",
+        error: {
+          type: "rate_limit_error",
+          code: "1313",
+          message:
+            "[1313][Your account's usage pattern does not comply with the Fair Usage Policy][x]",
+        },
+      },
+    };
+    let mock = installFetchMock([boundary]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(429);
+      expect(mock.requests).toHaveLength(1); // k2 never attempted
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "unnamed-#1")).toBe(true);
+    expect(store.isDegraded("zai", "unnamed-#2")).toBe(true);
+
+    // Next request: every key cooled -> retryable 429, zero upstream fetches.
+    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(429);
+      expect(mock.requests).toHaveLength(0);
+    } finally {
+      mock.restore();
+      store.clear();
+    }
+  });
+});
+
+describe("request context attempts on the failure path", () => {
+  test("records the attempted count when all attempts fail", async () => {
+    const { requestContext } = await import("../src/logging/request-context.ts");
+    const ctx: { attempts?: number } = {};
+    const config = makeConfig();
+    await requestContext.run(ctx as never, async () => {
+      await expect(
+        executeWithFailover({
+          config,
+          catalog: new Catalog([]),
+          tokenProvider: null,
+          canonicalId: parseCanonicalId(TIER),
+          exec: async () => {
+            throw new UpstreamError(401, "Upstream 401", { upstreamBody: "{}" });
+          },
+        }),
+      ).rejects.toThrow();
+    });
+    // zai primary + zai secondary + alibaba = 3 attempts consumed.
+    expect(ctx.attempts).toBe(3);
+  });
+
+  test("records attempts=1 for a single-attempt non-failover failure", async () => {
+    const { requestContext } = await import("../src/logging/request-context.ts");
+    const ctx: { attempts?: number } = {};
+    await requestContext.run(ctx as never, async () => {
+      await expect(
+        executeWithFailover({
+          config: makeConfig(),
+          catalog: new Catalog([]),
+          tokenProvider: null,
+          canonicalId: parseCanonicalId("zai.anthropic.global.glm-5.3"),
+          exec: async () => {
+            throw new UpstreamError(400, "Upstream 400", { upstreamBody: "bad" });
+          },
+        }),
+      ).rejects.toThrow();
+    });
+    expect(ctx.attempts).toBe(1);
+  });
+});
+
+describe("fully-cooled count_tokens", () => {
+  test("answers 429 + Retry-After like the messages path (not 400)", async () => {
+    const store = new CredentialCooldownStore();
+    store.mark("zai", "primary", undefined, () => 0);
+    store.mark("zai", "secondary", undefined, () => 0);
+    store.mark("alibaba", "default", undefined, () => 0);
+    const runtime = { ...makeRuntime(makeConfig()), cooldownStore: store } as unknown as Runtime;
+    const handle = createFetchHandler(
+      () => runtime,
+      async () => undefined,
+    );
+    const mock = installFetchMock([{ status: 200, json: { input_tokens: 1 } }]);
+    try {
+      const res = await handle(
+        new Request("http://localhost/v1/messages/count_tokens", {
+          method: "POST",
+          headers: { authorization: `Bearer ${KEY}`, "content-type": "application/json" },
+          body: JSON.stringify({
+            model: TIER,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        }),
+      );
+      expect(res.status).toBe(429);
+      expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
+      expect(mock.requests).toHaveLength(0);
+      const body = (await res.json()) as { error?: { type?: string } };
+      expect(body.error?.type).toBe("rate_limit_error");
+    } finally {
+      mock.restore();
+      store.clear();
+    }
   });
 });

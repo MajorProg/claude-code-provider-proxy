@@ -16,6 +16,8 @@ function tierConfig(overrides?: {
   bedrockCredential?: string;
   /** false = omit the virtualModels block entirely. */
   tiers?: boolean;
+  /** Override the virtualModels map (e.g. a mantle candidate). */
+  virtualModels?: Record<string, string[]>;
 }): ProxyConfig {
   const tiers = overrides?.tiers !== false;
   return validateConfig({
@@ -46,7 +48,7 @@ function tierConfig(overrides?: {
     },
     ...(tiers
       ? {
-          virtualModels: {
+          virtualModels: overrides?.virtualModels ?? {
             "sonnet-like": [
               "zai.anthropic.global.glm-5.3",
               "bedrock.converse.us.amazon.nova-lite-v1:0",
@@ -67,6 +69,18 @@ const novaModel: DiscoveredModel = {
   regionKey: "us",
   backend: "converse",
   nativeModelId: "amazon.nova-lite-v1:0",
+  isAnthropic: false,
+  supportsOnDemand: true,
+  profiles: [],
+  streaming: true,
+};
+
+const mantleModel: DiscoveredModel = {
+  provider: "bedrock",
+  awsRegion: "us-east-1",
+  regionKey: "us",
+  backend: "mantle",
+  nativeModelId: "vendor.mantle-model",
   isAnthropic: false,
   supportsOnDemand: true,
   profiles: [],
@@ -120,6 +134,54 @@ describe("route() virtual tiers", () => {
       expect(msg).toContain("nope-like");
       expect(msg).toContain("sonnet-like");
     }
+  });
+
+  test("virtual tiers catalog-gate mantle candidates (a phantom mantle candidate is unavailable)", () => {
+    const config = tierConfig({
+      virtualModels: {
+        "mantle-tier": ["zai.anthropic.global.glm-5.3", "bedrock.mantle.us.vendor.mantle-model"],
+      },
+    });
+    // Catalog lacks the mantle entry -> candidate is skipped, not "available".
+    const missing = virtualTierStatuses(config, new Catalog([]));
+    expect(missing[0]?.available).toEqual(["zai.anthropic.global.glm-5.3"]);
+    expect(missing[0]?.reasons[1]).toContain("not found for mantle");
+    // Once discovered, the same candidate becomes available and routes.
+    const found = virtualTierStatuses(config, new Catalog([mantleModel]));
+    expect(found[0]?.available).toEqual([
+      "zai.anthropic.global.glm-5.3",
+      "bedrock.mantle.us.vendor.mantle-model",
+    ]);
+    const t = route(
+      config,
+      new Catalog([mantleModel]),
+      parseCanonicalId("virtual.anthropic.global.mantle-tier"),
+    );
+    expect(t.provider).toBe("zai"); // first available in config order
+    const mantleOnly = tierConfig({
+      virtualModels: { "mantle-only": ["bedrock.mantle.us.vendor.mantle-model"] },
+    });
+    expect(() =>
+      route(mantleOnly, new Catalog([]), parseCanonicalId("virtual.anthropic.global.mantle-only")),
+    ).toThrow(ModelNotFoundError);
+    const routed = route(
+      mantleOnly,
+      new Catalog([mantleModel]),
+      parseCanonicalId("virtual.anthropic.global.mantle-only"),
+    );
+    expect(routed.backend).toBe("mantle");
+    expect(routed.translationPath).toBe("mantle");
+  });
+
+  test("direct mantle routes are unchanged without a catalog entry", () => {
+    const t = route(
+      tierConfig(),
+      new Catalog([]),
+      parseCanonicalId("bedrock.mantle.us.vendor.mantle-model"),
+    );
+    expect(t.backend).toBe("mantle");
+    expect(t.translationPath).toBe("mantle");
+    expect(t.invocationId).toBe("vendor.mantle-model");
   });
 
   test("a non-virtual id behaves exactly as before (single candidate)", () => {

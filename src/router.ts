@@ -105,19 +105,51 @@ export interface RouteTarget {
 }
 
 /**
+ * Upper bound on the model-id length the context-window regex rules are
+ * evaluated against. Real discovered model ids are far shorter; bounding the
+ * input keeps an adversarial/oversized client-supplied id from driving
+ * backtracking in an operator-supplied pattern. An over-long id simply matches
+ * no rule (no context-window veto).
+ */
+export const MAX_CONTEXT_WINDOW_MATCH_LENGTH = 512;
+
+interface CompiledContextWindowRule {
+  readonly re: RegExp;
+  readonly tokens: number;
+}
+
+/** Per-rule-array compiled RegExp cache (config is immutable; WeakMap avoids leaks). */
+const compiledContextWindowRules = new WeakMap<
+  NonNullable<ExternalProviderConfig["contextWindows"]>,
+  readonly CompiledContextWindowRule[]
+>();
+
+function compileContextWindowRules(
+  rules: NonNullable<ExternalProviderConfig["contextWindows"]>,
+): readonly CompiledContextWindowRule[] {
+  const cached = compiledContextWindowRules.get(rules);
+  if (cached !== undefined) return cached;
+  const compiled = rules.map((rule) => ({ re: new RegExp(rule.pattern), tokens: rule.tokens }));
+  compiledContextWindowRules.set(rules, compiled);
+  return compiled;
+}
+
+/**
  * Resolve a provider's context-window guard for a model id: the SMALLEST
  * `tokens` among rules whose RegExp pattern matches (most conservative —
- * any matching rule can veto the candidate). Undefined when no rule matches.
+ * any matching rule can veto the candidate). Undefined when no rule matches
+ * (or the id exceeds {@link MAX_CONTEXT_WINDOW_MATCH_LENGTH}).
  */
 function contextWindowTokensFor(
   rules: ExternalProviderConfig["contextWindows"],
   nativeModelId: string,
 ): number | undefined {
   if (rules === undefined) return undefined;
+  if (nativeModelId.length > MAX_CONTEXT_WINDOW_MATCH_LENGTH) return undefined;
   let smallest: number | undefined;
-  for (const rule of rules) {
-    if (new RegExp(rule.pattern).test(nativeModelId)) {
-      smallest = smallest === undefined ? rule.tokens : Math.min(smallest, rule.tokens);
+  for (const { re, tokens } of compileContextWindowRules(rules)) {
+    if (re.test(nativeModelId)) {
+      smallest = smallest === undefined ? tokens : Math.min(smallest, tokens);
     }
   }
   return smallest;
@@ -189,24 +221,33 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
     }
 
     // Build region-specific origin (SSRF-guarded like the provider-level path:
-    // an operator-set template must not aim a credentialed fetch at internal
-    // hosts; a ConfigError here would otherwise surface as an opaque 500).
+    // an operator-set template or fallback baseUrl must not aim a credentialed
+    // fetch at internal hosts; a ConfigError here would otherwise surface as an
+    // opaque 500).
     if (region.hostTemplate) {
       const host = region.hostTemplate
         .replaceAll("{workspaceId}", region.workspaceId ?? "")
         .replaceAll("{region}", region.region ?? "");
       origin = `https://${host}${region.basePath ?? ""}`.replace(/\/+$/, "");
-      try {
-        assertSafeExternalOrigin(origin);
-      } catch (err) {
+    } else {
+      // Fallback to provider-level baseUrl if region has no hostTemplate. A
+      // regions-only provider (no provider-level baseUrl) or an unset env ref
+      // leaves it empty — a clean 404, never an origin-"" fetch.
+      origin = provider.baseUrl;
+      if (origin === "") {
         throw new ProviderDisabledError(
           id.provider,
-          `region ${id.profilePrefix}: ${errorMessage(err)}`,
+          `region ${id.profilePrefix}: no hostTemplate and provider baseUrl is empty — provider inactive`,
         );
       }
-    } else {
-      // Fallback to provider-level baseUrl if region has no hostTemplate
-      origin = provider.baseUrl;
+    }
+    try {
+      assertSafeExternalOrigin(origin);
+    } catch (err) {
+      throw new ProviderDisabledError(
+        id.provider,
+        `region ${id.profilePrefix}: ${errorMessage(err)}`,
+      );
     }
     // Region-owned pool when configured; otherwise inherit the provider's.
     pool = region.credentials ?? provider.credentials;
@@ -382,10 +423,33 @@ export interface VirtualTierStatus {
 }
 
 /**
+ * Resolve one virtual-tier candidate. Bedrock Mantle candidates are
+ * catalog-gated here (direct `route()` calls to Mantle stay unchanged): a
+ * mantle id absent from the discovered catalog would otherwise show up as
+ * "available" in virtualTierStatuses and burn a failover attempt only to fail
+ * at the upstream, because routeMantle does not consult the catalog.
+ */
+function routeCandidate(config: ProxyConfig, catalog: Catalog, parsed: CanonicalId): RouteTarget {
+  const target = route(config, catalog, parsed);
+  if (target.provider === "bedrock" && target.backend === "mantle") {
+    const regionKey = regionKeyForPrefix(config, parsed.profilePrefix);
+    if (catalog.get(regionKey, "mantle", target.invocationId) === undefined) {
+      throw new ModelNotFoundError(
+        `Model "${target.invocationId}" not found for mantle in region "${target.awsRegion}"`,
+      );
+    }
+  }
+  return target;
+}
+
+/**
  * Expand an ordered candidate list into RouteTargets, recording (not throwing)
  * why each unavailable candidate was skipped. Used directly by the failover
  * engine, which applies session-sticky / experiment-arm ordering on top of
  * this config order (see src/failover.ts + src/session-affinity.ts).
+ *
+ * Availability is exactly as strict as routing itself — plus the mantle
+ * catalog gate in {@link routeCandidate} for virtual-tier candidates.
  */
 export function routeCandidates(
   config: ProxyConfig,
@@ -403,12 +467,11 @@ export function routeCandidates(
   for (const entry of entries) {
     try {
       const parsed = parseCanonicalId(entry);
-      targets.push(route(config, catalog, parsed));
+      targets.push(routeCandidate(config, catalog, parsed));
       sources.push(entry);
       reasons.push(undefined);
     } catch (err) {
-      // Unavailable candidate: record why, keep walking. Availability here is
-      // exactly as strict as routing itself — no extra catalog checks.
+      // Unavailable candidate: record why, keep walking.
       reasons.push(err instanceof Error ? err.message : String(err));
     }
   }

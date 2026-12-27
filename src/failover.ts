@@ -153,8 +153,8 @@ export interface QuotaMarkRecord {
  * entry that clears the record on expiry — timers are unref()'d so they
  * never keep the process alive on their own.
  *
- * The key is `"${provider}:${label}"` — label is operator-visible metadata,
- * never the credential value itself.
+ * The key is `"${provider}:${label}"` — label is an operator-visible identity
+ * from {@link poolEntryIdentities} (never the credential value itself).
  */
 export class CredentialCooldownStore {
   private readonly entries = new Map<
@@ -175,7 +175,8 @@ export class CredentialCooldownStore {
    * persistence is an observability nicety, never a boot dependency.
    */
   private readonly statePath: string | undefined;
-  private persistWarned = false;
+  /** True while the last persistence attempt failed (warn once, keep retrying). */
+  private persistFailing = false;
 
   constructor(opts: { statePath?: string } = {}) {
     this.statePath = opts.statePath;
@@ -200,15 +201,13 @@ export class CredentialCooldownStore {
     }
     this.entries.set(key, { entry: { provider, label, untilMs }, timer });
   }
-  /**
-   * Mark a (provider, label) pair as degraded. `resetAtMs` (epoch ms, parsed
-   * from the 429 body) makes the cooldown expire exactly then — clamped to
-   * [0, MAX_COOLDOWN_MS]; a past/reset-imminent time falls back to the plain
-   * 5-minute cooldown. The blind default carries per-key jitter so keys
-   * benched by one burst reinstate at staggered times instead of as a herd.
-   * `rng` is injectable for deterministic tests (defaults to Math.random).
-   */
-  mark(provider: string, label: string, resetAtMs?: number, rng: () => number = Math.random): void {
+  /** Apply one cooldown/quota-mark without touching disk. */
+  private markOne(
+    provider: string,
+    label: string,
+    resetAtMs: number | undefined,
+    rng: () => number,
+  ): void {
     const key = `${provider}:${label}`;
     const now = Date.now();
     let ttl = COOLDOWN_MS + (rng() - 0.5) * 2 * COOLDOWN_JITTER_MS;
@@ -223,13 +222,41 @@ export class CredentialCooldownStore {
       last429At: now,
       ...(resetAtMs !== undefined ? { quotaResetAt: resetAtMs } : {}),
     });
-    this.persist();
     logger.warn("credential marked degraded (429 cooldown)", {
       provider,
       keyLabel: label,
       cooldownMs: Math.round(ttl),
       ...(resetAtMs !== undefined ? { quotaResetAt: new Date(resetAtMs).toISOString() } : {}),
     });
+  }
+
+  /**
+   * Mark a (provider, label) pair as degraded. `resetAtMs` (epoch ms, parsed
+   * from the 429 body) makes the cooldown expire exactly then — clamped to
+   * [0, MAX_COOLDOWN_MS]; a past/reset-imminent time falls back to the plain
+   * 5-minute cooldown. The blind default carries per-key jitter so keys
+   * benched by one burst reinstate at staggered times instead of as a herd.
+   * `rng` is injectable for deterministic tests (defaults to Math.random).
+   */
+  mark(provider: string, label: string, resetAtMs?: number, rng: () => number = Math.random): void {
+    this.markOne(provider, label, resetAtMs, rng);
+    this.persist();
+  }
+
+  /**
+   * Mark several labels of one provider as degraded in a single batch: every
+   * entry is recorded, but the state file is written ONCE (coalescing the K
+   * per-entry marks of an account-scoped 429 into one atomic tmp+rename).
+   */
+  markMany(
+    provider: string,
+    labels: readonly string[],
+    resetAtMs?: number,
+    rng: () => number = Math.random,
+  ): void {
+    if (labels.length === 0) return;
+    for (const label of labels) this.markOne(provider, label, resetAtMs, rng);
+    this.persist();
   }
 
   /** True when this (provider, label) pair is currently in cooldown. */
@@ -336,9 +363,14 @@ export class CredentialCooldownStore {
     }
   }
 
-  /** Atomically write current state (tmp file + rename); warn once on failure. */
+  /**
+   * Atomically write current state (tmp file + rename). A failure logs one
+   * warning and keeps working in-memory, but persistence is NOT permanently
+   * disabled: the next mutation retries the write (a transient filesystem
+   * error or a directory that appears later recovers automatically).
+   */
   private persist(): void {
-    if (this.statePath === undefined || this.persistWarned) return;
+    if (this.statePath === undefined) return;
     const now = Date.now();
     const doc = {
       version: 1,
@@ -351,12 +383,18 @@ export class CredentialCooldownStore {
     try {
       writeFileSync(tmp, `${JSON.stringify(doc)}\n`);
       renameSync(tmp, this.statePath);
+      if (this.persistFailing) {
+        this.persistFailing = false;
+        logger.info("cooldown state persistence recovered", { statePath: this.statePath });
+      }
     } catch (err) {
-      this.persistWarned = true;
-      logger.warn("cooldown state persistence unavailable (continuing in-memory)", {
-        statePath: this.statePath,
-        error: errorMessage(err),
-      });
+      if (!this.persistFailing) {
+        this.persistFailing = true;
+        logger.warn("cooldown state persistence unavailable (continuing in-memory)", {
+          statePath: this.statePath,
+          error: errorMessage(err),
+        });
+      }
     }
   }
 
@@ -396,6 +434,32 @@ function isPersistedQuotaMark(
     r.quotaResetAt === undefined ||
     (typeof r.quotaResetAt === "number" && Number.isFinite(r.quotaResetAt))
   );
+}
+
+/**
+ * Stable, unique per-entry identity for a credential pool — the cooldown key
+ * label, log token, and quota-mark identity. Entries are keyed by position so
+ * identity is deterministic across requests for the same config:
+ *   - an operator `label` is used as-is when unique;
+ *   - an unlabeled entry becomes `unnamed-#<1-based index>`;
+ *   - a collision (duplicate label, or a label equal to a synthesized name)
+ *     gets a deterministic `#<n>` suffix so no two entries share a cooldown
+ *     slot (and none bypasses cooldown tracking).
+ * Never includes credential values.
+ */
+export function poolEntryIdentities(pool: readonly CredentialPoolEntry[]): string[] {
+  const used = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < pool.length; i++) {
+    const entry = pool[i] as CredentialPoolEntry;
+    const base =
+      entry.label !== undefined && entry.label !== "" ? entry.label : `unnamed-#${i + 1}`;
+    let identity = base;
+    for (let n = 2; used.has(identity); n++) identity = `${base}#${n}`;
+    used.add(identity);
+    out.push(identity);
+  }
+  return out;
 }
 
 /**
@@ -520,6 +584,8 @@ export interface FailoverOutcome {
 interface Attempt {
   readonly target: RouteTarget;
   readonly entry: CredentialPoolEntry | undefined;
+  /** Stable per-entry identity (poolEntryIdentities); undefined for pool-less targets. */
+  readonly identity: string | undefined;
   /** Real canonical id of this candidate (tier entry / direct id). */
   readonly sourceId: string;
 }
@@ -663,17 +729,16 @@ function buildAttempts(
   const cooledProviders = new Set<string>();
   for (const { target, sourceId } of pairs) {
     if (target.credentials && target.credentials.length > 0) {
+      const identities = poolEntryIdentities(target.credentials);
       let skipped = 0;
-      for (const entry of target.credentials) {
-        if (
-          cooldownStore !== undefined &&
-          entry.label !== undefined &&
-          cooldownStore.isDegraded(target.provider, entry.label)
-        ) {
+      for (let index = 0; index < target.credentials.length; index++) {
+        const entry = target.credentials[index] as CredentialPoolEntry;
+        const identity = identities[index] as string;
+        if (cooldownStore?.isDegraded(target.provider, identity)) {
           skipped++;
           continue;
         }
-        attempts.push({ target, entry, sourceId });
+        attempts.push({ target, entry, identity, sourceId });
         if (attempts.length >= maxAttempts)
           return {
             attempts: attempts.slice(0, maxAttempts),
@@ -690,7 +755,7 @@ function buildAttempts(
         });
       }
     } else {
-      attempts.push({ target, entry: undefined, sourceId });
+      attempts.push({ target, entry: undefined, identity: undefined, sourceId });
       if (attempts.length >= maxAttempts)
         return {
           attempts: attempts.slice(0, maxAttempts),
@@ -758,10 +823,16 @@ export async function executeWithFailover(opts: {
     );
   }
   if (attempts.length === 0) {
-    // count_tokens keeps its classic error when no candidate supports it;
-    // otherwise route() (or routeVirtual) re-runs for its descriptive throw —
-    // an empty plan means a fully-unavailable virtual tier.
+    // count_tokens keeps its classic 400 when no candidate supports it, but a
+    // fully-cooled tier answers the same retryable 429 + Retry-After as the
+    // messages path (the capability exists; every key is merely benched).
     if (opts.countTokensOnly) {
+      if (cooledProviders.size > 0 && cooldownStore !== undefined) {
+        throw new ProviderCooldownError(
+          [...cooledProviders],
+          cooldownStore.earliestReinstatementMs(cooledProviders),
+        );
+      }
       throw new BadRequestError("count_tokens is not supported for this backend/model");
     }
     // Every routed candidate was skipped by the context-window guard: the
@@ -808,13 +879,13 @@ export async function executeWithFailover(opts: {
   // remain, rethrowing the 429).
   let skipProvider: string | undefined;
   for (let i = 0; i < attempts.length; i++) {
-    const { target, entry, sourceId } = attempts[i] as Attempt;
+    const { target, entry, identity, sourceId } = attempts[i] as Attempt;
     if (skipProvider !== undefined && target.provider === skipProvider) continue;
     // Correlate engine lines with the inbound request (absent in unit tests).
     const reqId = currentRequestContext()?.requestId;
     try {
       const response = await exec({ target, entry });
-      const keyLabel = entry?.label ?? (entry !== undefined ? "default" : undefined);
+      const keyLabel = identity;
       const logFields = {
         ...(reqId !== undefined ? { requestId: reqId } : {}),
         provider: target.provider,
@@ -854,14 +925,14 @@ export async function executeWithFailover(opts: {
     } catch (err) {
       if (isClientDisconnect(err) || signal?.aborted) throw err;
       lastError = err;
-      // Record the ATTEMPTED key even on failure, so error log lines attribute
-      // the failure to a key (the relayed error's route/model match this).
-      if (entry !== undefined) {
-        updateRequestContext({
-          provider: target.provider,
-          keyLabel: entry.label ?? "default",
-        });
-      }
+      // Record the ATTEMPTED key and attempt count even on failure, so error
+      // log lines / metrics attribute the failure and see failover depth.
+      updateRequestContext({
+        ...(entry !== undefined && identity !== undefined
+          ? { provider: target.provider, keyLabel: identity }
+          : {}),
+        attempts: i + 1,
+      });
       // Mark the key degraded on a 429 so future requests skip it immediately.
       // When the 429 body names the quota-reset time (z.ai 1310 "Your limit
       // will reset at <UTC stamp>"), the cooldown expires exactly then —
@@ -878,30 +949,31 @@ export async function executeWithFailover(opts: {
           config.providers.external[target.provider]?.accountScoped === true &&
           isAccountScopedLimitBody(body, resetAtMs);
         if (accountScoped && target.credentials !== undefined) {
-          for (const poolEntry of target.credentials) {
-            if (poolEntry.label !== undefined) {
-              cooldownStore.mark(target.provider, poolEntry.label, resetAtMs);
-            }
-          }
+          cooldownStore.markMany(
+            target.provider,
+            poolEntryIdentities(target.credentials),
+            resetAtMs,
+          );
           // Every key of this provider's account is now benched: skip its
           // remaining planned attempts this request (no cascade of 429s).
           skipProvider = target.provider;
-        } else if (entry?.label !== undefined) {
-          cooldownStore.mark(target.provider, entry.label, resetAtMs);
+        } else if (entry !== undefined && identity !== undefined) {
+          cooldownStore.mark(target.provider, identity, resetAtMs);
         }
       }
-      if (!isFailoverEligible(err) || i === attempts.length - 1) throw err;
+      if (!isFailoverEligible(err)) throw err;
+      if (i === attempts.length - 1) break;
       logger.warn("failover attempt failed, advancing", {
         ...(reqId !== undefined ? { requestId: reqId } : {}),
         attempt: i + 1,
         of: attempts.length,
         provider: target.provider,
         model: sourceId,
-        ...(entry?.label ? { key: servingKeyToken(target.provider, entry.label) } : {}),
+        ...(identity !== undefined ? { key: servingKeyToken(target.provider, identity) } : {}),
         status: err instanceof UpstreamError ? err.status : undefined,
         error: errorMessage(err),
       });
     }
   }
-  throw lastError; // unreachable (the loop always returns or throws) — for the type checker
+  throw lastError;
 }
