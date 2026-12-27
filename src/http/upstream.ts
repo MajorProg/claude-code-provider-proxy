@@ -409,12 +409,15 @@ export function preconnectOrigin(
  * @param idleMs  Max ms to wait for the next chunk (default DEFAULT_STREAM_IDLE_MS).
  */
 /** The result shape of a stream reader's `read()` (avoids a DOM-lib dependency). */
-export type StreamReadResult<T> = { done: false; value: T } | { done: true; value?: undefined };
+export type StreamReadResult<T> = { done: false; value: T } | { done: true; value?: T | undefined };
 
 export async function readWithIdleTimeout<T>(
-  reader: { read(): Promise<StreamReadResult<T>>; cancel(reason?: unknown): Promise<void> },
+  reader: {
+    read(): Promise<StreamReadResult<T | undefined>>;
+    cancel(reason?: unknown): Promise<void>;
+  },
   idleMs: number = DEFAULT_STREAM_IDLE_MS,
-): Promise<StreamReadResult<T>> {
+): Promise<StreamReadResult<T | undefined>> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const idle = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {

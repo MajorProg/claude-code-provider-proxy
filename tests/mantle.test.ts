@@ -270,7 +270,7 @@ describeLive("Path M live (Mantle OpenAI)", () => {
     expect(Array.isArray(json.content)).toBe(true);
     expect(typeof (json.usage as Record<string, unknown>).input_tokens).toBe("number");
     expect(["end_turn", "max_tokens", "stop_sequence", "tool_use", "refusal"]).toContain(
-      json.stop_reason,
+      json.stop_reason as string,
     );
   });
 
@@ -711,7 +711,7 @@ describe("handleMantleMessages zai wire", () => {
           Response.json({
             choices: [{ message: { content: "partial" }, finish_reason: reason }],
             usage: { prompt_tokens: 5, completion_tokens: 2 },
-          })) as typeof fetch;
+          })) as unknown as typeof fetch;
         let thrown: unknown;
         try {
           await handleMantleMessages(ZAI_TARGET, "k", {
@@ -743,7 +743,7 @@ describe("handleMantleMessages zai wire", () => {
           choices: [{ message: { content: "ok" }, finish_reason: "stop" }],
           usage: { prompt_tokens: 5, completion_tokens: 2 },
         });
-      }) as typeof fetch;
+      }) as unknown as typeof fetch;
       const res = await handleMantleMessages(ZAI_TARGET, "k", {
         messages: [{ role: "user", content: "hi" }],
         max_tokens: 16,
@@ -774,7 +774,7 @@ describe("handleMantleMessages zai wire", () => {
             },
           }),
           { status: 200, headers: { "content-type": "text/event-stream" } },
-        )) as typeof fetch;
+        )) as unknown as typeof fetch;
       const res = await handleMantleMessages(ZAI_TARGET, "k", {
         messages: [{ role: "user", content: "hi" }],
         max_tokens: 16,
@@ -798,7 +798,7 @@ describe("handleMantleMessages zai wire", () => {
   test("a missing max_tokens on the zai wire answers a spec-correct 400 (no 65k default)", async () => {
     const realFetch = globalThis.fetch;
     try {
-      globalThis.fetch = (async () => Response.json({})) as typeof fetch;
+      globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
       let thrown: unknown;
       try {
         await handleMantleMessages(ZAI_TARGET, "k", {
@@ -824,7 +824,7 @@ describe("handleMantleMessages zai wire", () => {
             completion_tokens: 7,
             prompt_tokens_details: { cached_tokens: 1650 },
           },
-        })) as typeof fetch;
+        })) as unknown as typeof fetch;
       const res = await handleMantleMessages(ZAI_TARGET, "k", {
         messages: [{ role: "user", content: "hi" }],
         max_tokens: 16,

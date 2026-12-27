@@ -261,7 +261,9 @@ describeLive("Path C live (Converse)", () => {
     expect(json.role).toBe("assistant");
     expect(Array.isArray(json.content)).toBe(true);
     expect(typeof (json.usage as Record<string, unknown>).input_tokens).toBe("number");
-    expect(["end_turn", "max_tokens", "stop_sequence", "tool_use"]).toContain(json.stop_reason);
+    expect(["end_turn", "max_tokens", "stop_sequence", "tool_use"]).toContain(
+      json.stop_reason as string,
+    );
   });
 
   test("non-Claude (converse) tool use -> Anthropic tool_use block", async () => {

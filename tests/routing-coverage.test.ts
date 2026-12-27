@@ -302,7 +302,7 @@ describe("createHttpDiscoveryClient (real HTTP client, fetch boundary mocked)", 
           },
         }),
         { status: 502, statusText: "Bad Gateway" },
-      )) as typeof fetch;
+      )) as unknown as typeof fetch;
     try {
       const client = createHttpDiscoveryClient(config, tokenProvider);
       await expect(client.listFoundationModels("us-east-1")).rejects.toThrow(

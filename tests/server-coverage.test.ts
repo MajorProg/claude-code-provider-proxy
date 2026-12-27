@@ -821,6 +821,7 @@ async function freeLoopbackPort(): Promise<number> {
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
   const port = probe.port;
   await probe.stop(true);
+  if (port === undefined) throw new Error("Bun.serve did not report a port");
   return port;
 }
 

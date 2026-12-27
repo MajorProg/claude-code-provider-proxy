@@ -61,7 +61,7 @@ describe("postJson caller-abort listener (client disconnect aborts upstream)", (
           { once: true },
         );
       });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     const pending = postJson("https://x.test/api", {}, "{}", {
       signal: ac.signal,
@@ -85,7 +85,7 @@ describe("postJson retry with an uncancellable discarded body", () => {
       // First attempt: a transient 503 whose body refuses to cancel; the retry
       // must proceed regardless (the rejection is swallowed, not propagated).
       return calls < 2 ? responseWithRejectingBodyCancel(503) : jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     const res = await postJson("https://x.test/api", {}, "{}", { maxRetries: 2 });
     expect(res.status).toBe(200);
