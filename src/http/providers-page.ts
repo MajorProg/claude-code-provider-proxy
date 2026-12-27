@@ -17,6 +17,10 @@ export function renderProvidersPageHtml(chatEnabled: boolean): string {
     <h1 class="text-xl font-semibold mb-1">Providers</h1>
     <p class="text-sm text-slate-500 mb-4">Discovery state and per-key 429 cooldowns. A benched key reinstates automatically at the shown time — no restart needed.</p>
 
+    <div x-show="err" x-cloak
+      class="mb-4 rounded-lg border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-900/30 px-4 py-3 text-sm text-rose-700 dark:text-rose-300"
+      x-text="err"></div>
+
     <!-- Bedrock summary -->
     <template x-if="data">
       <div class="mb-4 rounded-lg border px-4 py-2 flex items-center gap-2" :class="tone(data.bedrock.enabled?'ok':'disabled')">
@@ -45,7 +49,7 @@ export function renderProvidersPageHtml(chatEnabled: boolean): string {
               <div class="grid grid-cols-[minmax(6rem,1fr)_auto_auto] gap-x-3 items-baseline text-xs text-slate-400 mb-1">
                 <span>key</span><span>reinstates</span><span>in (dd:hh:mm)</span>
               </div>
-              <template x-for="k in p.keys" :key="k.label">
+              <template x-for="(k,i) in p.keys" :key="i+'-'+k.label">
                 <div class="grid grid-cols-[minmax(6rem,1fr)_auto_auto] gap-x-3 items-baseline text-sm py-0.5 border-t border-slate-100 dark:border-slate-800">
                   <span class="min-w-0">
                     <span class="flex items-center gap-2 min-w-0">
@@ -73,7 +77,7 @@ export function renderProvidersPageHtml(chatEnabled: boolean): string {
                     <span x-text="r.region"></span>
                     <span x-show="r.inactiveReason" x-text="r.inactiveReason"></span>
                   </div>
-                  <template x-for="k in r.keys" :key="k.label">
+                  <template x-for="(k,i) in r.keys" :key="i+'-'+k.label">
                     <div class="grid grid-cols-[minmax(6rem,1fr)_auto_auto] gap-x-3 items-baseline text-sm py-0.5 border-t border-slate-100 dark:border-slate-800">
                       <span class="min-w-0">
                         <span class="flex items-center gap-2 min-w-0">
@@ -95,13 +99,13 @@ export function renderProvidersPageHtml(chatEnabled: boolean): string {
         </div>
       </template>
       <div x-show="data && data.providers.length===0" class="text-sm text-slate-400">No external providers configured.</div>
-      <div x-show="!data" class="text-sm text-slate-400">loading…</div>
+      <div x-show="!data && !err" class="text-sm text-slate-400">loading…</div>
     </div>
   </div>`;
 
   const script = `
   function providersPage(){return{
-    data:null, now:Date.now(), skewMs:0,
+    data:null, now:Date.now(), skewMs:0, err:'',
     async init(){
       await this.load();
       setInterval(()=>this.load(),10000);
@@ -110,12 +114,16 @@ export function renderProvidersPageHtml(chatEnabled: boolean): string {
     async load(){
       try{
         const before=Date.now();
-        const j=await (await window.adminFetch('/api/providers/status')).json();
+        const res=await window.adminFetch('/api/providers/status');
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const j=await res.json();
+        if(!j||typeof j!=='object'||typeof j.serverNow!=='number'||!Array.isArray(j.providers)||!j.bedrock) throw new Error('unexpected status shape');
         // Snapshot the browser<->server clock difference at load so countdowns
         // stay true even when the client clock drifts.
         this.skewMs=j.serverNow-(before+Date.now())/2;
         this.data=j;
-      }catch(e){ console.error('providers status load failed',e); }
+        this.err='';
+      }catch(e){ console.error('providers status load failed',e); this.err='status load failed: '+e; }
     },
     // Status-strip tones: ok=green, skipped/disabled=amber, error=rose.
     tone(s){ return s==='ok' ? 'border-emerald-400/60 bg-emerald-50 dark:bg-emerald-900/20'

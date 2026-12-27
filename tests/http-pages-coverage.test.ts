@@ -16,10 +16,16 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
+import { CredentialCooldownStore } from "../src/failover.ts";
+import { renderChatPageHtml } from "../src/http/chat-page.ts";
+import { renderConfigPageHtml } from "../src/http/config-page.ts";
+import { renderLogViewerHtml } from "../src/http/log-viewer-page.ts";
 import { renderProvidersPageHtml } from "../src/http/providers-page.ts";
 import { buildRegistrySnapshot, renderRegistryHtml } from "../src/http/registry-page.ts";
+import { renderShell } from "../src/http/shell.ts";
 import { buildZip, ZipLimitError } from "../src/http/zip.ts";
 import { Catalog, type DiscoveredModel, type SourceStatus } from "../src/model/catalog.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 /** A real config (through the real validator) with two external providers: zai
  *  carries a multi-key pool, deepseek a single flat key. */
@@ -239,6 +245,165 @@ describe("renderProvidersPageHtml", () => {
     expect(html).not.toContain('href="/chat"');
     expect(html).toContain("providersPage()");
     expect(html).toContain("No external providers configured.");
+  });
+
+  test("uses unique x-for keys and guards non-ok responses with an error state", () => {
+    const html = renderProvidersPageHtml(true);
+    expect(html).toContain(`:key="i+'-'+k.label"`); // flat pool keys
+    expect(html).toContain(`x-for="(k,i) in r.keys"`); // multi-region pool keys
+    expect(html).toContain("if(!res.ok) throw new Error('HTTP '+res.status);");
+    expect(html).toContain("unexpected status shape");
+    expect(html).toContain("this.err='status load failed: '");
+    expect(html).toContain('x-text="err"');
+  });
+});
+
+describe("renderConfigPageHtml", () => {
+  test("renders the config shell without the stale pod-gating copy", () => {
+    const html = renderConfigPageHtml(true);
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain('x-data="configPage()"');
+    expect(html).toContain("claude-code-provider-proxy — config");
+    expect(html).not.toContain("Local pod — no gating.");
+    expect(html).toContain("Writes are gated by the inbound key.");
+    expect(html).toContain('href="/chat"');
+  });
+
+  test("adopts a rotated ephemeral inbound key and checks response status", () => {
+    const html = renderConfigPageHtml(false);
+    // Structured field preferred, server message parsed as fallback.
+    expect(html).toContain("j.ephemeralInboundKey");
+    expect(html).toContain("/new ephemeral inbound key:");
+    // Key is written to sessionStorage BEFORE the post-save reloads.
+    const saveAt = html.indexOf("async save()");
+    const setAt = html.indexOf("sessionStorage.setItem('ccpp_admin_key',newKey)");
+    const reloadAt = html.indexOf(
+      "await this.loadStatus(); await this.loadAuth(); await this.loadCfg();",
+    );
+    expect(setAt).toBeGreaterThan(saveAt);
+    expect(reloadAt).toBeGreaterThan(setAt);
+    // Every adminFetch consumer verifies res.ok and validates the shape so a
+    // wrong key cannot leave cfg/status in a malformed state.
+    expect(html).toContain("if(!res.ok) throw new Error('HTTP '+res.status);");
+    expect(html).toContain("unexpected config shape");
+    expect(html).toContain("unexpected status shape");
+    expect(html).toContain("unexpected auth shape");
+    expect(html).toContain("cfgError||statusError||authError");
+    // The saved message is applied after the reloads (no clobber by reload err).
+    expect(html.indexOf("this.msg=(j&&j.message)||'saved'")).toBeGreaterThan(reloadAt);
+  });
+});
+
+describe("renderChatPageHtml", () => {
+  test("renders the chat page with abort/generation guards and SSE error flushing", () => {
+    const html = renderChatPageHtml();
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain('x-data="chat()"');
+    expect(html).toContain("claude-code-provider-proxy — chat");
+    expect(html).toContain("AbortController");
+    expect(html).toContain("this.gen++");
+    expect(html).toContain("gen!==this.gen");
+    expect(html).toContain("evName==='error'");
+    expect(html).toContain("handleLine(buf)");
+    expect(html).toContain("if(!current())return");
+  });
+
+  test("never embeds provider credentials or admin key handling in the chat body", () => {
+    const html = renderChatPageHtml();
+    expect(html).not.toContain("credential");
+    expect(html).not.toContain("apiKey");
+    expect(html).not.toContain("bedrock-api-key-");
+    // Chat goes through the server-side /api/chat endpoint.
+    expect(html).toContain("window.adminFetch('/api/chat'");
+  });
+});
+
+describe("renderLogViewerHtml", () => {
+  test("renders stale-response guards and encoded path segments", () => {
+    const html = renderLogViewerHtml(true);
+    expect(html).toContain("<!doctype html>");
+    expect(html).toContain('x-data="logs()"');
+    expect(html).toContain("loadSeq");
+    expect(html).toContain("selSeq");
+    expect(html).toContain("if(seq!==this.loadSeq)return;");
+    expect(html).toContain("if(seq!==this.selSeq)return;");
+    expect(html).toContain("seg(s){return encodeURIComponent(String(s));}");
+  });
+});
+
+describe("renderShell", () => {
+  test("pins CDN scripts with SRI and escapes the x-data attribute", () => {
+    const html = renderShell({
+      title: "t",
+      active: "registry",
+      chatEnabled: false,
+      xData: `x" onmouseover="alert(1)`,
+      body: "",
+    });
+    expect(html).toContain("https://cdn.tailwindcss.com/3.4.17");
+    expect(html).toContain(
+      'integrity="sha384-igm5BeiBt36UU4gqwWS7imYmelpTsZlQ45FZf+XBn9MuJbn4nQr7yx1yFydocC/K"',
+    );
+    expect(html).toContain('src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.1/dist/cdn.min.js"');
+    expect(html).toContain(
+      'integrity="sha384-l8f0VcPi/M1iHPv8egOnY/15TDwqgbOR1anMIJWvU6nLRgZVLTLSaNqi/TOoT5Fh"',
+    );
+    expect(html).toContain('crossorigin="anonymous"');
+    // The x-data expression is escaped — it cannot inject new attributes.
+    expect(html).toContain('x-data="x&quot; onmouseover=&quot;alert(1)"');
+    expect(html).not.toContain('onmouseover="alert(1)"');
+  });
+});
+
+describe("POST /api/chat CSRF origin gate", () => {
+  function chatHandler() {
+    const config = pageConfig();
+    const catalog = new Catalog([]);
+    const runtime = {
+      config,
+      tokenProvider: null,
+      catalogManager: { current: () => catalog, stop: () => {} },
+      logStore: { isEnabled: () => false, captureActive: () => false },
+      cooldownStore: new CredentialCooldownStore(),
+    } as unknown as Runtime;
+    return createFetchHandler(
+      () => runtime,
+      async () => undefined,
+    );
+  }
+
+  test("rejects a cross-origin Origin even with key + CSRF header", async () => {
+    const res = await chatHandler()(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer k",
+          "content-type": "application/json",
+          "x-ccpp-csrf": "1",
+          origin: "https://evil.example",
+        },
+        body: JSON.stringify({ model: "x", messages: [] }),
+      }),
+    );
+    expect(res.status).toBe(401);
+  });
+
+  test("allows a same-origin Origin past the CSRF gate", async () => {
+    const res = await chatHandler()(
+      new Request("http://localhost/api/chat", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer k",
+          "content-type": "application/json",
+          "x-ccpp-csrf": "1",
+          origin: "http://localhost",
+        },
+        body: JSON.stringify({ model: "x", messages: [] }),
+      }),
+    );
+    // chatPage disabled in pageConfig -> handler 404, but the request passed
+    // auth + CSRF (anything but 401 proves the origin gate accepted it).
+    expect(res.status).not.toBe(401);
   });
 });
 
