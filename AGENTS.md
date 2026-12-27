@@ -101,6 +101,11 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   builder `buildClaudeEnv` in `src/cli/claude.ts` is the testable seam), never
   in `src/`. `ANTHROPIC_SMALL_FAST_MODEL` is deprecated upstream — kept only as
   a legacy fallback while `.env` still carries it.
+  The Claude Code base URL written by `setup`/`config-claude` resolves
+  `--base-url <url>` flag > `.env` `CLAUDE_BASE_URL` > `http://127.0.0.1:<PORT>`
+  (`resolveClaudeBaseUrl` in `src/cli/index.ts`; validated http(s), trailing
+  `/` stripped) — set the flag/env form when Claude Code talks to a remote
+  proxy (e.g. a NAS) so re-running `config-claude` doesn't reset it to localhost.
 - **Biome** (`biome.json`): 100-char line width — long lines fail lint. `format`
   targets `src/` **and** `tests/`; `lint` targets `src/` only.
 - **tsconfig**: `allowImportingTsExtensions` + `verbatimModuleSyntax` require
