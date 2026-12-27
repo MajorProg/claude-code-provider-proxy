@@ -20,7 +20,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoggingConfig } from "../src/config.ts";
 import { IndexDb } from "../src/logging/index-db.ts";
-import { LogStore } from "../src/logging/log-store.ts";
+import { BodyInflator, LogStore } from "../src/logging/log-store.ts";
 import type { TurnRecord } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 
@@ -43,7 +43,7 @@ function logConfig(over: Partial<LoggingConfig> = {}): LoggingConfig {
     captureTimeoutMs: 120_000,
     // ACCEPTED-AND-IGNORED: bodies are zstd-compressed at write now.
     compression: { enabled: false, minAgeMinutes: 10 },
-    capture: { systemPrompts: true, chatTurns: true },
+    capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
     retentionDays: 30,
     maxTurnBytes: 8 * 1024 * 1024,
     inFlightBudgetBytes: 256 * 1024 * 1024,
@@ -380,5 +380,76 @@ describe("LogStore: read-error fallbacks and teardown drops", () => {
     expect(s.isEnabled()).toBe(false);
     await s.recordTurn(turn("s1")); // no-op after close
     expect(await s.listTurns("s1")).toEqual([]);
+  });
+});
+
+describe("BodyInflator: bounded async zstd inflation", () => {
+  /** An inflate stub that reports concurrency and can be held open per call. */
+  function stubbedInflate() {
+    let maxActive = 0;
+    let active = 0;
+    const held: Array<() => void> = [];
+    const inflate = (buf: Uint8Array): Promise<Uint8Array> => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      return new Promise<Uint8Array>((resolve) => {
+        held.push(() => {
+          active -= 1;
+          resolve(buf);
+        });
+      });
+    };
+    return { inflate, held, max: () => maxActive };
+  }
+
+  test("bounds concurrency and lets waiting inflations take over slots FIFO", async () => {
+    const stub = stubbedInflate();
+    const inf = new BodyInflator(2, stub.inflate);
+    const p1 = inf.inflate(new Uint8Array([1]));
+    const p2 = inf.inflate(new Uint8Array([2]));
+    const p3 = inf.inflate(new Uint8Array([3]));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stub.max()).toBe(2);
+    let p1done = false;
+    void p1.then(() => (p1done = true));
+    // Free the first slot: the third (waiting) inflation takes it over.
+    stub.held[0]?.();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stub.max()).toBe(2);
+    expect(p1done).toBe(true);
+    // Drain the rest so the test never leaves promises pending.
+    stub.held[1]?.();
+    stub.held[2]?.();
+    await Promise.all([p1, p2, p3]);
+  });
+
+  test("close waits for the in-flight inflations to finish", async () => {
+    const stub = stubbedInflate();
+    const inf = new BodyInflator(1, stub.inflate);
+    const p = inf.inflate(new Uint8Array([1]));
+    let closed = false;
+    const closeP = inf.close().then(() => (closed = true));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(closed).toBe(false);
+    stub.held[0]?.();
+    await closeP;
+    expect(closed).toBe(true);
+    await p;
+  });
+
+  test("close on an idle inflator resolves immediately", async () => {
+    const inf = new BodyInflator(1, async (buf) => buf);
+    await expect(inf.close()).resolves.toBeUndefined();
+  });
+
+  test("a corrupt zstd frame rejects (the store logs and returns null for the body)", async () => {
+    const s = store({ compression: { enabled: true, minAgeMinutes: 10 } });
+    await s.recordTurn(turn("s1"));
+    await s.flush();
+    const meta = await s.getTurn("s1", 1);
+    writeFileSync(join(root, meta?.bodyFile ?? ""), new Uint8Array([9, 9, 9]));
+    expect(await s.getTurnBody("s1", 1)).toBeNull();
+    expect(await s.exportSessionTurns("all")).toEqual([]);
+    await s.close();
   });
 });

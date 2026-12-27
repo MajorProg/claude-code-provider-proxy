@@ -46,7 +46,7 @@ function logConfig(over: Partial<LoggingConfig> = {}): LoggingConfig {
     sessionDir: "sessions",
     captureTimeoutMs: 120_000,
     compression: { enabled: false, minAgeMinutes: 10 },
-    capture: { systemPrompts: true, chatTurns: true },
+    capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
     retentionDays: 30,
     maxTurnBytes: 8 * 1024 * 1024,
     inFlightBudgetBytes: 256 * 1024 * 1024,

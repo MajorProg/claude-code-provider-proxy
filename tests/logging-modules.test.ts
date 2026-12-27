@@ -33,7 +33,7 @@ function logConfig(over: Partial<LoggingConfig> = {}): LoggingConfig {
     sessionDir: "sessions",
     captureTimeoutMs: 120_000,
     compression: { enabled: true, minAgeMinutes: 10 },
-    capture: { systemPrompts: true, chatTurns: false },
+    capture: { systemPrompts: true, chatTurns: false, upstreamErrors: false },
     retentionDays: 30,
     maxTurnBytes: 8 * 1024 * 1024,
     inFlightBudgetBytes: 256 * 1024 * 1024,
@@ -78,12 +78,16 @@ describe("capture module gating", () => {
     expect(store().capturesPrompts()).toBe(true);
     expect(store().capturesTurns()).toBe(false);
 
-    const promptsOff = store({ capture: { systemPrompts: false, chatTurns: true } });
+    const promptsOff = store({
+      capture: { systemPrompts: false, chatTurns: true, upstreamErrors: false },
+    });
     expect(promptsOff.captureActive()).toBe(true);
     expect(promptsOff.capturesPrompts()).toBe(false);
     expect(promptsOff.capturesTurns()).toBe(true);
 
-    const allOff = store({ capture: { systemPrompts: false, chatTurns: false } });
+    const allOff = store({
+      capture: { systemPrompts: false, chatTurns: false, upstreamErrors: false },
+    });
     expect(allOff.captureActive()).toBe(false);
 
     const disabled = store({ enabled: false });
@@ -146,7 +150,7 @@ describe("chat turns off (the default), system prompts on", () => {
   });
 
   test("recordPromptSurface is a no-op when prompt capture is off", async () => {
-    const s = store({ capture: { systemPrompts: false, chatTurns: false } });
+    const s = store({ capture: { systemPrompts: false, chatTurns: false, upstreamErrors: false } });
     s.recordPromptSurface(surface);
     await s.flush();
     expect(await s.listPromptVersions()).toEqual([]);
@@ -156,7 +160,7 @@ describe("chat turns off (the default), system prompts on", () => {
 
 describe("system prompts off, chat turns on", () => {
   test("the turn is recorded but carries no prompt-version link or version row", async () => {
-    const s = store({ capture: { systemPrompts: false, chatTurns: true } });
+    const s = store({ capture: { systemPrompts: false, chatTurns: true, upstreamErrors: false } });
     await s.recordTurn(turn("s1", { promptSurface: surface }));
     await s.flush();
 
@@ -168,7 +172,7 @@ describe("system prompts off, chat turns on", () => {
   });
 
   test("recordSystemPrompt returns null so no system hash is attached", async () => {
-    const s = store({ capture: { systemPrompts: false, chatTurns: true } });
+    const s = store({ capture: { systemPrompts: false, chatTurns: true, upstreamErrors: false } });
     expect(await s.recordSystemPrompt("You are helpful.")).toBeNull();
     await s.close();
   });
@@ -176,7 +180,7 @@ describe("system prompts off, chat turns on", () => {
 
 describe("system prompts on, chat turns on", () => {
   test("a turn persists its surface as a prompt version", async () => {
-    const s = store({ capture: { systemPrompts: true, chatTurns: true } });
+    const s = store({ capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false } });
     await s.recordTurn(turn("s1", { promptSurface: surface }));
     await s.flush();
 

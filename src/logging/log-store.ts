@@ -22,7 +22,10 @@
  * getPromptVersion / getPromptVersionMeta / statsForPromptVersion): served from
  * the index via this store's OWN read
  * connection, so reads never depend on, or block, the writer's thread. A turn's
- * body is a single zstd file, decompressed on read ({@link getTurnBody}).
+ * body is a single zstd file, decompressed on read ({@link getTurnBody}) with
+ * Bun's ASYNC zstd API — the inflation runs on the runtime's thread pool, with
+ * a bounded number of concurrent inflations ({@link BodyInflator}), so a large
+ * body never blocks the event loop the way the synchronous API did.
  *
  * Prompt versions: the FULL instruction surface (system + tool schemas + injected
  * instruction envelopes) is fingerprinted as one unit by `prompt-surface.ts`. A
@@ -38,6 +41,7 @@
 import { mkdir, readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { LoggingConfig } from "../config.ts";
+import type { UpstreamError } from "../errors.ts";
 import { IndexDb, type ListTurnsOptions } from "./index-db.ts";
 import type {
   AnalyticsRow,
@@ -56,6 +60,7 @@ import type {
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
 import { computePromptSurface } from "./prompt-surface.ts";
+import { UpstreamErrorCapture, type UpstreamErrorMeta } from "./upstream-errors.ts";
 import { createWriter, type TurnWriter, type WriterMode } from "./writer.ts";
 
 /**
@@ -82,25 +87,111 @@ const MAX_SEQ_ENTRIES = 100_000;
 const MAX_SYSTEM_SURFACES = 512;
 
 /**
- * Bun's synchronous zstd API. Present at runtime but absent from the pinned
+ * Bun's ASYNC zstd API. Present at runtime but absent from the pinned
  * `@types/bun`, so it is surfaced through a narrow typed view rather than a cast
  * at the call site. Only decompression is needed here — compression belongs to
  * the writer.
  */
 interface ZstdApi {
-  zstdDecompressSync(input: Uint8Array): Uint8Array;
+  zstdDecompress(input: Uint8Array): Promise<Uint8Array>;
 }
 
 const zstd = Bun as unknown as ZstdApi;
 
+/** Most turn bodies inflated at once; further reads wait their turn (FIFO). */
+const MAX_CONCURRENT_INFLATES = 4;
+
+/** Inflate one zstd frame off the event loop (Bun's thread pool). */
+function inflateZstd(buf: Uint8Array): Promise<Uint8Array> {
+  return zstd.zstdDecompress(buf);
+}
+
+/**
+ * Bounded async zstd inflation for the READ side. Bun's async API does the work
+ * on its thread pool, so `await` here yields the event loop (the synchronous
+ * `zstdDecompressSync` blocked it for the whole decode — milliseconds per large
+ * body, on the same loop that serves inference). The bound keeps a burst of
+ * viewer/export requests from holding N decompressed buffers at once: at most
+ * `limit` inflations run concurrently, the rest wait in FIFO order and take over
+ * a slot as one frees.
+ *
+ * `close` waits for the running inflations so a torn-down store never has a
+ * decode still in flight after it. There is no handle to unref or terminate —
+ * the thread-pool job cannot be cancelled — which is why waiting is the cleanup.
+ */
+export class BodyInflator {
+  readonly #limit: number;
+  readonly #inflate: (buf: Uint8Array) => Promise<Uint8Array>;
+  #active = 0;
+  /** Inflations waiting for a slot; resolved with the slot handed over. */
+  #waiting: Array<() => void> = [];
+  /** `close()` callers waiting for the last inflation to finish. */
+  #idle: Array<() => void> = [];
+
+  constructor(
+    limit: number = MAX_CONCURRENT_INFLATES,
+    inflate: (buf: Uint8Array) => Promise<Uint8Array> = inflateZstd,
+  ) {
+    this.#limit = limit;
+    this.#inflate = inflate;
+  }
+
+  /** Inflate one frame, waiting for a slot when the bound is reached. */
+  async inflate(buf: Uint8Array): Promise<Uint8Array> {
+    await this.#acquire();
+    try {
+      return await this.#inflate(buf);
+    } finally {
+      this.#release();
+    }
+  }
+
+  /**
+   * Resolve once no inflation is running or waiting (a drained inflator). The
+   * store calls this after closing its reader, so no NEW body read can start;
+   * a read that already passed the index lookup and starts inflating after this
+   * resolved simply finishes on its own — there is no handle to leak.
+   */
+  async close(): Promise<void> {
+    if (this.#active === 0) return;
+    await new Promise<void>((resolve) => this.#idle.push(resolve));
+  }
+
+  async #acquire(): Promise<void> {
+    if (this.#active < this.#limit) {
+      this.#active += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.#waiting.push(resolve));
+  }
+
+  #release(): void {
+    const next = this.#waiting.shift();
+    if (next !== undefined) {
+      next(); // the slot is handed over directly; #active stays
+      return;
+    }
+    this.#active -= 1;
+    if (this.#active === 0) {
+      const idle = this.#idle;
+      this.#idle = [];
+      for (const resolve of idle) resolve();
+    }
+  }
+}
+
 /**
  * Decode one stored body file. The stored EXTENSION is authoritative: a
- * `.json.zst` body is a zstd frame, anything else is plain JSON (written when
- * `logging.compression.enabled` was off). Both forms coexist, so flipping the
- * switch never strands previously written bodies.
+ * `.json.zst` body is a zstd frame (inflated off the event loop), anything else
+ * is plain JSON (written when `logging.compression.enabled` was off). Both forms
+ * coexist, so flipping the switch never strands previously written bodies.
  */
-function decodeBody(file: string, buf: Uint8Array): Uint8Array {
-  return file.endsWith(".zst") ? zstd.zstdDecompressSync(buf) : buf;
+async function decodeBody(
+  file: string,
+  buf: Uint8Array,
+  inflator: BodyInflator,
+): Promise<Uint8Array> {
+  return file.endsWith(".zst") ? inflator.inflate(buf) : buf;
 }
 
 /**
@@ -156,6 +247,10 @@ export class LogStore {
   private readonly writer: TurnWriter | null;
   /** This store's own read connection; null when disabled. */
   private readonly reader: IndexDb | null;
+  /** Bounded off-event-loop zstd inflation for body reads; null when disabled. */
+  private readonly inflator: BodyInflator | null;
+  /** Opt-in raw upstream-error capture; null unless `capture.upstreamErrors`. */
+  private readonly upstreamErrors: UpstreamErrorCapture | null;
 
   /** In-memory per-session sequence counters for stable turn ordering. */
   private readonly seq = new Map<string, number>();
@@ -219,6 +314,11 @@ export class LogStore {
     }
     this.reader = reader;
     this.writer = writer;
+    this.inflator = reader === null ? null : new BodyInflator();
+    this.upstreamErrors =
+      config.enabled && config.capture.upstreamErrors
+        ? new UpstreamErrorCapture({ dir: join(config.dir, "upstream-errors") })
+        : null;
   }
 
   /** Whether the store itself is active (config-enabled AND not stopped/closed). */
@@ -369,11 +469,23 @@ export class LogStore {
   }
 
   /**
+   * Persist one raw upstream error body for future fixture recording
+   * (opt-in via `logging.capture.upstreamErrors`). Enqueue-only and
+   * best-effort: a disabled capture is a no-op, and a write failure is logged,
+   * never thrown. The caller passes only labels/metadata — never headers or
+   * credentials.
+   */
+  captureUpstreamError(err: UpstreamError, meta: UpstreamErrorMeta = {}): void {
+    this.upstreamErrors?.record(err, meta);
+  }
+
+  /**
    * Drain the writer's queue and commit the pending index batch (tests and
    * orderly shutdown). Resolves once every accepted job is durable.
    */
   async flush(): Promise<void> {
     await this.writer?.flush();
+    await this.upstreamErrors?.flush();
   }
 
   /**
@@ -402,6 +514,11 @@ export class LogStore {
     } catch (err) {
       logger.warn("log-store failed to close index", { message: errorMessage(err) });
     }
+    // The reader is closed, so no new body read can start; wait for any
+    // inflation still running on the thread pool before declaring the store closed.
+    await this.inflator?.close();
+    // Wait out any in-flight upstream-error capture writes (fire-and-forget).
+    await this.upstreamErrors?.close();
     this.closed = true;
   }
 
@@ -480,9 +597,11 @@ export class LogStore {
     if (meta.bodyState === "shed" || meta.bodyState === "pruned") return null;
     const abs = this.bodyAbsolutePath(meta.bodyFile);
     if (abs === null) return null;
+    const inflator = this.inflator;
+    if (inflator === null) return null;
     try {
       const buf = await readFile(abs);
-      const raw = decodeBody(meta.bodyFile, new Uint8Array(buf));
+      const raw = await decodeBody(meta.bodyFile, new Uint8Array(buf), inflator);
       return JSON.parse(new TextDecoder().decode(raw)) as unknown;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -660,6 +779,8 @@ export class LogStore {
     const reader = this.reader;
     if (!reader || !this.enabled) return [];
     const cutoff = rangeCutoff(range);
+    const inflator = this.inflator;
+    if (inflator === null) return [];
     const out: { name: string; content: string }[] = [];
     try {
       for (const session of reader.listSessions()) {
@@ -671,7 +792,7 @@ export class LogStore {
           if (abs === null) continue;
           try {
             const buf = await readFile(abs);
-            const raw = decodeBody(turn.bodyFile, new Uint8Array(buf));
+            const raw = await decodeBody(turn.bodyFile, new Uint8Array(buf), inflator);
             out.push({
               name: turn.bodyFile.replace(/\.zst$/, ""),
               content: new TextDecoder().decode(raw),

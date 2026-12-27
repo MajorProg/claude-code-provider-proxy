@@ -30,7 +30,12 @@ import type {
   WriterJob,
 } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
-import { createWriter, InlineWriter, WorkerWriter } from "../src/logging/writer.ts";
+import {
+  createWriter,
+  estimateTurnBytes,
+  InlineWriter,
+  WorkerWriter,
+} from "../src/logging/writer.ts";
 
 /** Bun's synchronous zstd API is absent from @types/bun — narrow it like src does. */
 const zstd = Bun as unknown as { zstdDecompressSync(input: Uint8Array): Uint8Array };
@@ -210,6 +215,57 @@ describe("InlineWriter: bounded capture on the write side", () => {
     expect(t?.bodyFile).toBeNull();
     expect(t?.stopReason).toBe("end_turn");
 
+    db.close();
+    await w.close();
+  });
+
+  test("a record the core cannot serialize (a BigInt) is indexed body-less, never lost", async () => {
+    // JSON.stringify rejects a BigInt. The encode now runs inside the core, so
+    // the failure is caught there: the row lands with its body ABSENT (`shed`)
+    // instead of the whole turn being dropped at enqueue time.
+    const w = new InlineWriter(config());
+    w.write(job("s-bigint", 1, { turn: turn("s-bigint", { messages: [1n] }) }));
+    await w.flush();
+
+    const db = reader();
+    const t = db.listTurns("s-bigint")[0];
+    expect(t?.bodyState).toBe("shed");
+    expect(t?.bodyFile).toBeNull();
+    expect(t?.stopReason).toBe("end_turn");
+    expect(w.stats().writtenCount).toBe(1);
+    db.close();
+    await w.close();
+  });
+
+  test("write() does not serialize the record; the core does, and the body round-trips", async () => {
+    const w = new InlineWriter(config());
+    const recorded = turn("s1", {
+      messages: Array.from({ length: 200 }, (_, i) => ({
+        role: "user",
+        content: `${i}:${"y".repeat(500)}`,
+      })),
+    });
+    const stringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return stringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      w.write(job("s1", 1, { turn: recorded }));
+      // The budget is accounted with a structural estimate, never a serialization.
+      expect(stringifyCalls).toBe(0);
+      expect(w.stats().inFlightBytes).toBe(estimateTurnBytes(recorded));
+    } finally {
+      JSON.stringify = stringify;
+    }
+    await w.flush();
+    expect(w.stats().inFlightBytes).toBe(0);
+
+    const db = reader();
+    const rel = db.listTurns("s1")[0]?.bodyFile ?? "";
+    const raw = zstd.zstdDecompressSync(new Uint8Array(readFileSync(join(root, rel))));
+    expect(JSON.parse(new TextDecoder().decode(raw))).toEqual(recorded);
     db.close();
     await w.close();
   });

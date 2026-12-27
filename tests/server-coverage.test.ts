@@ -386,7 +386,7 @@ describe("POST /api/chat", () => {
           dir: root,
           systemDir: "system",
           sessionDir: "sessions",
-          capture: { systemPrompts: true, chatTurns: true },
+          capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
         },
       }),
     );
@@ -553,7 +553,7 @@ describe("log routes", () => {
           dir: root,
           systemDir: "system",
           sessionDir: "sessions",
-          capture: { systemPrompts: true, chatTurns: true },
+          capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
         },
       }),
     );
@@ -938,7 +938,7 @@ describe("server bootstrap: main() + import.meta.main", () => {
           dir: logDir,
           systemDir: "system",
           sessionDir: "sessions",
-          capture: { systemPrompts: true, chatTurns: true },
+          capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
         },
         chatPage: { enabled: false },
       });

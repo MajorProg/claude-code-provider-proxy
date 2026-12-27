@@ -194,6 +194,18 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   (`tests/helpers/live.ts`), while provider-key suites still skip individually
   when their own key is absent. CI's unit job runs `bun run test:coverage`, so
   a coverage regression blocks merge.
+- **Upstream error capture (opt-in fixtures)**: `logging.capture.upstreamErrors`
+  (default OFF, master-gated by `logging.enabled`) persists raw UPSTREAM error
+  bodies — status, route/model context, and the body (capped 256 KiB) — as JSON
+  files under `<logging.dir>/upstream-errors/<YYYY-MM-DD>/` (500/day, 14-day
+  retention; never request headers/credentials; the serving key is stored by
+  LABEL only). Turn it on to collect real z.ai 1310/1313/1210/1261 (etc.) error
+  bodies, then import one into `tests/fixtures/` with
+  `CAPTURE_IMPORT_UPSTREAM_ERROR=<path> CAPTURE_IMPORT_NAME=<name>
+  bun run scripts/capture-fixtures.ts` instead of hand-authoring the wording.
+  Only errors surfaced to the client are captured — failover-consumed
+  intermediate errors and in-stream SSE errors are not (documented in
+  `src/logging/upstream-errors.ts`).
 - **Token telemetry + metrics + analytics**: per-turn extended telemetry
   (`thinking_tokens` from `usage.output_tokens_details`, inbound
   `output_config.effort`/`ccpp_reasoning_effort` + `thinking.type`, emitted

@@ -12,12 +12,17 @@
  *   - inline on the calling thread (`InlineWriter`, tests and fallback).
  *
  * Both writers share one bounded-queue + shed policy and the same `WriterCore`;
- * neither is a stub. `WorkerWriter` hands each job's body across as a
- * transferable ArrayBuffer (moved, not structured-clone copied) and the worker
- * opens the database itself, so no sqlite call ever happens on the main thread.
+ * neither is a stub. `WorkerWriter` hands each job across as a structured clone
+ * of the `TurnRecord` and the worker opens the database itself, so no sqlite
+ * call ever happens on the main thread — and neither does any serialization:
+ * the request path only ENQUEUES the record object, and the worker performs the
+ * JSON serialization, the UTF-8 encoding, the zstd compression and the atomic
+ * file write on its own thread. (The main thread pays only the structured-clone
+ * copy at post time and releases its reference immediately afterwards, so a
+ * posted body is never retained on the request thread.)
  *
  * Metadata is never lost. A BODY may be dropped (queue-budget pressure, a worker
- * crash that took the transferred buffer with it, or a record larger than the
+ * crash that took the cloned record with it, or a record larger than the
  * per-turn cap) and the row is marked `shed`, but the index row is always
  * staged, and `IndexDb` spools a failed commit for replay on the next open.
  */
@@ -133,8 +138,12 @@ export interface WireTurnJob {
   /** Correlation id assigned by the main thread (flow control + ack). */
   readonly id: number;
   readonly meta: TurnJobMeta;
-  /** UTF-8 JSON of the self-contained turn file, or null when the body is shed. */
-  readonly body: Uint8Array | null;
+  /**
+   * The structured-cloneable record, serialized + encoded + compressed by the
+   * RECEIVING core (so none of that runs on the request thread), or null when
+   * the body is shed.
+   */
+  readonly turn: TurnRecord | null;
 }
 
 /** A prompt-library sighting: no turn row, no body, nothing to compress. */
@@ -151,7 +160,8 @@ export type WriterRequest =
       readonly type: "job";
       readonly id: number;
       readonly meta: TurnJobMeta;
-      readonly body: ArrayBuffer | null;
+      /** Structured-cloned to the worker, which serializes and encodes it. */
+      readonly turn: TurnRecord | null;
     }
   | { readonly type: "prompt"; readonly id: number; readonly surface: PromptSurface }
   | { readonly type: "flush"; readonly id: number }
@@ -186,7 +196,13 @@ export interface WriterStats {
    * per-turn cap) plus prompt-library sightings.
    */
   readonly writtenCount: number;
-  /** Body bytes currently in flight (queued, not yet processed). */
+  /**
+   * ESTIMATED body bytes currently in flight (accepted, not yet committed). An
+   * exact figure would require serializing the record on the request thread —
+   * the very cost this writer keeps off it — so the budget is accounted with a
+   * cheap structural estimate (see {@link estimateTurnBytes}). The exact
+   * `maxTurnBytes` decision is made by the core on the ENCODED bytes.
+   */
   readonly inFlightBytes: number;
 }
 
@@ -279,9 +295,75 @@ function writeFileAtomic(file: string, data: Uint8Array): void {
   renameSync(tmp, file);
 }
 
-/** Serialize a turn record to the UTF-8 bytes that become its body file. */
-function encodeTurn(turn: TurnRecord): Uint8Array {
-  return new TextEncoder().encode(JSON.stringify(turn));
+/**
+ * Serialize a turn record to the UTF-8 bytes that become its body file. Runs
+ * inside a `WriterCore` — i.e. on the worker thread in production, never on the
+ * request thread (the record crosses the thread boundary as a structured clone).
+ * Returns null when the record cannot be serialized (a cycle, a BigInt, …):
+ * the row is then indexed with its body ABSENT (marked `shed`) rather than lost.
+ */
+function encodeTurnOrNull(turn: TurnRecord, meta: TurnJobMeta): Uint8Array | null {
+  try {
+    return new TextEncoder().encode(JSON.stringify(turn));
+  } catch (err) {
+    logger.error("turn writer failed to encode turn body", {
+      session: meta.sessionId,
+      seq: meta.seq,
+      error: errorMessage(err),
+    });
+    return null;
+  }
+}
+
+/**
+ * Cheap main-thread ESTIMATE of a record's encoded JSON size, used ONLY for the
+ * in-flight byte budget (a memory-pressure heuristic — never for the exact
+ * `maxTurnBytes` decision, which the core makes on the encoded bytes). It walks
+ * the structure without allocating: strings count their UTF-16 length, every
+ * other primitive a fixed cost, plus a coarse allowance for keys, quotes and
+ * separators. That undercounts non-ASCII text (UTF-8 expands it) and escapes,
+ * which is fine for a budget: it stays O(nodes) and far below the cost of a real
+ * serialization, which is the whole point of keeping encoding off this thread.
+ */
+export function estimateTurnBytes(turn: TurnRecord): number {
+  return estimateJsonBytes(turn);
+}
+
+/** Structural size estimate of one JSON-ish value (see {@link estimateTurnBytes}). */
+function estimateJsonBytes(value: unknown): number {
+  if (value === null) return 4;
+  switch (typeof value) {
+    case "string":
+      return value.length + 2;
+    case "number":
+    case "boolean":
+    case "bigint":
+      return 8;
+    case "object": {
+      if (Array.isArray(value)) {
+        let total = 2 + value.length;
+        for (const item of value) total += estimateJsonBytes(item);
+        return total;
+      }
+      const record = value as Record<string, unknown>;
+      const keys = Object.keys(record);
+      let total = 2 + keys.length;
+      for (const key of keys) total += key.length + 4 + estimateJsonBytes(record[key]);
+      return total;
+    }
+    default:
+      return 0;
+  }
+}
+
+/** Estimated budget cost of a wire job's body (0 for prompt / body-less jobs). */
+function estimateWireBytes(wire: WireJob): number {
+  return wire.kind === "turn" && wire.turn !== null ? estimateTurnBytes(wire.turn) : 0;
+}
+
+/** The body-less form of a turn job: the row keeps its metadata, marked `shed`. */
+function shedWire(wire: WireTurnJob): WireTurnJob {
+  return { kind: "turn", id: wire.id, meta: { ...wire.meta, bodyState: "shed" }, turn: null };
 }
 
 /**
@@ -349,7 +431,8 @@ function buildMeta(job: WriterJob, bodyState: BodyState): TurnJobMeta {
 /**
  * Build a wire job. When `shed` is set (queue pressure, or a post-crash re-send)
  * or the caller already marked the body shed, the body is dropped entirely and
- * the row is marked `shed`; the metadata is always produced.
+ * the row is marked `shed`; the metadata is always produced. Nothing is
+ * serialized here — the record object itself travels to the core.
  */
 function buildWireJob(id: number, job: WriterJob, shed: boolean): WireJob {
   const dropBody = shed || job.bodyState === "shed";
@@ -358,7 +441,7 @@ function buildWireJob(id: number, job: WriterJob, shed: boolean): WireJob {
     kind: "turn",
     id,
     meta: buildMeta(job, bodyState),
-    body: dropBody ? null : encodeTurn(job.turn),
+    turn: dropBody ? null : job.turn,
   };
 }
 
@@ -416,8 +499,10 @@ export class WriterCore {
 
   /**
    * Process one job. Returns true when this job tipped the staged batch over the
-   * size cap and committed it. A failed body write never blocks the row: the row
-   * is staged anyway and marked shed.
+   * size cap and committed it. A failed body encode or write never blocks the
+   * row: the row is staged anyway and marked shed. This is where the record is
+   * serialized and encoded — on whichever thread owns the core (the worker in
+   * production), never on the request thread.
    */
   apply(job: WireJob): boolean {
     const now = new Date().toISOString();
@@ -435,9 +520,13 @@ export class WriterCore {
     let bodyBytes: number | null = null;
     let bodyState: BodyState = "shed";
 
-    if (job.body !== null && meta.bodyState !== "shed") {
-      const stored = job.body;
-      if (stored.byteLength > this.#config.maxTurnBytes) {
+    if (job.turn !== null && meta.bodyState !== "shed") {
+      const stored = encodeTurnOrNull(job.turn, meta);
+      if (stored === null) {
+        // Unserializable (a cycle, a BigInt, …): never a corrupt or missing
+        // row — the metadata lands with the body ABSENT, marked `shed`.
+        bodyState = "shed";
+      } else if (stored.byteLength > this.#config.maxTurnBytes) {
         // A byte-clip of a UTF-8 JSON blob is NOT valid JSON: the stored file
         // would fail to parse and read back as an empty body. Instead of storing
         // a corrupt payload, drop the body honestly — the metadata row survives
@@ -719,7 +808,7 @@ export class InlineWriter implements TurnWriter {
       this.#inFlightBytes >= this.#config.inFlightBudgetBytes ||
       this.#depth >= DEFAULT_MAX_QUEUE_DEPTH;
     const wire = buildWireJob(this.#nextId++, job, shed);
-    const bytes = wire.kind === "turn" ? (wire.body?.byteLength ?? 0) : 0;
+    const bytes = estimateWireBytes(wire);
     if (shed) this.#shedCount += 1;
     else this.#inFlightBytes += bytes;
     this.#depth += 1;
@@ -805,21 +894,22 @@ export class InlineWriter implements TurnWriter {
  * WorkerWriter: same core, run on a dedicated thread
  * ------------------------------------------------------------------ */
 
-/** An accepted job plus the body bytes it contributes to the budget. */
+/** An accepted job plus the estimated body bytes it contributes to the budget. */
 interface Envelope {
-  readonly wire: WireJob;
-  readonly bytes: number;
+  /** The job as it will be (re-)sent; replaced by its body-less form once posted. */
+  wire: WireJob;
+  bytes: number;
   /**
-   * True once its body buffer has been transferred to the worker. A transferred
-   * buffer is detached on this side, so a crash cannot re-send it and the job
-   * must be rebuilt body-less.
+   * True once its record has been cloned out to the worker. The envelope no
+   * longer holds the record (it lives in the worker now), so a crash cannot
+   * re-send it and the job is already in its body-less form.
    */
   bodySent: boolean;
 }
 
 /**
- * Production writer. The main thread only serializes each job's body to a
- * transferable ArrayBuffer and posts it; compression, the file write and every
+ * Production writer. The main thread only posts each job as a structured clone
+ * of the record; serialization, encoding, compression, the file write and every
  * sqlite call happen in `writer-worker.ts`.
  *
  * Two independent trackers guard correctness:
@@ -828,7 +918,7 @@ interface Envelope {
  *   - `#uncommitted` holds every accepted job until the worker reports its row
  *     COMMITTED. A batch commit lags the ack, so this is what a crash re-sends.
  * A crash therefore loses only bodies, never metadata: an uncommitted job whose
- * body was transferred out is re-queued BODY-LESS and marked shed, while a job
+ * record was cloned out is re-queued BODY-LESS and marked shed, while a job
  * still queued keeps its body.
  */
 export class WorkerWriter implements TurnWriter {
@@ -836,9 +926,9 @@ export class WorkerWriter implements TurnWriter {
   #worker: Worker | null = null;
   #ready = false;
   #state: WriterState = "open";
-  /** Accepted, not yet posted (body buffer still intact). */
+  /** Accepted, not yet posted (record still held on this thread). */
   #queued: Envelope[] = [];
-  /** Posted, awaiting the worker's `written` ack (body buffer transferred out). */
+  /** Posted, awaiting the worker's `written` ack (record cloned out). */
   #inflight = new Map<number, Envelope>();
   /** Accepted, not yet committed to the index (superset of queued + inflight). */
   #uncommitted = new Map<number, Envelope>();
@@ -884,7 +974,7 @@ export class WorkerWriter implements TurnWriter {
       this.#inFlightBytes >= this.#config.inFlightBudgetBytes ||
       this.#uncommitted.size >= DEFAULT_MAX_QUEUE_DEPTH;
     const wire = buildWireJob(this.#nextId++, job, shed);
-    const bytes = wire.kind === "turn" ? (wire.body?.byteLength ?? 0) : 0;
+    const bytes = estimateWireBytes(wire);
     if (shed) this.#shedCount += 1;
     else this.#inFlightBytes += bytes;
     const env: Envelope = { wire, bytes, bodySent: false };
@@ -1104,7 +1194,7 @@ export class WorkerWriter implements TurnWriter {
       const wire = env.wire;
       this.#inflight.set(wire.id, env);
       if (wire.kind === "prompt") {
-        // No body, nothing transferable: the surface is structured-cloned.
+        // No body, nothing to encode: the surface is structured-cloned as-is.
         worker.postMessage({
           type: "prompt",
           id: wire.id,
@@ -1112,12 +1202,40 @@ export class WorkerWriter implements TurnWriter {
         } satisfies WriterRequest);
         continue;
       }
-      const buffer = wire.body ? (wire.body.buffer as ArrayBuffer) : null;
-      if (buffer) env.bodySent = true;
-      worker.postMessage(
-        { type: "job", id: wire.id, meta: wire.meta, body: buffer } satisfies WriterRequest,
-        buffer ? [buffer] : [],
-      );
+      // The record is structured-cloned to the worker, which serializes,
+      // encodes, compresses and writes it off this thread. `postMessage` can
+      // only throw synchronously here for a value that cannot be cloned (a
+      // function, …); that job is re-queued BODY-LESS, exactly like a job the
+      // worker failed to apply, so its metadata still lands.
+      try {
+        worker.postMessage({
+          type: "job",
+          id: wire.id,
+          meta: wire.meta,
+          turn: wire.turn,
+        } satisfies WriterRequest);
+      } catch (err) {
+        logger.error("turn writer could not post job to the worker", {
+          seq: wire.meta.seq,
+          error: errorMessage(err),
+        });
+        this.#inflight.delete(wire.id);
+        if (wire.turn === null) {
+          // Even a body-less job cannot be posted: the thread boundary itself
+          // is broken. Keep the job at the head of the queue for the crash /
+          // ready path instead of spinning on it here.
+          this.#queued.unshift(env);
+          return;
+        }
+        this.#requeueBodyLess(env, wire);
+        continue;
+      }
+      if (wire.turn !== null) {
+        // Handed over: drop this thread's reference so a posted body is never
+        // retained on the request thread. A crash now re-queues it body-less.
+        env.wire = shedWire(wire);
+        env.bodySent = true;
+      }
     }
     this.#checkDrained();
   }
@@ -1195,8 +1313,8 @@ export class WorkerWriter implements TurnWriter {
   /**
    * Recover a single job the worker reported as failed to apply. Its slot in the
    * in-flight window must be released and the job re-queued, or sixteen such
-   * errors would permanently stall the pump. A transferred turn body is lost, so
-   * it is rebuilt body-less and marked shed; a prompt sighting carries no body
+   * errors would permanently stall the pump. A cloned-out turn body is lost, so
+   * it is re-sent body-less and marked shed; a prompt sighting carries no body
    * and is re-sent intact. Metadata is never lost.
    */
   #onJobError(id: number): void {
@@ -1205,29 +1323,35 @@ export class WorkerWriter implements TurnWriter {
     this.#inflight.delete(id);
     const wire = env.wire;
     if (wire.kind === "turn") {
-      this.#shedCount += 1;
-      const rebuilt: Envelope = {
-        wire: { kind: "turn", id: wire.id, meta: { ...wire.meta, bodyState: "shed" }, body: null },
-        bytes: 0,
-        bodySent: false,
-      };
-      this.#inFlightBytes = Math.max(0, this.#inFlightBytes - env.bytes);
-      this.#queued.push(rebuilt);
-      this.#uncommitted.set(id, rebuilt);
+      this.#requeueBodyLess(env, wire);
     } else {
-      const rebuilt: Envelope = { wire, bytes: env.bytes, bodySent: false };
-      this.#queued.push(rebuilt);
-      this.#uncommitted.set(id, rebuilt);
+      this.#queued.push(env);
+      this.#uncommitted.set(id, env);
     }
     this.#pump();
     this.#checkDrained();
   }
 
   /**
+   * Put a turn job back at the end of the queue in its body-less form: its body
+   * counts as shed, its budget estimate is released and the same envelope
+   * stays tracked in `#uncommitted`, so the metadata row still lands.
+   */
+  #requeueBodyLess(env: Envelope, wire: WireTurnJob): void {
+    this.#shedCount += 1;
+    this.#inFlightBytes = Math.max(0, this.#inFlightBytes - env.bytes);
+    env.wire = shedWire(wire);
+    env.bytes = 0;
+    env.bodySent = false;
+    this.#queued.push(env);
+    this.#uncommitted.set(wire.id, env);
+  }
+
+  /**
    * Recover from a worker crash with bounded backoff. Only COMMITTED rows are
-   * durable, so every uncommitted job is re-queued: one whose body was
-   * transferred out is rebuilt body-less and marked shed (the metadata still
-   * lands), one still queued keeps its body.
+   * durable, so every uncommitted job is re-queued: one whose record was
+   * cloned out is already body-less (it was shed at hand-over) and counted as
+   * shed here, one still queued keeps its body.
    */
   #onCrash(reason: string): void {
     if (this.#state === "closed") return;
@@ -1243,19 +1367,13 @@ export class WorkerWriter implements TurnWriter {
     for (const env of survivors) {
       const wire = env.wire;
       // A prompt sighting carries no body, so a crash can always re-send it
-      // intact. Only a transferred turn body is lost.
-      const bodyLost = wire.kind === "turn" && env.bodySent && wire.body !== null;
+      // intact. Only a turn record that was cloned out is lost — its envelope
+      // was already reduced to the body-less form at hand-over.
+      const bodyLost = wire.kind === "turn" && env.bodySent;
       if (bodyLost) this.#shedCount += 1;
-      let next: WireJob = wire;
-      if (bodyLost && wire.kind === "turn") {
-        next = {
-          kind: "turn",
-          id: wire.id,
-          meta: { ...wire.meta, bodyState: "shed" },
-          body: null,
-        };
-      }
-      rebuilt.push({ wire: next, bytes: bodyLost ? 0 : env.bytes, bodySent: false });
+      env.bodySent = false;
+      if (bodyLost) env.bytes = 0;
+      rebuilt.push(env);
     }
     this.#inflight.clear();
     this.#queued = rebuilt;

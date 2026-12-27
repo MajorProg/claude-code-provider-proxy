@@ -42,12 +42,16 @@
  *   - zai-error-400-bad-body.json 400 (no code) for a malformed messages field
  *   NOTE: z.ai 1261 (context too long), 1210 (conversion bug), 1310 (quota
  *   reset stamp) and 1313 (Fair-Usage) cannot be triggered on demand without
- *   a >context request or exhausting the account quota, so their documented
- *   wordings remain inline classifier inputs in tests/failover*.test.ts.
+ *   a >context request or exhausting the account quota. Enable
+ *   `logging.capture.upstreamErrors` in the proxy config and those bodies will
+ *   be captured automatically to `<logging.dir>/upstream-errors/`; import one
+ *   into fixtures with CAPTURE_IMPORT_UPSTREAM_ERROR (below) instead of
+ *   hand-authoring its wording.
  *
  * Fixtures are model OUTPUT (no secrets) — safe to commit.
  */
 import { mkdirSync, writeFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
@@ -254,7 +258,38 @@ async function captureZaiErrors() {
   write("zai-error-400-bad-body", bad.text);
 }
 
+/**
+ * Import one automatically captured upstream error (written by
+ * `logging.capture.upstreamErrors`) into tests/fixtures/ as a raw-body fixture:
+ *
+ *   CAPTURE_IMPORT_UPSTREAM_ERROR=./logs/upstream-errors/2026-12-27/153045123-ab12cd34-400.json \
+ *   CAPTURE_IMPORT_NAME=zai-error-400-1210 \
+ *   bun run scripts/capture-fixtures.ts
+ *
+ * The capture's raw `body` (the provider's error response, capped at capture
+ * time) becomes the fixture; the capture envelope is not written. The fixture
+ * name must be a single `[A-Za-z0-9._-]+` segment (no path separators).
+ */
+async function importUpstreamError(capturePath: string): Promise<void> {
+  const raw = await readFile(capturePath, "utf8");
+  const parsed = JSON.parse(raw) as { status?: unknown; body?: unknown };
+  const body = typeof parsed.body === "string" ? parsed.body : "";
+  const status = typeof parsed.status === "number" ? parsed.status : 0;
+  if (body === "") throw new Error(`no upstream body in ${capturePath}`);
+  const name = process.env.CAPTURE_IMPORT_NAME ?? `upstream-error-${status}`;
+  if (!/^[A-Za-z0-9._-]+$/.test(name)) {
+    throw new Error(`CAPTURE_IMPORT_NAME must match [A-Za-z0-9._-]+ (got "${name}")`);
+  }
+  writeFileSync(join(FIX, `${name}.json`), body);
+  console.log(`imported ${name} (status ${status}, ${body.length} bytes) from ${capturePath}`);
+}
+
 async function main() {
+  if (process.env.CAPTURE_IMPORT_UPSTREAM_ERROR) {
+    await importUpstreamError(process.env.CAPTURE_IMPORT_UPSTREAM_ERROR);
+    console.log("done (import). Fixture in tests/fixtures/");
+    return;
+  }
   if (process.env.CAPTURE_META_ONLY === "1") {
     await captureMeta();
     await new Promise((r) => setTimeout(r, 500));

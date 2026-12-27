@@ -1,16 +1,16 @@
 /**
  * Writer worker entry point.
  *
- * Runs on its own thread and owns EVERY blocking part of turn logging: zstd
- * compression, the atomic body-file write and the SQLite index. The
- * `WriterCore` it constructs opens bun:sqlite HERE, so the main thread never
- * blocks on a synchronous database call.
+ * Runs on its own thread and owns EVERY blocking part of turn logging: the JSON
+ * serialization + UTF-8 encoding of the record, zstd compression, the atomic
+ * body-file write and the SQLite index. The `WriterCore` it constructs opens
+ * bun:sqlite HERE, so the main thread never blocks on a synchronous database
+ * call — and never serializes a turn either.
  *
  * It speaks the `WriterRequest`/`WriterResponse` protocol with `WorkerWriter`:
- * the job body arrives as a transferred ArrayBuffer (zero-copy) while the small
- * metadata arrives structured-cloned; a batch commit inside the core is
- * forwarded back as a `committed` message so the main thread's `WriterStats`
- * stays accurate.
+ * a job arrives as a structured clone of the `TurnRecord` (plus the small
+ * metadata), and a batch commit inside the core is forwarded back as a
+ * `committed` message so the main thread's `WriterStats` stays accurate.
  */
 
 import { errorMessage, logger } from "./logger.ts";
@@ -65,12 +65,9 @@ function handle(msg: WriterRequest): void {
         post({ type: "error", id: msg.id, message: "job received before init" });
         return;
       }
-      const wire: WireJob = {
-        kind: "turn",
-        id: msg.id,
-        meta: msg.meta,
-        body: msg.body === null ? null : new Uint8Array(msg.body),
-      };
+      // The record is serialized, encoded and compressed inside the core — on
+      // THIS thread. A null record is a shed body: the row lands without one.
+      const wire: WireJob = { kind: "turn", id: msg.id, meta: msg.meta, turn: msg.turn };
       active.apply(wire);
       post({ type: "written", id: msg.id });
       return;
