@@ -179,6 +179,9 @@ set keys via the UI (or re-add the reference).
 Once running, open **`http://127.0.0.1:8787/`** for a live registry view of every
 discovered provider, region, backend, and model (with canonical IDs, inference
 profiles, and streaming support). Machine-readable at `/status.json`.
+Prometheus metrics are at `/metrics` (inbound-key gated), and per-day token
+analytics at `/api/logs/analytics?days=7` (also rendered as the Analytics tab
+on the `/logs` page).
 
 ---
 

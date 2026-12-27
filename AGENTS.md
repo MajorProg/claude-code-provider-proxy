@@ -152,6 +152,22 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `tests/fixtures/`; regenerate them with `bun run test:capture`
   (`scripts/capture-fixtures.ts`, needs live creds). The live lane is
   `RUN_LIVE=1 bun test` (`test:live`).
+- **Token telemetry + metrics + analytics**: per-turn extended telemetry
+  (`thinking_tokens` from `usage.output_tokens_details`, inbound
+  `output_config.effort`/`ccpp_reasoning_effort` + `thinking.type`, emitted
+  `tool_use` count) persists in the NEW `turn_telemetry` table
+  (`CREATE TABLE IF NOT EXISTS` on open — old index.db files gain it with no
+  column migration; legacy turns simply have no row), written in the same
+  transaction as the turn row. `GET /metrics` (inbound-key gated, Prometheus
+  text) serves in-memory counters from `src/logging/metrics.ts`:
+  `ccpp_requests_total{provider,model,status}`, token totals incl.
+  `ccpp_tokens_thinking_total`, global latency sum/count, failover attempts,
+  and a `ccpp_cooldown_keys` gauge — recorded at capture completion (tokens)
+  and the server completion hook (errors / capture-off requests), labels from
+  observed traffic only. `GET /api/logs/analytics?days=7` (1..90) aggregates
+  day × tier × provider in SQL (virtual ids collapse to the tier name; bare
+  legacy native served ids report as `legacy:<id>`); the log viewer has an
+  Analytics tab consuming it.
 
 ---
 

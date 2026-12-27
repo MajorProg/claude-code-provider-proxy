@@ -11,6 +11,8 @@
  *   - HEAD /api/hello                connection-warming probe -> 204 (unlogged)
  *   - GET  /providers                providers status page (HTML)
  *   - GET  /api/providers/status     per-provider discovery + key-cooldown state
+ *   - GET  /metrics                  Prometheus counters (key-gated)
+ *   - GET  /api/logs/analytics       day × tier × provider token analytics
  *
  * All inference translation handlers (Paths P/C/M) are fully wired. All
  * model/registry data shown is real, discovered at runtime — never hardcoded.
@@ -49,9 +51,15 @@ import { renderProvidersPageHtml } from "./http/providers-page.ts";
 import { buildRegistrySnapshot, renderRegistryHtml } from "./http/registry-page.ts";
 import { preconnectOrigin } from "./http/upstream.ts";
 import { buildZip, ZipLimitError } from "./http/zip.ts";
-import { type CaptureContext, captureTurn, summarizeTools } from "./logging/capture.ts";
+import {
+  type CaptureContext,
+  captureTurn,
+  extractRequestTelemetry,
+  summarizeTools,
+} from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
+import { metricsRegistry } from "./logging/metrics.ts";
 import { computePromptSurface } from "./logging/prompt-surface.ts";
 import {
   currentRequestContext,
@@ -389,6 +397,8 @@ async function runInference(
   /** Canonical id of the candidate that actually served (after failover). */
   servedModel: string;
   keyLabel?: string;
+  /** Failover attempts beyond the first that served this request. */
+  failoverAttempts: number;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
   // Record what the client ASKED for (may be a virtual tier id); the engine
@@ -437,6 +447,7 @@ async function runInference(
     canonicalId,
     target: outcome.target,
     servedModel: outcome.servedModel,
+    failoverAttempts: Math.max(0, outcome.attempts - 1),
     ...(outcome.keyLabel ? { keyLabel: outcome.keyLabel } : {}),
   };
 }
@@ -460,19 +471,21 @@ async function dispatchMessages(
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
-  const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
-    config,
-    catalog,
-    tokenProvider,
-    parsed,
-    req.headers,
-    req.signal,
-    cooldownStore,
-  );
+  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts } =
+    await runInference(
+      config,
+      catalog,
+      tokenProvider,
+      parsed,
+      req.headers,
+      req.signal,
+      cooldownStore,
+    );
 
   // Best-effort capture (no-op when logging disabled). Never blocks/alters
   // the client response beyond a transparent stream tee. Reuses the parsed body.
   const toolTrace = summarizeTools(parsed.tools);
+  const requestTelemetry = extractRequestTelemetry(parsed);
   // Fingerprint the FULL instruction surface — the system prompt, the tool
   // definitions WITH their schemas, and injected instruction envelopes lifted out
   // of the conversation — so the prompt library distinguishes a tool-schema or
@@ -505,6 +518,11 @@ async function dispatchMessages(
       ...(toolTrace ? { tools: toolTrace } : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
       modelServed: servedModel,
+      ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
+      ...(requestTelemetry.thinkingType !== undefined
+        ? { thinkingType: requestTelemetry.thinkingType }
+        : {}),
+      failoverAttempts,
       requestedAt,
     },
     req.signal,
@@ -551,15 +569,9 @@ async function dispatchChat(
     stream: raw.stream === true,
   };
   const noHeaders = { get: () => null };
-  const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
-    config,
-    catalog,
-    tokenProvider,
-    body,
-    noHeaders,
-    req.signal,
-    cooldownStore,
-  );
+  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts } =
+    await runInference(config, catalog, tokenProvider, body, noHeaders, req.signal, cooldownStore);
+  const requestTelemetry = extractRequestTelemetry(body);
 
   return maybeCaptureTurn(
     store,
@@ -585,6 +597,11 @@ async function dispatchChat(
         : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
       modelServed: servedModel,
+      ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
+      ...(requestTelemetry.thinkingType !== undefined
+        ? { thinkingType: requestTelemetry.thinkingType }
+        : {}),
+      failoverAttempts,
       requestedAt,
     },
     req.signal,
@@ -1025,6 +1042,40 @@ async function handleLogsSessionsList({ logStore }: RouteContext): Promise<Respo
 }
 
 /**
+ * GET /api/logs/analytics?days=7 — day × tier × provider token/latency/error
+ * aggregates over the last `days` days (default 7, clamped 1..90). Shape:
+ * `{ days, data: AnalyticsRow[] }` where each row is
+ * `{ day, tier, provider, requests, inputTokens, outputTokens,
+ *    cacheReadTokens, thinkingTokens, toolUseCount, avgLatencyMs, errors }`.
+ * Tier = requested id, with `virtual.<backend>.<profile>.<tier>` collapsed to
+ * the tier name; provider = first segment of the canonical served id, or
+ * `legacy:<native id>` for bare legacy ids (see IndexDb.analytics).
+ */
+async function handleLogsAnalytics({ url, logStore }: RouteContext): Promise<Response> {
+  const raw = url.searchParams.get("days");
+  const parsedDays = raw === null ? Number.NaN : Number(raw);
+  const days = Number.isFinite(parsedDays) ? Math.min(90, Math.max(1, Math.floor(parsedDays))) : 7;
+  return Response.json({ days, data: await logStore.analytics(days) });
+}
+
+/**
+ * GET /metrics — Prometheus text exposition of the in-memory counters
+ * (requests/tokens/thinking/latency/failover/cooldown gauge). No secrets or
+ * prompt content; labels are provider × served-model × status only.
+ */
+function handleMetrics({ cooldownStore }: RouteContext): Response {
+  let cooldownKeys = 0;
+  try {
+    cooldownKeys = cooldownStore.snapshot().length;
+  } catch {
+    cooldownKeys = 0;
+  }
+  return new Response(metricsRegistry.render(cooldownKeys), {
+    headers: { "content-type": "text/plain; version=0.0.4; charset=utf-8" },
+  });
+}
+
+/**
  * GET /api/logs/sessions/<id>       — the session's turns (index metadata).
  * GET /api/logs/sessions/<id>/<seq>  — one turn as `{ meta, body }`.
  *
@@ -1411,6 +1462,13 @@ const ROUTES: Route[] = [
   },
   {
     method: "GET",
+    name: "metrics",
+    match: exact("/metrics"),
+    requiresAuth: true,
+    handler: handleMetrics,
+  },
+  {
+    method: "GET",
     name: "models",
     match: exact("/v1/models"),
     requiresAuth: false,
@@ -1492,6 +1550,13 @@ const ROUTES: Route[] = [
     match: exact("/api/logs/sessions"),
     requiresAuth: true,
     handler: handleLogsSessionsList,
+  },
+  {
+    method: "GET",
+    name: "logs-analytics",
+    match: exact("/api/logs/analytics"),
+    requiresAuth: true,
+    handler: handleLogsAnalytics,
   },
   {
     method: "GET",
@@ -1635,6 +1700,35 @@ export function createFetchHandler(
       }
 
       const isApi = pathname.startsWith("/v1/") || pathname.startsWith("/api/");
+      // Prometheus counters (src/logging/metrics.ts): inference completions
+      // that never reached turn capture (errors, or capture disabled) are
+      // recorded here; captured successes are recorded ONCE by capture at
+      // completion (stream end), with their token counters. Latency here is
+      // time-to-response for the non-captured path; captured turns report
+      // their end-to-end capture latency instead.
+      const routeName = matched?.route.name;
+      if (routeName === "messages" || routeName === "chat") {
+        // `?.` — minimal Runtime stubs in tests may omit the method; a metrics
+        // hook must never break the response path.
+        const captured =
+          res.status >= 200 && res.status < 300 && runtime.logStore.capturesTurns?.() === true;
+        if (!captured) {
+          const servedOrRequested = serving?.servedModel ?? serving?.requestedModel;
+          const provider =
+            serving?.provider ??
+            (servedOrRequested?.includes(".")
+              ? servedOrRequested.slice(0, servedOrRequested.indexOf("."))
+              : undefined);
+          metricsRegistry.observeRequest({
+            provider,
+            model: servedOrRequested,
+            status: res.status,
+            latencyMs: Date.now() - startedAt,
+            failoverAttempts:
+              serving?.attempts !== undefined ? Math.max(0, serving.attempts - 1) : 0,
+          });
+        }
+      }
       // The connection-warming probe fires before every session — one completion
       // line per probe is pure noise, so it is never logged.
       if (matched?.route.name === "hello") return res;

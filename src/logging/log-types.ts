@@ -23,6 +23,48 @@ export interface TurnUsage {
 }
 
 /**
+ * Extended best-effort telemetry for one turn, persisted in the separate
+ * `turn_telemetry` table (a NEW table, so opening a pre-existing index.db
+ * needs no column migration — see index-db.ts). Every field is optional and
+ * carries NO prompt content/PII: aggregate counters and short request enums
+ * only.
+ *   - `thinkingTokens` — `usage.output_tokens_details.thinking_tokens` (Meta /
+ *     DeepSeek native Anthropic wire; also `reasoning_tokens` when present).
+ *   - `effort` — inbound `output_config.effort`, else `ccpp_reasoning_effort`.
+ *   - `thinkingType` — inbound `thinking.type` (`enabled|disabled|adaptive`).
+ *   - `toolUseCount` — number of `tool_use` blocks the assistant emitted.
+ */
+export interface TurnTelemetry {
+  readonly thinkingTokens?: number;
+  readonly effort?: string;
+  readonly thinkingType?: string;
+  readonly toolUseCount?: number;
+}
+
+/** One `turn_telemetry` row joined back to its turn (analytics/read APIs). */
+export interface TurnTelemetryRecord extends TurnTelemetry {
+  readonly turnId: number;
+}
+
+/**
+ * One analytics bucket: day × requested tier × provider (see
+ * `IndexDb.analytics` for the exact derivation rules, incl. legacy rows).
+ */
+export interface AnalyticsRow {
+  readonly day: string;
+  readonly tier: string;
+  readonly provider: string;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly thinkingTokens: number;
+  readonly toolUseCount: number;
+  readonly avgLatencyMs: number;
+  readonly errors: number;
+}
+
+/**
  * Capture state of a turn's body payload. Metadata is ALWAYS recorded; the body
  * is best-effort and may be shed under memory pressure or dropped by retention
  * (the index row survives either way — the client response is never affected).
@@ -215,6 +257,12 @@ export interface TurnRecord {
   readonly toolCalls?: string[];
   /** Cache-read tokens the provider reported (subset of input, if any). */
   readonly cacheReadTokens?: number;
+  /**
+   * Extended telemetry (thinking tokens, inbound effort/thinking, tool_use
+   * count), persisted to `turn_telemetry` by the writer. Optional +
+   * best-effort: older callers omit it entirely.
+   */
+  readonly telemetry?: TurnTelemetry;
   /** Prompt-surface hash this turn ran under (see {@link PromptSurface}). */
   readonly promptVersion?: string;
   /** Full prompt surface, carried so the writer can persist it once. */

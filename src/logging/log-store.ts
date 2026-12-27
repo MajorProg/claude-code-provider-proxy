@@ -40,6 +40,7 @@ import { join, resolve, sep } from "node:path";
 import type { LoggingConfig } from "../config.ts";
 import { IndexDb, type ListTurnsOptions } from "./index-db.ts";
 import type {
+  AnalyticsRow,
   PromptSurface,
   PromptVersionMeta,
   PromptVersionRecord,
@@ -47,6 +48,7 @@ import type {
   SessionSummary,
   TurnMeta,
   TurnRecord,
+  TurnTelemetryRecord,
   WriterConfig,
   WriterJob,
 } from "./log-types.ts";
@@ -458,6 +460,36 @@ export class LogStore {
         message: errorMessage(err),
       });
       return null;
+    }
+  }
+
+  /** Extended telemetry for one turn by `turn_id`, or null when absent/disabled. */
+  async getTurnTelemetry(turnId: number): Promise<TurnTelemetryRecord | null> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return null;
+    try {
+      return reader.getTurnTelemetry(turnId);
+    } catch (err) {
+      logger.warn("log-store failed to read turn telemetry", {
+        turnId,
+        message: errorMessage(err),
+      });
+      return null;
+    }
+  }
+
+  /**
+   * Day × tier × provider analytics over the last `days` days (served by the
+   * reader connection; never blocks the writer). Empty when disabled.
+   */
+  async analytics(days: number, now: Date = new Date()): Promise<AnalyticsRow[]> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return [];
+    try {
+      return reader.analytics(days, now);
+    } catch (err) {
+      logger.warn("log-store failed to compute analytics", { message: errorMessage(err) });
+      return [];
     }
   }
 
