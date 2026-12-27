@@ -17,7 +17,7 @@
  *     keep-alive tee.
  */
 import { describe, expect, test } from "bun:test";
-import { PayloadTooLargeError, UpstreamError } from "../src/errors.ts";
+import { BadRequestError, PayloadTooLargeError, UpstreamError } from "../src/errors.ts";
 import { anthropicToConverseRequest } from "../src/paths/converse.ts";
 import { normalizeForIrPaths, systemFieldToText } from "../src/paths/normalize.ts";
 import { assertUpstreamOk, readBodyWithLimit } from "../src/paths/relay.ts";
@@ -163,13 +163,15 @@ describe("normalize.ts — system text extraction edge cases", () => {
     expect(n.messages).toEqual([{ role: "user", content: "hi" }]);
   });
 
-  test("a message whose content is neither string nor array is preserved as-is", () => {
-    const n = normalizeForIrPaths({
-      messages: [{ role: "user", content: { weird: true } }],
-    });
-    // Unknown content shape is kept (translators decide how to handle it) rather
-    // than dropped as "empty".
-    expect(n.messages).toEqual([{ role: "user", content: { weird: true } }]);
+  test("a message whose content is neither string nor array is rejected as a 400", () => {
+    // The IR translators iterate content as string-or-array; a non-iterable
+    // shape would otherwise surface as a TypeError (500), so the normalizer
+    // rejects it with BadRequestError at the trust boundary.
+    expect(() =>
+      normalizeForIrPaths({
+        messages: [{ role: "user", content: { weird: true } }],
+      }),
+    ).toThrow(BadRequestError);
   });
 });
 

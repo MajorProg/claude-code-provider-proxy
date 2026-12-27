@@ -10,7 +10,7 @@
  * `withModel` / `stripUnsupportedToolFields`) — and relay the response
  * byte-for-byte. No intermediate representation is involved.
  */
-import type { OutputConfigEffort } from "../config.ts";
+import { type OutputConfigEffort, VALID_OUTPUT_CONFIG_EFFORTS } from "../config.ts";
 import { BadRequestError } from "../errors.ts";
 import { buildAnthropicHeaders, type HeaderReader, postJson } from "../http/upstream.ts";
 import { logger } from "../logging/logger.ts";
@@ -59,7 +59,14 @@ const OUTPUT_CONFIG_FIELD = "output_config";
  * OpenAI wire consumes the same field on Path M — see mantle.ts.)
  */
 const CCPP_EFFORT_FIELD = "ccpp_reasoning_effort";
-const VALID_EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
+const CCPP_EXTENSION_PREFIX = "ccpp_";
+/** Single shared valid-effort domain (config.ts), never a second hand-maintained list. */
+const VALID_EFFORTS: ReadonlySet<string> = new Set<string>(VALID_OUTPUT_CONFIG_EFFORTS);
+/** Max chars of an invalid effort value kept in the log line (never echo attacker text unbounded). */
+const INVALID_EFFORT_LOG_MAX = 64;
+/** Bounded set of recently-logged invalid effort values so a bad client can't spam the log. */
+const INVALID_EFFORT_LOGGED = new Set<string>();
+const INVALID_EFFORT_LOGGED_MAX = 64;
 
 /** Per-target request sanitization switches (from the route's provider capabilities). */
 export interface RequestSanitizeOptions {
@@ -160,14 +167,33 @@ function sanitizeServerTool(tool: JsonObject): JsonObject | null {
 }
 
 /**
+ * Log an invalid `ccpp_reasoning_effort` value once per distinct (truncated)
+ * value: a misbehaving client must not be able to spam the log with arbitrary
+ * strings, and the value echoed is bounded.
+ */
+function logInvalidEffort(rawEffort: unknown): void {
+  const value = typeof rawEffort === "string" ? rawEffort : JSON.stringify(rawEffort);
+  const truncated =
+    value.length > INVALID_EFFORT_LOG_MAX ? `${value.slice(0, INVALID_EFFORT_LOG_MAX)}…` : value;
+  if (INVALID_EFFORT_LOGGED.has(truncated)) return;
+  INVALID_EFFORT_LOGGED.add(truncated);
+  if (INVALID_EFFORT_LOGGED.size > INVALID_EFFORT_LOGGED_MAX) {
+    const oldest = INVALID_EFFORT_LOGGED.values().next().value;
+    if (oldest !== undefined) INVALID_EFFORT_LOGGED.delete(oldest);
+  }
+  logger.warn("ccpp_reasoning_effort_invalid_ladder_value", { effort: truncated });
+}
+
+/**
  * Strip request fields the upstream native-Anthropic route rejects but that are
  * safe to omit, plus the opt-in capability rewrites.
  *
  * Shapes cleaned:
  *   - top-level extension fields (see `ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS`;
  *     `output_config` is kept for `passthroughOutputConfig` targets);
+ *   - every `ccpp_*` proxy request extension (effort ladder, request id, …);
  *   - `thinking: {type: "disabled"}` → `output_config.effort: "low"` for
- *     `mapThinkingDisabledToLow` targets;
+ *     `mapThinkingDisabledToLow` + `passthroughOutputConfig` targets;
  *   - `defer_loading` (deferred/lazy tool loading) — a Claude Code tool-schema
  *     field Bedrock rejects as `tools.N.custom.defer_loading`. Claude Code has
  *     placed it both at the tool top level and nested under `custom` across
@@ -183,22 +209,25 @@ function stripUnsupportedFields(
 ): Record<string, unknown> {
   let next = body;
 
-  // The proxy's own `ccpp_reasoning_effort` extension is NEVER forwarded
-  // (unknown top-level fields are rejected upstream); capture it first so a
-  // valid ladder value can be mapped below. An invalid string value is logged
-  // and ignored (mirroring mantle.ts), never forwarded.
+  // The proxy's own `ccpp_*` request extensions (effort ladder, request id, …)
+  // are NEVER forwarded — unknown top-level fields are rejected upstream. Drop
+  // every `ccpp_*` field in ONE pass, capturing `ccpp_reasoning_effort` first
+  // so a valid ladder value can be mapped below. An invalid value is logged
+  // (truncated + deduped) and ignored, never forwarded.
   const rawEffort = next[CCPP_EFFORT_FIELD];
-  if (CCPP_EFFORT_FIELD in next) {
-    const { [CCPP_EFFORT_FIELD]: _dropped, ...rest } = next;
-    next = rest;
-  }
   let ccppEffort: OutputConfigEffort | undefined;
-  if (typeof rawEffort === "string") {
-    if (VALID_EFFORTS.has(rawEffort)) {
-      ccppEffort = rawEffort as OutputConfigEffort;
-    } else {
-      logger.warn("ccpp_reasoning_effort_invalid_ladder_value", { effort: rawEffort });
+  if (typeof rawEffort === "string" && VALID_EFFORTS.has(rawEffort)) {
+    ccppEffort = rawEffort as OutputConfigEffort;
+  } else if (rawEffort !== undefined) {
+    logInvalidEffort(rawEffort);
+  }
+  const ccppKeys = Object.keys(next).filter((key) => key.startsWith(CCPP_EXTENSION_PREFIX));
+  if (ccppKeys.length > 0) {
+    const withoutExtensions: Record<string, unknown> = {};
+    for (const key of Object.keys(next)) {
+      if (!key.startsWith(CCPP_EXTENSION_PREFIX)) withoutExtensions[key] = next[key];
     }
+    next = withoutExtensions;
   }
 
   // Top-level extension fields. `output_config` is stripped unless the target
@@ -223,9 +252,15 @@ function stripUnsupportedFields(
   // > a valid `ccpp_reasoning_effort` extension > the thinking-disabled "low"
   // rewrite > the provider's `defaultOutputConfigEffort`. The extension and
   // the provider default are only honored on `passthroughOutputConfig`
-  // targets (the only ones that accept `output_config` at all).
+  // targets (the only ones that accept `output_config` at all); the disabled
+  // rewrite needs BOTH `mapThinkingDisabledToLow` AND `passthroughOutputConfig`
+  // (otherwise it would re-introduce a stripped field), and the provider
+  // default is never injected when the client explicitly disabled thinking.
+  const thinkingDisabledRequested = isThinkingDisabled(next.thinking);
   const thinkingDisabled =
-    options.mapThinkingDisabledToLow === true && isThinkingDisabled(next.thinking);
+    options.mapThinkingDisabledToLow === true &&
+    options.passthroughOutputConfig === true &&
+    thinkingDisabledRequested;
   if (thinkingDisabled) {
     const { thinking: _thinking, ...rest } = next;
     next = rest;
@@ -239,7 +274,9 @@ function stripUnsupportedFields(
     existingEffort ??
     (options.passthroughOutputConfig ? ccppEffort : undefined) ??
     (thinkingDisabled ? "low" : undefined) ??
-    (options.passthroughOutputConfig ? options.defaultOutputConfigEffort : undefined);
+    (options.passthroughOutputConfig && !thinkingDisabledRequested
+      ? options.defaultOutputConfigEffort
+      : undefined);
   if (resolvedEffort !== undefined && existingEffort === undefined) {
     const baseConfig = isPlainObject(existingConfig) ? existingConfig : {};
     next = { ...next, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort: resolvedEffort } };
@@ -398,6 +435,34 @@ function hoistInlineToolBlocks(body: JsonObject): JsonObject {
 }
 
 /**
+ * Rewrite a single `\0` escape in a JSON-Schema `pattern` string to the
+ * portable `\x00` form — but only when the backslash is a real escape start
+ * (an EVEN run of backslashes immediately before it). `\\0` (an escaped
+ * backslash followed by a literal `0`) is left alone: rewriting it would turn
+ * "literal backslash, then 0" into "literal backslash, then x00", changing the
+ * validation semantics. Octal-looking `\012` escapes are left exactly as sent.
+ */
+function rewriteNulEscape(pattern: string): string {
+  let out = "";
+  let i = 0;
+  while (i < pattern.length) {
+    const ch = pattern[i];
+    if (ch === "\\" && pattern[i + 1] === "0" && !/[0-9]/.test(pattern[i + 2] ?? "")) {
+      let run = 0;
+      for (let j = i; j >= 0 && pattern[j] === "\\"; j--) run++;
+      if (run % 2 === 1) {
+        out += "\\x00";
+        i += 2;
+        continue;
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+/**
  * Deep-rewrite the one non-portable regex escape that fails whole requests on
  * the external Anthropic-compatible providers.
  *
@@ -439,7 +504,7 @@ function rewriteNulEscapes(value: unknown, onRewrite: () => void): unknown {
   for (const [key, child] of Object.entries(value)) {
     let out = child;
     if (key === "pattern" && typeof child === "string") {
-      const replaced = child.replace(/\\0(?![0-9])/g, "\\x00");
+      const replaced = rewriteNulEscape(child);
       if (replaced !== child) {
         onRewrite();
         out = replaced;

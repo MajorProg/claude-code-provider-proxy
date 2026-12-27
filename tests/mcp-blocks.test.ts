@@ -54,7 +54,12 @@ describe("normalizeMcpContentBlocks", () => {
     };
     const { body: out, changed, stats } = normalizeMcpContentBlocks(body);
     expect(changed).toBe(true);
-    expect(stats).toEqual({ mcpToolUse: 1, mcpToolResult: 1, mcpToolListing: 0 });
+    expect(stats).toEqual({
+      mcpToolUse: 1,
+      mcpToolResult: 1,
+      mcpToolListing: 0,
+      droppedToolResults: 0,
+    });
 
     const msgs = out.messages as Array<{ role: string; content: unknown[] }>;
     expect(msgs[1]?.content[0]).toEqual({
@@ -84,7 +89,12 @@ describe("normalizeMcpContentBlocks", () => {
     const res = normalizeMcpContentBlocks(body);
     expect(res.changed).toBe(false);
     expect(res.body).toBe(body);
-    expect(res.stats).toEqual({ mcpToolUse: 0, mcpToolResult: 0, mcpToolListing: 0 });
+    expect(res.stats).toEqual({
+      mcpToolUse: 0,
+      mcpToolResult: 0,
+      mcpToolListing: 0,
+      droppedToolResults: 0,
+    });
   });
 
   test("is idempotent: a normalized body passes through unchanged", () => {
@@ -133,7 +143,172 @@ describe("normalizeMcpContentBlocks", () => {
       tool_use_id: "x",
       content: "pong",
     });
-    expect(stats).toEqual({ mcpToolUse: 1, mcpToolResult: 1, mcpToolListing: 1 });
+    expect(stats).toEqual({
+      mcpToolUse: 1,
+      mcpToolResult: 1,
+      mcpToolListing: 1,
+      droppedToolResults: 0,
+    });
+  });
+});
+
+describe("normalizeMcpContentBlocks — pass-through fields + malformed ids", () => {
+  test("preserves cache_control and other pass-through fields on rewritten blocks", () => {
+    const body = {
+      model: "x",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            {
+              type: "mcp_tool_use",
+              id: "call_1",
+              name: "ping",
+              server_name: "srv",
+              input: {},
+              cache_control: { type: "ephemeral" },
+              extra_field: "kept",
+            },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            {
+              type: "mcp_tool_result",
+              tool_use_id: "call_1",
+              is_error: false,
+              content: "pong",
+              cache_control: { type: "ephemeral" },
+            },
+          ],
+        },
+      ],
+    };
+    const { body: out } = normalizeMcpContentBlocks(body);
+    const msgs = out.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    expect(msgs[0]?.content[0]).toEqual({
+      type: "tool_use",
+      id: "call_1",
+      name: "mcp__srv__ping",
+      input: {},
+      cache_control: { type: "ephemeral" },
+      extra_field: "kept",
+    });
+    expect(msgs[1]?.content[0]).toEqual({
+      type: "tool_result",
+      tool_use_id: "call_1",
+      is_error: false,
+      content: "pong",
+      cache_control: { type: "ephemeral" },
+    });
+  });
+
+  test("mcp-specific server_name is dropped while pass-through fields survive", () => {
+    const { body: out } = normalizeMcpContentBlocks({
+      model: "x",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "mcp_tool_use", id: "call_9", name: "t", server_name: "srv", input: {} },
+          ],
+        },
+      ],
+    });
+    const block = (out.messages as Array<{ content: Array<Record<string, unknown>> }>)[0]
+      ?.content[0];
+    expect("server_name" in (block as object)).toBe(false);
+    expect(block?.name).toBe("mcp__srv__t");
+  });
+
+  test("deterministic positional pairing: missing use id + missing result id pair in order", () => {
+    const body = {
+      model: "x",
+      messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "mcp_tool_use", name: "a", server_name: "srv", input: {} },
+            { type: "mcp_tool_use", name: "b", server_name: "srv", input: {} },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "mcp_tool_result", content: "result-a" },
+            { type: "mcp_tool_result", content: "result-b" },
+          ],
+        },
+      ],
+    };
+    const first = normalizeMcpContentBlocks(body);
+    const second = normalizeMcpContentBlocks(body);
+    const msgs = first.body.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const uses = msgs[0]?.content as Array<Record<string, unknown>>;
+    const results = msgs[1]?.content as Array<Record<string, unknown>>;
+    expect(typeof uses[0]?.id).toBe("string");
+    expect(typeof uses[1]?.id).toBe("string");
+    expect(uses[0]?.id).not.toBe(uses[1]?.id);
+    // Positional pairing: result i references synthesized use i.
+    expect(results[0]?.tool_use_id).toBe(uses[0]?.id);
+    expect(results[1]?.tool_use_id).toBe(uses[1]?.id);
+    // Deterministic: two runs of the same body produce identical ids.
+    expect(JSON.stringify(first.body)).toBe(JSON.stringify(second.body));
+  });
+
+  test("a tool_result with an invalid tool_use_id and no positional pair is dropped", () => {
+    const body = {
+      model: "x",
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "no tools here" }] },
+        {
+          role: "user",
+          content: [
+            { type: "mcp_tool_result", content: "orphan" },
+            { type: "text", text: "kept" },
+          ],
+        },
+      ],
+    };
+    const { body: out, stats } = normalizeMcpContentBlocks(body);
+    expect(stats.droppedToolResults).toBe(1);
+    const msgs = out.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    expect(msgs[1]?.content).toEqual([{ type: "text", text: "kept" }]);
+  });
+
+  test("a stale synthesized id from an unanswered round does not steal the next round's result", () => {
+    const body = {
+      model: "x",
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "mcp_tool_use", name: "orphan", server_name: "srv", input: {} }],
+        },
+        // No user result answers the first use -> it is dangling.
+        {
+          role: "assistant",
+          content: [{ type: "mcp_tool_use", name: "real", server_name: "srv", input: {} }],
+        },
+        { role: "user", content: [{ type: "mcp_tool_result", content: "for-real" }] },
+      ],
+    };
+    const { body: out } = normalizeMcpContentBlocks(body);
+    const msgs = out.messages as Array<{ content: Array<Record<string, unknown>> }>;
+    const secondUse = msgs[1]?.content[0];
+    const result = msgs[2]?.content[0];
+    expect(result?.tool_use_id).toBe(secondUse?.id);
+  });
+
+  test("non-array messages field and non-array message content pass through unchanged", () => {
+    const noMessages = normalizeMcpContentBlocks({ model: "x", messages: "nope" });
+    expect(noMessages.body).toBe(noMessages.body);
+    expect(noMessages.changed).toBe(false);
+
+    const stringContent = { model: "x", messages: [{ role: "user", content: "plain text" }] };
+    const res = normalizeMcpContentBlocks(stringContent);
+    expect(res.body).toBe(stringContent);
+    expect(res.changed).toBe(false);
   });
 });
 
