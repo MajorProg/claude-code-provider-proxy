@@ -52,7 +52,7 @@ import type {
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
 import { computePromptSurface } from "./prompt-surface.ts";
-import { type TurnWriter, type WriterMode, createWriter } from "./writer.ts";
+import { createWriter, type TurnWriter, type WriterMode } from "./writer.ts";
 
 /**
  * Re-export the turn record shape so this module stays a single import site for
@@ -420,7 +420,7 @@ export class LogStore {
       });
       return null;
     }
-    if (!meta || !meta.bodyFile) return null;
+    if (!meta?.bodyFile) return null;
     if (meta.bodyState === "shed" || meta.bodyState === "pruned") return null;
     const abs = this.bodyAbsolutePath(meta.bodyFile);
     if (abs === null) return null;

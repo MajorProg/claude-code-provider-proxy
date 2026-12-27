@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ZipLimitError, buildZip } from "../src/http/zip.ts";
+import { buildZip, ZipLimitError } from "../src/http/zip.ts";
 
 describe("buildZip", () => {
   test("produces an archive that the system unzip can read back", async () => {

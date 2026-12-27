@@ -556,7 +556,8 @@ describe("withModel tool-pattern normalization (external Anthropic providers)", 
       Record<string, unknown>
     >;
     const props = schema.properties as Record<string, Record<string, unknown>>;
-    expect((props.list?.items as Record<string, unknown>).pattern).toBe("^[^\\x00]*$");
+    const list = props.list as { items: Record<string, unknown> };
+    expect(list.items.pattern).toBe("^[^\\x00]*$");
     const branches = (props.choice?.anyOf as Record<string, unknown>[]) ?? [];
     expect(branches.map((b) => b.pattern)).toEqual(["^a\\x00$", "^b\\x00$"]);
   });

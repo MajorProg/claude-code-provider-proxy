@@ -8,8 +8,8 @@
  */
 import { beforeAll, describe, expect, test } from "bun:test";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
-import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import type { ZaiWireConfig } from "../src/config.ts";
+import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { UpstreamError } from "../src/errors.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";

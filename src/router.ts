@@ -7,14 +7,14 @@
  */
 import { bedrockDisabledReason, isCredentialSet } from "./auth/bedrock-mode.ts";
 import {
+  assertSafeExternalOrigin,
+  awsRegionForPrefix,
   type CredentialPoolEntry,
+  externalProviderOrigin,
+  hostForRegion,
   type ProxyConfig,
   type RegionKey,
   type ZaiWireConfig,
-  assertSafeExternalOrigin,
-  awsRegionForPrefix,
-  externalProviderOrigin,
-  hostForRegion,
 } from "./config.ts";
 import { ModelNotFoundError, ProviderDisabledError, UnsupportedProviderError } from "./errors.ts";
 import { errorMessage } from "./logging/logger.ts";

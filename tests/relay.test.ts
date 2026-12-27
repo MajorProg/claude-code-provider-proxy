@@ -8,9 +8,6 @@ import { describe, expect, test } from "bun:test";
 import { BadRequestError, PayloadTooLargeError, UpstreamError } from "../src/errors.ts";
 import type { IRResponse } from "../src/ir/types.ts";
 import {
-  MAX_JSON_DEPTH,
-  MAX_TOOL_RESULT_CHARS,
-  PASSTHROUGH_RELAY_HEADERS,
   assertInboundLimits,
   assertUpstreamOk,
   coerceToolInput,
@@ -18,7 +15,10 @@ import {
   hasOwn,
   irToAnthropicResponse,
   isCustomTool,
+  MAX_JSON_DEPTH,
+  MAX_TOOL_RESULT_CHARS,
   normalizeImageSource,
+  PASSTHROUGH_RELAY_HEADERS,
   parseJsonObject,
   parseUpstreamJson,
   readBodyWithLimit,

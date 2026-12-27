@@ -7,12 +7,12 @@
  * handles Docker availability and Claude Code installation.
  */
 import {
-  type Platform,
   commandExists,
   currentPlatform,
   die,
   info,
   ok,
+  type Platform,
   runCapture,
   runInherit,
   warn,

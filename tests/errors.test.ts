@@ -6,12 +6,12 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
+  assertNever,
   BadRequestError,
   ConfigError,
   PayloadTooLargeError,
   ProxyError,
   UpstreamError,
-  assertNever,
 } from "../src/errors.ts";
 
 describe("ProxyError cause propagation", () => {

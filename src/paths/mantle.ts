@@ -17,19 +17,19 @@
  * correlation, and typed stream-error finish_reason classification.
  */
 import type { ZaiWireConfig } from "../config.ts";
-import { BadRequestError, UpstreamError, assertNever } from "../errors.ts";
+import { assertNever, BadRequestError, UpstreamError } from "../errors.ts";
 import { buildOpenAIHeaders, postJson } from "../http/upstream.ts";
 import type { IRContentBlock, IRResponse, IRStopReason } from "../ir/types.ts";
 import { logger } from "../logging/logger.ts";
 import { currentRequestContext } from "../logging/request-context.ts";
 import type { RouteTarget } from "../router.ts";
 import { openAiStreamToAnthropicSse } from "../stream/openai-sse.ts";
-import { type SchemaDialect, normalizeForIrPaths, normalizeToolSchema } from "./normalize.ts";
+import { normalizeForIrPaths, normalizeToolSchema, type SchemaDialect } from "./normalize.ts";
 import {
-  type JsonObject,
   assertUpstreamOk,
   coerceToolInput,
   irToAnthropicResponse,
+  type JsonObject,
   normalizeImageSource,
   parseUpstreamJson,
   sanitizeToolCallId,

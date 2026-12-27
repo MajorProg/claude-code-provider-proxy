@@ -6,7 +6,7 @@
  * (cooldown skip window, exponential growth, clear-on-success).
  */
 import { describe, expect, test } from "bun:test";
-import { SourceBackoff, jitteredInterval } from "../src/model/catalog.ts";
+import { jitteredInterval, SourceBackoff } from "../src/model/catalog.ts";
 
 describe("jitteredInterval (PC9 refresh jitter)", () => {
   test("stays within ±15% of the base for any random sample", () => {

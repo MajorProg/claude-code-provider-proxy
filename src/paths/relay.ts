@@ -8,7 +8,7 @@
  *   - the `!upstream.ok -> read body -> throw UpstreamError` block;
  *   - relaying selected upstream headers to the client.
  */
-import { BadRequestError, PayloadTooLargeError, UpstreamError } from "../errors.ts";
+import { assertNever, BadRequestError, PayloadTooLargeError, UpstreamError } from "../errors.ts";
 import type { IRResponse } from "../ir/types.ts";
 import type { RouteTarget } from "../router.ts";
 
@@ -574,6 +574,8 @@ export function irToAnthropicResponse(
               ? { type: "url", url: b.url }
               : { type: "base64", media_type: b.mediaType, data: b.data ?? "" },
         };
+      default:
+        return assertNever(b);
     }
   });
   const usage: Record<string, number> = {

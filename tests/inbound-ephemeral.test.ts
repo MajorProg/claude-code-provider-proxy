@@ -11,16 +11,16 @@
 import { describe, expect, test } from "bun:test";
 import { authenticateInbound } from "../src/auth/inbound.ts";
 import {
-  type ProxyConfig,
   generateEphemeralInboundKey,
   isEphemeralInboundKey,
+  type ProxyConfig,
   serializeConfig,
   validateConfig,
 } from "../src/config.ts";
 import { UnauthorizedError } from "../src/errors.ts";
 import { buildRegistrySnapshot } from "../src/http/registry-page.ts";
 import { Catalog } from "../src/model/catalog.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 const BASE = {
   server: { host: "127.0.0.1", port: 8787 },

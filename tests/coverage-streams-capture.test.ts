@@ -8,8 +8,8 @@ import { describe, expect, test } from "bun:test";
 import { type CaptureContext, captureTurn } from "../src/logging/capture.ts";
 import type { LogStore, TurnRecord } from "../src/logging/log-store.ts";
 import { AnthropicSseEmitter } from "../src/stream/anthropic-sse.ts";
-import { EventStreamDecoder, converseStreamToAnthropicSse } from "../src/stream/converse-events.ts";
-import { SseLineParser, openAiStreamToAnthropicSse } from "../src/stream/openai-sse.ts";
+import { converseStreamToAnthropicSse, EventStreamDecoder } from "../src/stream/converse-events.ts";
+import { openAiStreamToAnthropicSse, SseLineParser } from "../src/stream/openai-sse.ts";
 
 const enc = new TextEncoder();
 

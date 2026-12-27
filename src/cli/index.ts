@@ -36,19 +36,19 @@ import { networkInterfaces as osNetworkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
-import { type ProxyConfig, loadConfig } from "../config.ts";
-import { type NetworkInterfaceMap, deriveBindIp, verifyBindIp } from "./bind-ip.ts";
+import { loadConfig, type ProxyConfig } from "../config.ts";
+import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "./bind-ip.ts";
 import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
 import {
+  aliasMetaVarBase,
   CLAUDE_ALIASES,
   type ClaudeAlias,
   type ClaudeAliasMeta,
   type ClaudeAliasMetaMap,
   type ClaudeSettingsInput,
-  aliasMetaVarBase,
   writeClaudeSettings,
 } from "./claude.ts";
-import { type DepsHost, checkBun, checkDocker, ensureClaudeCode } from "./deps.ts";
+import { checkBun, checkDocker, type DepsHost, ensureClaudeCode } from "./deps.ts";
 import { getEnvValue, readEnvFile, setEnvValue } from "./env.ts";
 import {
   bold,

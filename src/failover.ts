@@ -44,7 +44,7 @@ import {
 } from "./logging/request-context.ts";
 import { type CanonicalId, formatCanonicalId } from "./model/canonical-id.ts";
 import type { Catalog, RegionTokenProvider } from "./model/catalog.ts";
-import { type RouteTarget, VIRTUAL_PROVIDER, route, routeCandidates } from "./router.ts";
+import { type RouteTarget, route, routeCandidates, VIRTUAL_PROVIDER } from "./router.ts";
 
 /** Statuses that advance to the next attempt (auth rejected / quota / rate limit). */
 const FAILOVER_STATUSES: readonly number[] = [401, 403, 429];
