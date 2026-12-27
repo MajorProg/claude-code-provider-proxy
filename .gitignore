@@ -28,3 +28,6 @@ logs.archive-*/
 .kiro/
 .ktools/
 .claude/settings.local.json
+
+# Agent worktrees (temporary)
+.claude/worktrees/

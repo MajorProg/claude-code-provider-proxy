@@ -399,15 +399,16 @@ async function runInference(
   // records the ORIGINAL `parsed`. Below the threshold (the default) this is
   // the same object — prompt-cache prefix untouched. Never applied to
   // count_tokens (a separate dispatcher that counts the real request).
-  const outboundBody = optimizeContext(parsed, config.tokenOptimization).body;
+  const optimizedBody = optimizeContext(parsed, config.tokenOptimization).body;
   // Record what the client ASKED for (may be a virtual tier id); the engine
   // records what actually SERVED — both land on the request-completed line.
   updateRequestContext({ requestedModel: formatCanonicalId(canonicalId) });
   // Rewrite Anthropic MCP-connector content blocks (`mcp_tool_use` /
   // `mcp_tool_result`) to standard `tool_use` / `tool_result` blocks that
-  // third-party Anthropic-compatible providers accept. Pure/copy-on-write:
-  // `parsed` (used by turn capture) is never mutated.
-  const mcpNormalized = normalizeMcpContentBlocks(parsed);
+  // third-party Anthropic-compatible providers accept. Runs after context
+  // pruning; pure/copy-on-write (`parsed`, used by turn capture, is never
+  // mutated).
+  const mcpNormalized = normalizeMcpContentBlocks(optimizedBody);
   if (mcpNormalized.changed) {
     logger.debug("normalized MCP content blocks for outbound request", {
       ...mcpNormalized.stats,
