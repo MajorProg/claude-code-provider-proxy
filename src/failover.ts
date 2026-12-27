@@ -16,8 +16,16 @@
  * errors, credential resolution. Client aborts rethrow immediately.
  *
  * Order: candidates in config order × their credential pools in config order
- * (next key before next model), always from the top — no cross-request
- * stickiness. Total attempts capped at config.maxFailoverAttempts.
+ * (next key before next model), always from the top — EXCEPT the two
+ * session-scoped reorderings (src/session-affinity.ts), which move ONE
+ * candidate to the front without ever shrinking the attempt set:
+ *  - session-sticky affinity: the candidate that last served this session
+ *    (per (sessionId, tier)) goes first, preserving its prompt-cache prefix;
+ *  - experiment arms: a deterministic hash of (tier, sessionId) over the
+ *    tier's configured candidate weights picks the first candidate.
+ * Sticky wins over the experiment arm (a served session naturally sticks to
+ * its arm). Both are inert without a session id. Total attempts capped at
+ * config.maxFailoverAttempts.
  *
  * Cross-request cooldown: a 429 response marks the offending (provider, key
  * label) pair degraded for COOLDOWN_MS. Subsequent requests skip degraded
@@ -31,6 +39,7 @@ import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { CredentialPoolEntry, ProxyConfig } from "./config.ts";
 import {
   BadRequestError,
+  PayloadTooLargeError,
   ProviderCooldownError,
   ProviderDisabledError,
   UpstreamError,
@@ -45,6 +54,7 @@ import {
 import { type CanonicalId, formatCanonicalId } from "./model/canonical-id.ts";
 import type { Catalog, RegionTokenProvider } from "./model/catalog.ts";
 import { type RouteTarget, route, routeCandidates, VIRTUAL_PROVIDER } from "./router.ts";
+import { type SessionAffinityStore, selectExperimentArm } from "./session-affinity.ts";
 
 /** Statuses that advance to the next attempt (auth rejected / quota / rate limit). */
 const FAILOVER_STATUSES: readonly number[] = [401, 403, 429];
@@ -69,6 +79,28 @@ export const COOLDOWN_JITTER_MS = 45 * 1000;
 const MAX_COOLDOWN_MS = 60 * 60 * 1000;
 /** Safety margin past a parsed reset time (clock skew, second-granularity). */
 const RESET_MARGIN_MS = 60 * 1000;
+
+/** Safety margin on the byte-based input estimate (tokenizer variance). */
+export const CONTEXT_TOKEN_ESTIMATE_MARGIN = 1.1;
+
+/**
+ * Cheap, deliberately conservative input-size estimate for the context-window
+ * guard: `ceil(bytes / 4)` scaled by a 10% safety margin. Bytes are the raw
+ * inbound JSON body length (already measured at the trust boundary).
+ *
+ * Limits (documented, accepted): this counts JSON scaffolding, tool schemas
+ * and base64 image payloads as if they were text, so it OVERestimates for
+ * image-heavy requests and can skip a candidate that would actually have
+ * fit; it also ignores the model's output reservation (many providers count
+ * input + output against the window — the 10% margin only partially
+ * covers that). Set rule `tokens` with headroom. The guard only ever
+ * reorders/skips toward larger-window candidates — and answers a clean 413
+ * when nothing fits — instead of burning a billed generation that the
+ * upstream would reject as too long.
+ */
+export function estimateInputTokensFromBytes(byteLength: number): number {
+  return Math.ceil((byteLength / 4) * CONTEXT_TOKEN_ESTIMATE_MARGIN);
+}
 
 /**
  * Parse a provider quota-reset timestamp from a 429 body, as epoch ms.
@@ -492,12 +524,58 @@ interface Attempt {
   readonly sourceId: string;
 }
 
+/** Options for {@link buildAttempts} beyond the plan essentials. */
+interface BuildAttemptsOptions {
+  readonly cooldownStore?: CredentialCooldownStore | undefined;
+  /** Claude Code session id (header), when present — enables sticky/arms. */
+  readonly sessionId?: string | undefined;
+  /** Cross-request (sessionId, tier) → served candidate store. */
+  readonly sessionAffinityStore?: SessionAffinityStore | undefined;
+  /** Estimated input tokens for the context-window guard, when computed. */
+  readonly estimatedInputTokens?: number | undefined;
+}
+
+/**
+ * The candidate a session should try FIRST, or undefined for plain config
+ * order. Sticky pin wins (when stickySessions is on, a store is wired, the
+ * pin is still a configured candidate AND still available this request);
+ * otherwise the experiment arm for (tier, sessionId), when one is configured
+ * and available. Both only reorder — the remaining candidates follow in
+ * config order, so an unavailable/cooled preferred candidate costs nothing.
+ */
+function preferredVirtualCandidate(
+  config: ProxyConfig,
+  tier: string,
+  candidates: readonly string[],
+  available: readonly string[],
+  sessionId: string,
+  store: SessionAffinityStore | undefined,
+): string | undefined {
+  if (config.stickySessions !== false && store !== undefined) {
+    const pin = store.get(sessionId, tier);
+    if (pin !== undefined && candidates.includes(pin) && available.includes(pin)) return pin;
+  }
+  const weights = config.experiments?.[tier];
+  if (weights !== undefined) {
+    const arm = selectExperimentArm(tier, sessionId, candidates, weights);
+    if (arm !== undefined && available.includes(arm)) return arm;
+  }
+  return undefined;
+}
+
 /**
  * Build the attempt plan: virtual ids expand to their ordered candidates;
  * any other id is a single candidate (existing single-id behavior). Each
  * candidate contributes its pool entries in order; pool-less targets
  * (bedrock) contribute one slot — credential resolution stays with the
  * caller's exec via the entry (undefined = mint/handle externally).
+ *
+ * Before pool expansion, two candidate-level adjustments run:
+ *  - context-window guard: a candidate whose configured window (route
+ *    target `contextWindowTokens`) is smaller than the estimated request
+ *    size is skipped (recorded in `contextSkipped`);
+ *  - session ordering: the sticky pin / experiment arm candidate (virtual
+ *    tiers + session id only) is moved to the front.
  *
  * Entries currently in cooldown are skipped; if ALL entries for a target are
  * degraded the target itself is skipped (produces a log warning and records
@@ -509,30 +587,81 @@ function buildAttempts(
   catalog: Catalog,
   id: CanonicalId,
   maxAttempts: number,
-  cooldownStore?: CredentialCooldownStore | undefined,
-): { attempts: Attempt[]; cooledProviders: Set<string> } {
+  opts: BuildAttemptsOptions = {},
+): {
+  attempts: Attempt[];
+  cooledProviders: Set<string>;
+  /** Candidates skipped by the context-window guard (source ids). */
+  contextSkipped: readonly string[];
+  /** Routed candidate count BEFORE the context guard (413 detection). */
+  routedCount: number;
+} {
+  const { cooldownStore } = opts;
   const tierEntries =
     id.provider === VIRTUAL_PROVIDER ? (config.virtualModels?.[id.nativeModelId] ?? []) : null;
   // Per-candidate REAL canonical id (tier entry string, or the request's own
   // id) — logged and recorded as the served model so operators always see what
   // actually answered, never the virtual alias. routeCandidates returns
   // entry-aligned sources for the candidates that routed.
-  let targets: readonly RouteTarget[];
-  let sourceIds: readonly string[];
+  let pairs: { target: RouteTarget; sourceId: string }[];
   if (tierEntries !== null) {
     const expansion = routeCandidates(config, catalog, tierEntries);
-    targets = expansion.targets;
-    sourceIds = expansion.sources;
+    pairs = expansion.targets.map((target, i) => ({
+      target,
+      sourceId: expansion.sources[i] ?? formatCanonicalId(id),
+    }));
   } else {
-    targets = [route(config, catalog, id)];
-    sourceIds = [formatCanonicalId(id)];
+    pairs = [{ target: route(config, catalog, id), sourceId: formatCanonicalId(id) }];
+  }
+  const routedCount = pairs.length;
+
+  // Context-window guard: skip candidates whose configured window cannot
+  // hold the estimated request. Only when an estimate was supplied (the
+  // messages path); count_tokens and direct engine callers without one keep
+  // the classic behavior.
+  const contextSkipped: string[] = [];
+  if (opts.estimatedInputTokens !== undefined) {
+    const estimate = opts.estimatedInputTokens;
+    pairs = pairs.filter(({ target, sourceId }) => {
+      const window = target.contextWindowTokens;
+      if (window !== undefined && estimate > window) {
+        contextSkipped.push(sourceId);
+        logger.warn("skipping candidate: estimated input exceeds its context window", {
+          provider: target.provider,
+          model: sourceId,
+          estimatedTokens: estimate,
+          contextWindowTokens: window,
+        });
+        return false;
+      }
+      return true;
+    });
+  }
+
+  // Session ordering (virtual tiers with a session id only): sticky pin
+  // first, else the experiment arm first. Pure reorder — every remaining
+  // candidate stays in config order behind it.
+  if (tierEntries !== null && opts.sessionId !== undefined && pairs.length > 1) {
+    const preferred = preferredVirtualCandidate(
+      config,
+      id.nativeModelId,
+      tierEntries,
+      pairs.map((p) => p.sourceId),
+      opts.sessionId,
+      opts.sessionAffinityStore,
+    );
+    if (preferred !== undefined) {
+      const idx = pairs.findIndex((p) => p.sourceId === preferred);
+      if (idx > 0) {
+        const [first] = pairs.splice(idx, 1);
+        if (first !== undefined) pairs.unshift(first);
+      }
+    }
   }
 
   const attempts: Attempt[] = [];
   const cooledProviders = new Set<string>();
-  for (let t = 0; t < targets.length; t++) {
-    const target = targets[t] as RouteTarget;
-    const sourceId = sourceIds[t] ?? formatCanonicalId(id);
+  for (const { target, sourceId } of pairs) {
     if (target.credentials && target.credentials.length > 0) {
       let skipped = 0;
       for (const entry of target.credentials) {
@@ -546,7 +675,12 @@ function buildAttempts(
         }
         attempts.push({ target, entry, sourceId });
         if (attempts.length >= maxAttempts)
-          return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
+          return {
+            attempts: attempts.slice(0, maxAttempts),
+            cooledProviders,
+            contextSkipped,
+            routedCount,
+          };
       }
       if (skipped > 0 && skipped === target.credentials.length) {
         cooledProviders.add(target.provider);
@@ -558,10 +692,15 @@ function buildAttempts(
     } else {
       attempts.push({ target, entry: undefined, sourceId });
       if (attempts.length >= maxAttempts)
-        return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
+        return {
+          attempts: attempts.slice(0, maxAttempts),
+          cooledProviders,
+          contextSkipped,
+          routedCount,
+        };
     }
   }
-  return { attempts: attempts.slice(0, maxAttempts), cooledProviders };
+  return { attempts: attempts.slice(0, maxAttempts), cooledProviders, contextSkipped, routedCount };
 }
 
 /**
@@ -586,15 +725,33 @@ export async function executeWithFailover(opts: {
   countTokensOnly?: boolean | undefined;
   /** Cross-request cooldown store; when present, 429s mark keys degraded. */
   cooldownStore?: CredentialCooldownStore | undefined;
+  /**
+   * Claude Code session id (`x-claude-code-session-id`), when present.
+   * Virtual tiers only: enables the sticky pin / experiment arm ordering.
+   * Absent ⇒ configured order, byte-identical to the pre-affinity engine.
+   */
+  sessionId?: string | undefined;
+  /** Session affinity store; required for sticky pinning to take effect. */
+  sessionAffinityStore?: SessionAffinityStore | undefined;
+  /**
+   * Estimated input tokens (see {@link estimateInputTokensFromBytes}) for
+   * the context-window guard. Absent ⇒ no candidate is context-skipped.
+   */
+  estimatedInputTokens?: number | undefined;
 }): Promise<FailoverOutcome> {
   const { config, catalog, canonicalId, signal, exec, cooldownStore } = opts;
-  let { attempts, cooledProviders } = buildAttempts(
-    config,
-    catalog,
-    canonicalId,
-    config.maxFailoverAttempts,
-    cooldownStore,
-  );
+  const sessionId = opts.sessionId;
+  const sessionAffinityStore = opts.sessionAffinityStore;
+  const stickyEnabled = config.stickySessions !== false;
+  const plan = buildAttempts(config, catalog, canonicalId, config.maxFailoverAttempts, {
+    ...(cooldownStore !== undefined ? { cooldownStore } : {}),
+    ...(sessionId !== undefined ? { sessionId } : {}),
+    ...(sessionAffinityStore !== undefined ? { sessionAffinityStore } : {}),
+    ...(opts.estimatedInputTokens !== undefined
+      ? { estimatedInputTokens: opts.estimatedInputTokens }
+      : {}),
+  });
+  let { attempts, cooledProviders } = plan;
   if (opts.countTokensOnly) {
     attempts = attempts.filter(
       (a) => a.target.translationPath === "passthrough" && a.target.countTokensPath !== undefined,
@@ -606,6 +763,18 @@ export async function executeWithFailover(opts: {
     // an empty plan means a fully-unavailable virtual tier.
     if (opts.countTokensOnly) {
       throw new BadRequestError("count_tokens is not supported for this backend/model");
+    }
+    // Every routed candidate was skipped by the context-window guard: the
+    // request itself is too large for ALL of them — a clean 413 naming the
+    // estimate, never a 500 (or a billed generation the upstream rejects).
+    if (
+      plan.routedCount > 0 &&
+      plan.contextSkipped.length >= plan.routedCount &&
+      opts.estimatedInputTokens !== undefined
+    ) {
+      throw new PayloadTooLargeError(
+        `Estimated input size (~${opts.estimatedInputTokens} tokens) exceeds the configured context window of every candidate (${plan.contextSkipped.join(", ")})`,
+      );
     }
     // An empty plan caused by cooldowns is a RATE LIMIT, not a missing
     // provider: every usable key of every routable candidate is benched and
@@ -663,6 +832,18 @@ export async function executeWithFailover(opts: {
         ...(keyLabel !== undefined ? { keyLabel } : {}),
         attempts: i + 1,
       });
+      // Record the sticky pin on SUCCESS only (virtual tiers + session):
+      // the next request of this session orders this candidate first.
+      // count_tokens never records — it serves no generation to stick to.
+      if (
+        stickyEnabled &&
+        !opts.countTokensOnly &&
+        sessionId !== undefined &&
+        sessionAffinityStore !== undefined &&
+        canonicalId.provider === VIRTUAL_PROVIDER
+      ) {
+        sessionAffinityStore.record(sessionId, canonicalId.nativeModelId, sourceId);
+      }
       return {
         response,
         target,

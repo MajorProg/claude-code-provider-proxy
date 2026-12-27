@@ -160,6 +160,36 @@ function validateZaiWire(raw: unknown, path: string): ZaiWireConfig {
 }
 
 /**
+ * Validate the optional per-provider `contextWindows` rules. Structural:
+ * every entry must be an object with a non-empty RegExp pattern that compiles
+ * and a positive-integer `tokens` — a typo fails fast (like zaiWire regexes)
+ * rather than silently never matching.
+ */
+function validateContextWindows(raw: unknown, path: string): readonly ContextWindowRule[] {
+  if (raw === undefined) return [];
+  assert(Array.isArray(raw), `${path} must be an array of {pattern, tokens} objects`);
+  const out: ContextWindowRule[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const entry: unknown = raw[i];
+    assert(isRecord(entry), `${path}[${i}] must be an object`);
+    const pattern = assertNonEmptyString(entry.pattern, `${path}[${i}].pattern`);
+    try {
+      new RegExp(pattern);
+    } catch (err) {
+      throw new ConfigError(`${path}[${i}].pattern "${pattern}" is not a valid RegExp`, {
+        cause: err,
+      });
+    }
+    assert(
+      typeof entry.tokens === "number" && Number.isInteger(entry.tokens) && entry.tokens > 0,
+      `${path}[${i}].tokens must be a positive integer`,
+    );
+    out.push({ pattern, tokens: entry.tokens });
+  }
+  return out;
+}
+
+/**
  * Regional endpoint configuration for multi-region external providers.
  * When present, the provider supports routing via region codes in the canonical ID
  * (e.g., "alibaba.anthropic.ap-southeast-1.qwen3-max"). Each region has its own
@@ -226,6 +256,18 @@ export interface ExternalProviderRegion {
  *
  * Multi-region providers set a `regions` map with per-region configuration.
  */
+/**
+ * One context-window rule for the routing-time context guard (external
+ * providers only): a model whose id matches `pattern` (JS RegExp syntax,
+ * matched as written) is skipped for a request whose estimated input size
+ * exceeds `tokens`. See `estimateInputTokensFromBytes` in src/failover.ts
+ * for the (heuristic, deliberately conservative) size estimate.
+ */
+export interface ContextWindowRule {
+  readonly pattern: string;
+  readonly tokens: number;
+}
+
 export interface ExternalProviderConfig {
   readonly type: "anthropic" | "openai";
   /**
@@ -317,6 +359,14 @@ export interface ExternalProviderConfig {
    * specifics live in config, never in source.
    */
   readonly zaiWire?: ZaiWireConfig;
+  /**
+   * Context-window guard rules (routing-time): a candidate whose model id
+   * matches a rule's RegExp pattern is skipped when the request's estimated
+   * input tokens exceed the rule's `tokens` (the smallest matching rule
+   * wins). External providers only — Bedrock candidates are never skipped
+   * this way. Absent = no guard (every candidate is tried, as before).
+   */
+  readonly contextWindows?: readonly ContextWindowRule[];
   /**
    * Discovery endpoint (an OpenAI-style `/models` URL). Model IDs are fetched
    * from here at runtime — NO model ids are ever hardcoded in source or config
@@ -643,6 +693,23 @@ export interface ProxyConfig {
    * shrinks a tier.
    */
   readonly virtualModels?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Session-sticky candidate affinity for virtual tiers (default TRUE):
+   * a session's last successfully served candidate is ordered first on the
+   * next request (prompt-cache prefix preservation), with full failover
+   * behind it. Only `false` serializes — absent means true, so existing
+   * configs round-trip byte-identical. No session header ⇒ inert.
+   */
+  readonly stickySessions: boolean;
+  /**
+   * A/B experiment weights per virtual tier: tier name → candidate canonical
+   * id → positive integer weight (0 = never armed). A session's arm is
+   * picked by a stable hash of (tier, sessionId) and ordered first; see
+   * src/session-affinity.ts. Optional; unknown tiers/candidates and invalid
+   * weights are dropped at load with a warning (structural type errors in
+   * the block still fail fast).
+   */
+  readonly experiments?: Readonly<Record<string, Readonly<Record<string, number>>>>;
   /**
    * Total upstream attempts (candidates × pool keys) per request before the
    * last error is relayed. Always present (default {@link DEFAULT_FAILOVER_ATTEMPTS}).
@@ -1163,6 +1230,10 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
 
   const zaiWire =
     raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
+  const contextWindows =
+    raw.contextWindows === undefined
+      ? undefined
+      : validateContextWindows(raw.contextWindows, `${where}.contextWindows`);
 
   return {
     type: ptype as "anthropic" | "openai",
@@ -1180,6 +1251,7 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
     ...(raw.accountScoped === true ? { accountScoped: true } : {}),
     ...(zaiWire !== undefined ? { zaiWire } : {}),
+    ...(contextWindows !== undefined && contextWindows.length > 0 ? { contextWindows } : {}),
     modelsUrl,
     ...(regions !== undefined ? { regions } : {}),
     ...(inactiveReason !== undefined ? { inactiveReason } : {}),
@@ -1284,6 +1356,44 @@ function validateVirtualModels(
 }
 
 /**
+ * Validate the optional `experiments` block (tier name → candidate canonical
+ * id → weight). STRUCTURAL type errors fail fast (non-object block/weights,
+ * non-number weight). SEMANTIC problems degrade with a load warning (see
+ * {@link droppedExperimentWarnings}): an unknown tier, a candidate that is
+ * not one of the tier's configured ids, a negative/non-integer weight, or a
+ * tier with no positive weight is dropped — the rest of the block (and the
+ * boot) proceeds. Zero weights are kept (they serialize round-trip) but
+ * never arm a session.
+ */
+function validateExperiments(
+  raw: unknown,
+  virtualModels: Readonly<Record<string, readonly string[]>> | undefined,
+): Readonly<Record<string, Readonly<Record<string, number>>>> | undefined {
+  if (raw === undefined) return undefined;
+  assert(isRecord(raw), "config.experiments must be an object");
+  const out: Record<string, Record<string, number>> = {};
+  for (const [tier, weightsRaw] of Object.entries(raw)) {
+    assert(isRecord(weightsRaw), `config.experiments["${tier}"] must be an object`);
+    const candidates = virtualModels?.[tier];
+    if (candidates === undefined) continue; // unknown tier — dropped (warned at load)
+    const kept: Record<string, number> = {};
+    let hasPositive = false;
+    for (const [candidate, weight] of Object.entries(weightsRaw)) {
+      assert(
+        typeof weight === "number",
+        `config.experiments["${tier}"]["${candidate}"] must be a number`,
+      );
+      if (!candidates.includes(candidate)) continue; // unknown candidate — dropped
+      if (!Number.isInteger(weight) || weight < 0) continue; // invalid weight — dropped
+      kept[candidate] = weight;
+      if (weight > 0) hasPositive = true;
+    }
+    if (hasPositive) out[tier] = kept;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
  * Validate `maxFailoverAttempts`: absent → default; otherwise a positive
  * integer (bounded to 16 so a typo can't turn one request into an unbounded
  * retry storm).
@@ -1340,6 +1450,12 @@ export function validateConfig(raw: unknown): ProxyConfig {
       : validateBedrockProvider(raw.providers.bedrock);
   const external = validateExternalProviders(raw.providers);
   const virtualModels = validateVirtualModels(raw.virtualModels);
+  const experiments = validateExperiments(raw.experiments, virtualModels);
+
+  assert(
+    raw.stickySessions === undefined || typeof raw.stickySessions === "boolean",
+    "config.stickySessions must be a boolean",
+  );
 
   const config: ProxyConfig = {
     server,
@@ -1355,7 +1471,10 @@ export function validateConfig(raw: unknown): ProxyConfig {
     limits: validateLimits(raw.limits),
     maxFailoverAttempts: validateMaxFailoverAttempts(raw.maxFailoverAttempts),
     servingChangePing: raw.servingChangePing === true,
+    // Sticky affinity defaults ON; only an explicit `false` disables it.
+    stickySessions: raw.stickySessions !== false,
     ...(virtualModels !== undefined ? { virtualModels } : {}),
+    ...(experiments !== undefined ? { experiments } : {}),
   };
   return Object.freeze(config);
 }
@@ -1437,7 +1556,9 @@ async function configFromText(
   // degrades rather than fails on misplaced info.
   const misplaced = misplacedProviderFieldWarnings(validated);
   for (const w of misplaced) console.warn(`config: ${w}`);
-  const warnings = [...(missing.size > 0 ? [...missing].sort() : []), ...misplaced];
+  const expWarnings = droppedExperimentWarnings(parsed, validated);
+  for (const w of expWarnings) console.warn(`config: ${w}`);
+  const warnings = [...(missing.size > 0 ? [...missing].sort() : []), ...misplaced, ...expWarnings];
   if (missing.size > 0) {
     const names = [...missing].sort().join(", ");
     console.warn(`config: unset env var(s) resolved empty: ${names}`);
@@ -1506,6 +1627,37 @@ function warnDroppedVirtualEntries(parsed: unknown, validated: ProxyConfig): voi
       }
     }
   }
+}
+
+/**
+ * Load warnings for `experiments` entries dropped by validation (unknown
+ * tier, unknown/invalid candidate entry, tier with no positive weight) —
+ * mirrors {@link warnDroppedVirtualEntries}, but also lands in `loadWarnings`
+ * so it surfaces in /status.json, /api/config/status, and doctor.
+ */
+function droppedExperimentWarnings(parsed: unknown, validated: ProxyConfig): string[] {
+  if (!isRecord(parsed) || !isRecord(parsed.experiments)) return [];
+  const warnings: string[] = [];
+  for (const [tier, weightsRaw] of Object.entries(parsed.experiments)) {
+    if (!isRecord(weightsRaw)) continue; // structural — validateConfig already threw
+    if (validated.virtualModels?.[tier] === undefined) {
+      warnings.push(`experiments["${tier}"] dropped — unknown virtual tier`);
+      continue;
+    }
+    const kept = validated.experiments?.[tier];
+    if (kept === undefined) {
+      warnings.push(`experiments["${tier}"] dropped — no valid positive weights`);
+      continue;
+    }
+    for (const candidate of Object.keys(weightsRaw)) {
+      if (!(candidate in kept)) {
+        warnings.push(
+          `experiments["${tier}"] dropped entry "${candidate}" — not a tier candidate or invalid weight`,
+        );
+      }
+    }
+  }
+  return warnings;
 }
 
 /**
@@ -1770,6 +1922,8 @@ export function serializeConfig(
       ...(p.accountScoped ? { accountScoped: true } : {}),
       // zaiWire regex sources round-trip verbatim (model research, not a secret).
       ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
+      // Context-window guard rules round-trip verbatim (operator data, not secrets).
+      ...(p.contextWindows ? { contextWindows: p.contextWindows } : {}),
       ...(p.modelsUrl !== "" || p.regions === undefined ? { modelsUrl: embed(p.modelsUrl) } : {}),
       ...(regions ? { regions } : {}),
     };
@@ -1795,6 +1949,11 @@ export function serializeConfig(
     // Tier lists round-trip verbatim (model ids are not secrets; availability
     // filtering happens at routing time, never at serialization).
     ...(config.virtualModels ? { virtualModels: config.virtualModels } : {}),
+    // Sticky affinity defaults ON: only an explicit `false` is written, so an
+    // unchanged config round-trips byte-identical.
+    ...(config.stickySessions === false ? { stickySessions: false } : {}),
+    // Experiment weights round-trip verbatim (operator routing data, not secrets).
+    ...(config.experiments ? { experiments: config.experiments } : {}),
     logging: {
       enabled: config.logging.enabled,
       dir: config.logging.dir,

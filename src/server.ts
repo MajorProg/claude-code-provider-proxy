@@ -41,7 +41,12 @@ import {
   UnauthorizedError,
   UpstreamError,
 } from "./errors.ts";
-import { CredentialCooldownStore, executeWithFailover, isClientDisconnect } from "./failover.ts";
+import {
+  CredentialCooldownStore,
+  estimateInputTokensFromBytes,
+  executeWithFailover,
+  isClientDisconnect,
+} from "./failover.ts";
 import { renderChatPageHtml } from "./http/chat-page.ts";
 import { renderConfigPageHtml } from "./http/config-page.ts";
 import { renderLogViewerHtml } from "./http/log-viewer-page.ts";
@@ -78,6 +83,7 @@ import {
   readBodyWithLimit,
 } from "./paths/relay.ts";
 import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
+import { SessionAffinityStore } from "./session-affinity.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
 
@@ -382,6 +388,9 @@ async function runInference(
   inboundHeaders: { get(name: string): string | null },
   signal?: AbortSignal,
   cooldownStore?: CredentialCooldownStore,
+  sessionAffinityStore?: SessionAffinityStore,
+  sessionId?: string,
+  estimatedInputTokens?: number,
 ): Promise<{
   response: Response;
   canonicalId: ReturnType<typeof parseCanonicalId>;
@@ -401,6 +410,9 @@ async function runInference(
     canonicalId,
     ...(signal ? { signal } : {}),
     ...(cooldownStore ? { cooldownStore } : {}),
+    ...(sessionAffinityStore ? { sessionAffinityStore } : {}),
+    ...(sessionId ? { sessionId } : {}),
+    ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
     exec: async ({ target, entry }) => {
       logger.debug("routing decision", {
         provider: target.provider,
@@ -449,6 +461,7 @@ async function dispatchMessages(
   store: LogStore,
   req: Request,
   cooldownStore?: CredentialCooldownStore,
+  sessionAffinityStore?: SessionAffinityStore,
 ): Promise<Response> {
   authenticateInbound(req.headers, config.inboundAuth.keys);
   const requestedAt = new Date().toISOString();
@@ -460,6 +473,10 @@ async function dispatchMessages(
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
+  // Session-sticky affinity + experiment arms key off the Claude Code session
+  // header — only when present (absent/blank ⇒ configured order, as before).
+  const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
+  const sessionId = sessionHeader ? sessionHeader : undefined;
   const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
     config,
     catalog,
@@ -468,6 +485,9 @@ async function dispatchMessages(
     req.headers,
     req.signal,
     cooldownStore,
+    sessionAffinityStore,
+    sessionId,
+    estimateInputTokensFromBytes(bytes),
   );
 
   // Best-effort capture (no-op when logging disabled). Never blocks/alters
@@ -490,7 +510,7 @@ async function dispatchMessages(
     store,
     response,
     {
-      sessionId: req.headers.get("x-claude-code-session-id") ?? `anon-${crypto.randomUUID()}`,
+      sessionId: sessionId ?? `anon-${crypto.randomUUID()}`,
       canonicalModel: formatCanonicalId(canonicalId),
       invocationModel: target.invocationId,
       backend: target.backend,
@@ -527,6 +547,7 @@ async function dispatchChat(
   store: LogStore,
   req: Request,
   cooldownStore?: CredentialCooldownStore,
+  sessionAffinityStore?: SessionAffinityStore,
 ): Promise<Response> {
   if (!config.chatPage.enabled) {
     return Response.json({ error: "chat page disabled" }, { status: 404 });
@@ -551,6 +572,8 @@ async function dispatchChat(
     stream: raw.stream === true,
   };
   const noHeaders = { get: () => null };
+  // No session header on the chat page ⇒ no sticky/arm ordering; the
+  // context-window guard still applies, estimated from the built body.
   const { response, canonicalId, target, keyLabel, servedModel } = await runInference(
     config,
     catalog,
@@ -559,6 +582,9 @@ async function dispatchChat(
     noHeaders,
     req.signal,
     cooldownStore,
+    sessionAffinityStore,
+    undefined,
+    estimateInputTokensFromBytes(new TextEncoder().encode(JSON.stringify(body)).length),
   );
 
   return maybeCaptureTurn(
@@ -754,6 +780,8 @@ export interface Runtime {
   logStore: LogStore;
   /** Cross-request 429 cooldown store — persists across hot-reloads (shared reference). */
   cooldownStore: CredentialCooldownStore;
+  /** Session-sticky affinity store — persists across hot-reloads (shared reference). */
+  sessionAffinityStore: SessionAffinityStore;
 }
 
 /**
@@ -766,6 +794,7 @@ export interface Runtime {
 export async function buildRuntime(
   config: ProxyConfig,
   existingCooldownStore?: CredentialCooldownStore,
+  existingSessionAffinityStore?: SessionAffinityStore,
 ): Promise<Runtime> {
   const mode = resolveBedrockMode(config.providers.bedrock?.credential);
   if (!mode.enabled) {
@@ -794,12 +823,17 @@ export async function buildRuntime(
     new CredentialCooldownStore({
       statePath: `${config.logging.dir.replace(/\/+$/, "")}/cooldown-state.json`,
     });
+  // Reuse an existing affinity store across hot-reloads (like the cooldown
+  // store): pins are (sessionId, tier)-keyed and simply expire on their TTL
+  // when a reload changes the tiers. In-memory only, by design.
+  const sessionAffinityStore = existingSessionAffinityStore ?? new SessionAffinityStore();
   return {
     config,
     tokenProvider: mode.enabled ? mode.tokenProvider : null,
     catalogManager,
     logStore,
     cooldownStore,
+    sessionAffinityStore,
   };
 }
 
@@ -830,6 +864,8 @@ interface RouteContext {
   logStore: LogStore;
   /** Cross-request 429 cooldown store (shared runtime reference). */
   cooldownStore: CredentialCooldownStore;
+  /** Session-sticky affinity store (shared runtime reference). */
+  sessionAffinityStore: SessionAffinityStore;
   reloadRuntime: (rawConfig: unknown) => Promise<ReloadOutcome | undefined>;
   /** Path segments captured after a route's prefix (already decodeURIComponent'd). */
   params: string[];
@@ -1120,6 +1156,7 @@ function handleMessages({
   tokenProvider,
   logStore,
   cooldownStore,
+  sessionAffinityStore,
   req,
 }: RouteContext) {
   return dispatchMessages(
@@ -1129,6 +1166,7 @@ function handleMessages({
     logStore,
     req,
     cooldownStore,
+    sessionAffinityStore,
   );
 }
 
@@ -1148,6 +1186,7 @@ function handleChatDispatch({
   tokenProvider,
   logStore,
   cooldownStore,
+  sessionAffinityStore,
   req,
 }: RouteContext) {
   return dispatchChat(
@@ -1157,6 +1196,7 @@ function handleChatDispatch({
     logStore,
     req,
     cooldownStore,
+    sessionAffinityStore,
   );
 }
 
@@ -1619,6 +1659,7 @@ export function createFetchHandler(
           catalogManager: runtime.catalogManager,
           logStore: runtime.logStore,
           cooldownStore: runtime.cooldownStore,
+          sessionAffinityStore: runtime.sessionAffinityStore,
           reloadRuntime,
           params: matched.params,
         };
@@ -1728,7 +1769,11 @@ async function main(): Promise<void> {
       // The cooldown store is carried over so in-flight 429 cooldowns survive
       // a config reload (it is (provider, label)-keyed — still meaningful when
       // pools change; stale entries simply expire on their own TTL).
-      const newRuntime = await buildRuntime(next, runtime.cooldownStore);
+      const newRuntime = await buildRuntime(
+        next,
+        runtime.cooldownStore,
+        runtime.sessionAffinityStore,
+      );
       const previous = runtime;
       try {
         await saveConfig(CONFIG_PATH, next);
