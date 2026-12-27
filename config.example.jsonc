@@ -89,6 +89,16 @@
       // WHOLE pool at once instead of cascading one 429 per key. Leave this
       // OFF for pools that span multiple accounts.
       "accountScoped": false,
+      // Optional context-window guard (external providers only): a model
+      // matching a rule's RegExp pattern is SKIPPED for a request whose
+      // estimated input size exceeds `tokens`. The estimate is a cheap
+      // heuristic — ceil(inbound JSON bytes / 4) × 1.1 — so it overcounts
+      // JSON scaffolding/tool schemas/base64 images and ignores the output
+      // reservation; set `tokens` with headroom. When no candidate fits,
+      // the proxy answers 413 naming the estimate. Absent = no guard.
+      // "contextWindows": [
+      //   { "pattern": "^glm-5\\.3-flash", "tokens": 128000 }
+      // ],
       "auth": "bearer",
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
@@ -311,6 +321,29 @@
   // (pool keys of candidate 1 + candidates 2..n), or later keys/candidates
   // are never tried.
   "maxFailoverAttempts": 8,
+
+  // Session-sticky candidate affinity (default TRUE — omit to enable):
+  // a session's last successfully served tier candidate is tried FIRST on
+  // its next request (in-memory LRU, 1000 pins, 60 min TTL), with the full
+  // candidate/key failover behind it. This preserves the upstream
+  // prompt-cache prefix across a session — a mid-session provider switch
+  // forces a full conversation re-ingest. Set false to always walk from the
+  // primary candidate. Inert without an x-claude-code-session-id header.
+  "stickySessions": true,
+
+  // Optional A/B experiment weights per tier: tier -> candidate canonical id
+  // -> positive integer weight (0 = never armed). A session's arm is picked
+  // deterministically by hashing (tier, sessionId) over the total weight and
+  // ordered first; failover still spans every candidate behind the arm, and
+  // with stickySessions on the session then sticks to its arm's candidate.
+  // Unknown tiers/candidates and invalid weights are dropped at load with a
+  // warning. Example (currently commented out):
+  // "experiments": {
+  //   "sonnet-like": {
+  //     "deepseek.anthropic.global.deepseek-flash": 1,
+  //     "meta.anthropic.global.muse-ember-1.1": 1
+  //   }
+  // },
 
   // Audible terminal alert when the serving ACCOUNT changes (failover to the
   // next key, cooldown expiry reinstating a key, a tier shifting providers):

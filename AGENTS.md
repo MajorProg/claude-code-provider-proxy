@@ -285,7 +285,7 @@ when wiring or debugging a provider.
   sized to cover the shipped 5-key zai pool plus the remaining tier
   candidates; keep it >= the largest tier plan or later keys/candidates are
   never tried),
-  always primary first — except
+  primary first — except a session's preferred candidate (below) and
   keys in the cross-request 429 cooldown (`CredentialCooldownStore` — TTL is
   the quota-reset time parsed from the 429 body when present (z.ai 1308/1310/
   1316-1321 "limit will reset at", clamped to 1h), else 5 min ±45s per-key
@@ -315,6 +315,23 @@ when wiring or debugging a provider.
   `<logging.dir>/cooldown-state.json` (labels + epoch ms only, atomic
   tmp+rename write, loaded at boot; absent/corrupt => warn + fresh — never
   a boot dependency; inside the Docker-mounted ./logs volume).
+  **Session-sticky affinity** (`stickySessions`, default true — only `false`
+  serializes): a bounded in-memory LRU+TTL store (`SessionAffinityStore`,
+  1000 pins, 60 min TTL, survives hot-reloads) pins `(sessionId, tier)` →
+  last successfully served candidate (from the `x-claude-code-session-id`
+  header; absent ⇒ inert) and orders it first next request — a provider
+  switch loses the prompt-cache prefix, so pinning preserves it. Recorded
+  on success only; pure reorder, full failover behind it (count_tokens
+  never records). **Experiment arms** (`experiments`: tier → candidate →
+  positive weight): the arm for `(tier, sessionId)` is a deterministic
+  FNV-1a bucket over the tier's weights, ordered first; sticky then pins
+  the session to its arm naturally. Unknown tiers/candidates/invalid
+  weights drop at load with a warning (structural type errors fail fast).
+  **Context-window guard**: a provider may set `contextWindows`
+  (`[{pattern, tokens}]`, external only) — candidates whose matching window
+  is smaller than the byte-based estimate (`ceil(bytes/4) × 1.1`, a
+  conservative heuristic) are skipped, and when none fits the answer is a
+  clean 413 naming the estimate.
   The serving key's LABEL is logged + stored in
   `TurnRecord.servingKeyLabel` — never the key value. `servingChangePing`
   (config, default off) additionally emits a terminal BEL + marked warn line

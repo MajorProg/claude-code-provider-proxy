@@ -10,6 +10,7 @@ import {
   assertSafeExternalOrigin,
   awsRegionForPrefix,
   type CredentialPoolEntry,
+  type ExternalProviderConfig,
   externalProviderOrigin,
   hostForRegion,
   type OutputConfigEffort,
@@ -87,6 +88,33 @@ export interface RouteTarget {
    * credential is minted per-region by the token provider instead).
    */
   readonly credentials?: readonly CredentialPoolEntry[];
+  /**
+   * Context-window guard (src/failover.ts): the smallest `tokens` among the
+   * provider's `contextWindows` rules matching this model, when any rule
+   * matches. The failover engine skips this candidate when the request's
+   * estimated input tokens exceed it. Absent for Bedrock targets and for
+   * external models no rule matches.
+   */
+  readonly contextWindowTokens?: number;
+}
+
+/**
+ * Resolve a provider's context-window guard for a model id: the SMALLEST
+ * `tokens` among rules whose RegExp pattern matches (most conservative —
+ * any matching rule can veto the candidate). Undefined when no rule matches.
+ */
+function contextWindowTokensFor(
+  rules: ExternalProviderConfig["contextWindows"],
+  nativeModelId: string,
+): number | undefined {
+  if (rules === undefined) return undefined;
+  let smallest: number | undefined;
+  for (const rule of rules) {
+    if (new RegExp(rule.pattern).test(nativeModelId)) {
+      smallest = smallest === undefined ? rule.tokens : Math.min(smallest, rule.tokens);
+    }
+  }
+  return smallest;
 }
 
 /**
@@ -195,6 +223,7 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
     );
   }
 
+  const contextWindowTokens = contextWindowTokensFor(provider.contextWindows, id.nativeModelId);
   if (provider.type === "anthropic") {
     // Native Anthropic — passthrough (Path P). Single global endpoint.
     return makeRoute({
@@ -209,6 +238,7 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       externalAnthropic: true,
       ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       ...(provider.passthroughOutputConfig && provider.defaultOutputConfigEffort
         ? { defaultOutputConfigEffort: provider.defaultOutputConfigEffort }
         : {}),
@@ -226,6 +256,7 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
     invocationId: id.nativeModelId,
     isAnthropic: false,
     credentials: usable,
+    ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(provider.strictTools ? { strictTools: true } : {}),
     ...(provider.zaiWire ? { zaiWire: provider.zaiWire } : {}),
   });
@@ -346,8 +377,8 @@ export interface VirtualTierStatus {
 /**
  * Expand an ordered candidate list into RouteTargets, recording (not throwing)
  * why each unavailable candidate was skipped. Used directly by the failover
- * engine: candidate availability is evaluated per request, always primary
- * first (no cross-request stickiness).
+ * engine, which applies session-sticky / experiment-arm ordering on top of
+ * this config order (see src/failover.ts + src/session-affinity.ts).
  */
 export function routeCandidates(
   config: ProxyConfig,
