@@ -110,24 +110,36 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "847,892,974,1459-1461,2247,2251-2253,2255,2257-2263,2265-2271,2274-2287,2290," +
-      "2299-2313,2315-2316,2319,2324-2328,2330-2333,2336-2337,2341,2343-2345,2351,2353-2356",
+      "886,931,1013,1498-1500,2288,2292-2294,2296,2298-2304,2306-2312,2315-2328,2331," +
+      "2340-2354,2356-2357,2360,2365-2369,2371-2374,2377-2378,2382,2384-2386,2392,2394-2397",
     funcs: 4,
     reason:
-      "Line-scoped defensive/child-only guards only: line 847 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 886 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 892 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 931 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 974 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1013 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1459-1461 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2247-2356 are main(), the nested " +
+      "1498-1500 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2288-2397 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 " +
       "permitted uncovered functions are precisely those child-only functions inside this range; " +
-      "every other line of server.ts is exercised in-process and gated by the new self-check " +
+      "every other line of server.ts is exercised in-process and gated by the self-check " +
       "that fails on allowlisted lines that become covered.",
+  },
+  {
+    file: "src/logging/upstream-errors.ts",
+    funcs: 2,
+    reason:
+      "Two empty rejection-handler arrows — `.catch(() => {})` on a best-effort `rm` of the " +
+      "temp file in `#writeOne` and of a pruned day directory in `pruneOldDays`. Their bodies " +
+      "run only when a FORCE-flag rm of a path the code just tried to clean up itself fails — " +
+      "a double-fault on a filesystem operation that already tolerated the primary failure, " +
+      "which no hermetic input can reach (same class as the index-db finalize and cli chmod " +
+      "guards). Both rm CALLS are exercised (the write-failure and retention tests run them), " +
+      "so every line of the file is covered; only the two empty callbacks cannot be entered.",
   },
   {
     file: "src/paths/converse.ts",

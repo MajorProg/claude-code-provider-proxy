@@ -498,6 +498,45 @@ function recordFailedTurn(
 }
 
 /**
+ * Persist one raw upstream error body (opt-in `logging.capture.upstreamErrors`)
+ * so future fixture captures can record real provider error bodies instead of
+ * hand-authored payloads. Only surfaced {@link UpstreamError}s reach this hook
+ * (failover-consumed intermediate errors and in-stream SSE errors do not — see
+ * the upstream-errors module doc). Nothing here reads request headers or
+ * credentials: the serving key travels as a LABEL, and free-text context is
+ * redacted inside the capture. Minimal-Runtime stubs in tests may omit the
+ * method, so it is called as an OPTIONAL method — a missing hook must never
+ * break the error path.
+ */
+export function noteUpstreamError(
+  store: LogStore,
+  err: unknown,
+  serving: RequestServingInfo | undefined,
+  requestId: string,
+  pathname: string,
+): void {
+  if (!(err instanceof UpstreamError)) return;
+  // Optional method call (never a detached reference) so `this` stays bound to
+  // the store: minimal Runtime stubs in tests may omit the method entirely.
+  const capture = (store as { captureUpstreamError?: (e: UpstreamError, m: unknown) => void })
+    .captureUpstreamError;
+  if (capture === undefined) return;
+  const context = err.context ?? {};
+  store.captureUpstreamError(err, {
+    requestId,
+    path: pathname,
+    route: typeof context.route === "string" ? context.route : null,
+    provider: typeof context.provider === "string" ? context.provider : (serving?.provider ?? null),
+    requestedModel: serving?.requestedModel ?? null,
+    servedModel: typeof context.model === "string" ? context.model : (serving?.servedModel ?? null),
+    servingKey:
+      serving?.provider !== undefined && serving.keyLabel !== undefined
+        ? servingKeyToken(serving.provider, serving.keyLabel)
+        : null,
+  });
+}
+
+/**
  * Core inference: parse model, run the pre-stream failover attempt plan over
  * the translation paths (VIRTUAL_MODELS.md). Auth is handled per attempt via
  * the pool entry (Bedrock mints per region; external use the pool). Returns
@@ -2039,6 +2078,7 @@ export function createFetchHandler(
                 new Date(startedAt).toISOString(),
               );
             }
+            noteUpstreamError(runtime.logStore, err, serving, requestId, pathname);
             return errorResponse(err, { requestId, method, path: pathname });
           }),
         );
@@ -2112,7 +2152,8 @@ export function loggingConfigEqual(a: LoggingConfig, b: LoggingConfig): boolean 
     a.zstdLevel === b.zstdLevel &&
     a.compression.enabled === b.compression.enabled &&
     a.capture.systemPrompts === b.capture.systemPrompts &&
-    a.capture.chatTurns === b.capture.chatTurns
+    a.capture.chatTurns === b.capture.chatTurns &&
+    a.capture.upstreamErrors === b.capture.upstreamErrors
   );
 }
 

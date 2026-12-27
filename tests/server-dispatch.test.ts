@@ -418,7 +418,7 @@ describe("log routes: traversal, malformed escapes, single-row reads, yields", (
         dir: root,
         systemDir: "system",
         sessionDir: "sessions",
-        capture: { systemPrompts: true, chatTurns: true },
+        capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
       },
       chatPage: { enabled: true },
     });

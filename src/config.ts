@@ -697,7 +697,7 @@ export interface LogCompressionConfig {
 }
 
 /**
- * Independent capture modules, both master-gated by `logging.enabled`.
+ * Independent capture modules, all master-gated by `logging.enabled`.
  *
  * - `systemPrompts` records the DEDUPED instruction surface (system prompt +
  *   tool schemas + injected instruction envelopes) into the prompt library. It
@@ -706,10 +706,16 @@ export interface LogCompressionConfig {
  *   carries the WHOLE inbound conversation, so a session of N turns stores
  *   O(N^2) bytes — this is what makes a busy log tree grow fast, which is why
  *   it is OFF by default.
+ * - `upstreamErrors` persists raw UPSTREAM error responses (status, body,
+ *   route/model context — no request headers or credentials) under
+ *   `<logging.dir>/upstream-errors/` so future fixture captures can record real
+ *   provider error bodies (z.ai 1310/1313/1210/1261, …). OFF by default so
+ *   production disk behavior is unchanged until an operator opts in.
  */
 export interface LogCaptureConfig {
   readonly systemPrompts: boolean;
   readonly chatTurns: boolean;
+  readonly upstreamErrors: boolean;
 }
 
 /** Default backstop for the streaming log-capture branch (PC8). */
@@ -721,10 +727,11 @@ export const DEFAULT_LOG_COMPRESSION: LogCompressionConfig = {
   minAgeMinutes: 10,
 };
 
-/** Default capture policy: prompt library on, chat turns off. */
+/** Default capture policy: prompt library on, chat turns + error capture off. */
 export const DEFAULT_LOG_CAPTURE: LogCaptureConfig = {
   systemPrompts: true,
   chatTurns: false,
+  upstreamErrors: false,
 };
 
 /** Default turn-body retention window (days); 0 would keep bodies forever. */
@@ -1542,6 +1549,10 @@ function validateLogging(raw: unknown): LoggingConfig {
         typeof rawCapture.chatTurns === "boolean"
           ? rawCapture.chatTurns
           : DEFAULT_LOG_CAPTURE.chatTurns,
+      upstreamErrors:
+        typeof rawCapture.upstreamErrors === "boolean"
+          ? rawCapture.upstreamErrors
+          : DEFAULT_LOG_CAPTURE.upstreamErrors,
     },
     retentionDays: intOption(rawLogging.retentionDays, DEFAULT_LOG_RETENTION_DAYS, 0),
     maxTurnBytes: intOption(rawLogging.maxTurnBytes, DEFAULT_LOG_MAX_TURN_BYTES, 1),
@@ -2331,6 +2342,7 @@ export function serializeConfig(
       capture: {
         systemPrompts: config.logging.capture.systemPrompts,
         chatTurns: config.logging.capture.chatTurns,
+        upstreamErrors: config.logging.capture.upstreamErrors,
       },
       retentionDays: config.logging.retentionDays,
       maxTurnBytes: config.logging.maxTurnBytes,

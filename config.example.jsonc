@@ -244,7 +244,13 @@
     //  - chatTurns: per-turn records and body files. OFF by default: a turn body
     //    carries the WHOLE conversation, so a session of N turns stores O(N^2)
     //    bytes and a busy log tree grows fast.
-    "capture": { "systemPrompts": true, "chatTurns": false },
+    //  - upstreamErrors: persist raw UPSTREAM error responses (status, body,
+    //    route/model context — never request headers or credentials) under
+    //    <dir>/upstream-errors/ so future fixture captures can record REAL
+    //    provider error bodies (z.ai 1310/1313/1210/1261, ...). OFF by default
+    //    so production disk behavior is unchanged until an operator opts in.
+    //    Bounded: 256 KiB/body, 500 files/day, 14-day retention.
+    "capture": { "systemPrompts": true, "chatTurns": false, "upstreamErrors": false },
     // Retention window for turn BODIES, in days (0 = keep forever). Pruned
     // bodies set body_state="pruned"; index rows are kept. This applies to
     // CHAT TURN BODIES ONLY — the prompt library (system prompts, tool schemas,

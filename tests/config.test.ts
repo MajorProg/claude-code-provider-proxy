@@ -63,16 +63,27 @@ describe("logging captureTimeoutMs config (PC8)", () => {
 describe("logging capture + compression config", () => {
   test("defaults: prompt capture on, chat turns off, compression on", () => {
     const cfg = validateConfig(VALID_RAW);
-    expect(cfg.logging.capture).toEqual({ systemPrompts: true, chatTurns: false });
+    expect(cfg.logging.capture).toEqual({
+      systemPrompts: true,
+      chatTurns: false,
+      upstreamErrors: false,
+    });
     expect(cfg.logging.compression.enabled).toBe(true);
   });
 
   test("honors explicit capture switches", () => {
     const cfg = validateConfig({
       ...VALID_RAW,
-      logging: { enabled: true, capture: { systemPrompts: false, chatTurns: true } },
+      logging: {
+        enabled: true,
+        capture: { systemPrompts: false, chatTurns: true, upstreamErrors: false },
+      },
     });
-    expect(cfg.logging.capture).toEqual({ systemPrompts: false, chatTurns: true });
+    expect(cfg.logging.capture).toEqual({
+      systemPrompts: false,
+      chatTurns: true,
+      upstreamErrors: false,
+    });
   });
 
   test("non-boolean capture values fall back to the defaults", () => {
@@ -80,7 +91,21 @@ describe("logging capture + compression config", () => {
       ...VALID_RAW,
       logging: { enabled: false, capture: { systemPrompts: "no", chatTurns: "yes" } },
     });
-    expect(cfg.logging.capture).toEqual({ systemPrompts: true, chatTurns: false });
+    expect(cfg.logging.capture).toEqual({
+      systemPrompts: true,
+      chatTurns: false,
+      upstreamErrors: false,
+    });
+  });
+
+  test("upstreamErrors defaults OFF and is honored when explicitly enabled", () => {
+    const cfg = validateConfig(VALID_RAW);
+    expect(cfg.logging.capture.upstreamErrors).toBe(false);
+    const on = validateConfig({
+      ...VALID_RAW,
+      logging: { enabled: true, capture: { upstreamErrors: true } },
+    });
+    expect(on.logging.capture.upstreamErrors).toBe(true);
   });
 
   test("compression can be switched off at write", () => {
@@ -97,11 +122,15 @@ describe("logging capture + compression config", () => {
       logging: {
         enabled: true,
         compression: { enabled: false, minAgeMinutes: 3 },
-        capture: { systemPrompts: false, chatTurns: true },
+        capture: { systemPrompts: false, chatTurns: true, upstreamErrors: false },
       },
     });
     const logging = serializeConfig(cfg).logging as Record<string, unknown>;
-    expect(logging.capture).toEqual({ systemPrompts: false, chatTurns: true });
+    expect(logging.capture).toEqual({
+      systemPrompts: false,
+      chatTurns: true,
+      upstreamErrors: false,
+    });
     expect(logging.compression).toEqual({ enabled: false, minAgeMinutes: 3 });
   });
 });

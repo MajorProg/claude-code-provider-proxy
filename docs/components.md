@@ -377,23 +377,30 @@ for best-effort diagnostics. Never logs secrets — callers pass identifiers onl
 
 ### `logging/log-store.ts`
 `LogStore` is the request-path seam for the turn log. Capture is MODULAR,
-gated by `logging.enabled` plus two independent switches in `logging.capture`:
+gated by `logging.enabled` plus three independent switches in `logging.capture`:
 `systemPrompts` records the deduped instruction surface (system prompt + tool
-schemas + injected envelopes) in the prompt library, and `chatTurns` records
-per-turn index rows and body files. Prompt capture is ON by default; chat-turn
-capture is OFF by default because a turn body carries the whole conversation,
-so a session of N turns stores O(N^2) bytes.
+schemas + injected envelopes) in the prompt library, `chatTurns` records
+per-turn index rows and body files, and `upstreamErrors` (default OFF) persists
+raw upstream error bodies under `<logging.dir>/upstream-errors/` for fixture
+capture (see `logging/upstream-errors.ts`). Prompt capture is ON by default;
+chat-turn capture is OFF by default because a turn body carries the whole
+conversation, so a session of N turns stores O(N^2) bytes.
 `recordTurn`/`recordPromptSurface` are enqueue-only: a writer (`WorkerWriter`
-on a worker thread, or `InlineWriter` fallback) owns every blocking step (body
-compression, atomic file write, batched `index.db` commit), so storage never
-sits on the inference path. Bodies are zstd-compressed at write when
-`logging.compression.enabled` (the default) and stored as plain `.json` when it
-is off; readers branch on the stored extension, so both forms coexist and
-flipping the switch never strands previously written bodies. All reads are
-served from the SQLite index; every method is a no-op when logging is
-disabled, and writes are best-effort. Retention (`logging.retentionDays`)
-prunes TURN BODIES only: the prompt library (`prompt_versions`,
-`prompt_version_content`, `prompt_parts`) is never deleted or aged out.
+on a worker thread, or `InlineWriter` fallback) owns every blocking step (JSON
+serialization + encoding of the record, body compression, atomic file write,
+batched `index.db` commit), so storage never sits on the inference path — the
+request thread only hands over a structured clone of the record and accounts
+the in-flight byte budget with a structural estimate. Bodies are zstd-compressed
+at write when `logging.compression.enabled` (the default) and stored as plain
+`.json` when it is off; readers branch on the stored extension, so both forms
+coexist and flipping the switch never strands previously written bodies, and
+`getTurnBody`/`exportSessionTurns` inflate with Bun's ASYNC zstd API under a
+bounded concurrency cap (`BodyInflator`) so a large body never blocks the event
+loop. All reads are served from the SQLite index; every method is a no-op when
+logging is disabled, and writes are best-effort. Retention
+(`logging.retentionDays`) prunes TURN BODIES only: the prompt library
+(`prompt_versions`, `prompt_version_content`, `prompt_parts`) is never deleted
+or aged out.
 `stop()`/`close()` (idempotent) stops the store/writer so `isEnabled()` returns
 false and `record*` calls become no-ops — called on hot-reload before the
 replacement runtime swaps in, mirroring `CatalogManager.stop()`; in-flight

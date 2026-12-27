@@ -166,7 +166,12 @@ describe("loggingConfigEqual", () => {
 
     expect(loggingConfigEqual(a, { ...a, maxTurnBytes: a.maxTurnBytes + 1 })).toBe(false);
     expect(loggingConfigEqual(a, { ...a, dir: "./logs2" })).toBe(false);
-    expect(loggingConfigEqual(a, { ...a, capture: { ...a.capture, chatTurns: true } })).toBe(false);
+    expect(
+      loggingConfigEqual(a, {
+        ...a,
+        capture: { ...a.capture, chatTurns: true, upstreamErrors: false },
+      }),
+    ).toBe(false);
   });
 });
 
@@ -482,7 +487,7 @@ describe("inference dispatch wiring", () => {
           dir: root,
           systemDir: "system",
           sessionDir: "sessions",
-          capture: { systemPrompts: true, chatTurns: true },
+          capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
         },
         providers: {
           bedrock: {
@@ -704,7 +709,7 @@ describe("LogStore.listTurnsSince read-error fallback", () => {
             dir: root,
             systemDir: "system",
             sessionDir: "sessions",
-            capture: { systemPrompts: true, chatTurns: true },
+            capture: { systemPrompts: true, chatTurns: true, upstreamErrors: false },
           },
         }),
       );

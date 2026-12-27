@@ -14,10 +14,13 @@
  *
  *   2. `WorkerWriter` in `writer.ts` — the production writer. Its happy path is
  *      verified end-to-end against a REAL Worker thread (a turn crosses the
- *      boundary and lands in the index), and its flow-control / crash-recovery /
- *      error branches are driven through a scripted Worker that stands in for
- *      the thread boundary (the same `globalThis.Worker` seam the existing
- *      suite already uses to simulate an unavailable worker).
+ *      boundary as a structured clone of the record and lands in the index,
+ *      byte-exact even for a multi-MiB turn), and its flow-control /
+ *      crash-recovery / error branches are driven through a scripted Worker
+ *      that stands in for the thread boundary (the same `globalThis.Worker` seam
+ *      the existing suite already uses to simulate an unavailable worker). The
+ *      request thread is proven to do NO serialization: the posted job IS the
+ *      record object, and the in-flight budget is a structural estimate.
  *
  * Hermetic: temp directories only, never the repo `./logs`.
  */
@@ -30,6 +33,7 @@ import type { TurnRecord, WriterConfig, WriterJob } from "../src/logging/log-typ
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import {
   createWriter,
+  estimateTurnBytes,
   InlineWriter,
   WorkerWriter,
   type WriterRequest,
@@ -153,9 +157,9 @@ describe("writer-worker: the WriterRequest handler", () => {
     send({ type: "init", config: cfg });
     expect(sent).toEqual([{ type: "ready" }]);
 
-    // A job carries its body as an ArrayBuffer; the core compresses + indexes it.
-    const body = new TextEncoder().encode(JSON.stringify(turn("s1")));
-    send({ type: "job", id: 1, meta: metaFor("s1", 1), body: body.buffer as ArrayBuffer });
+    // A job carries the record itself; the core serializes, compresses and
+    // indexes it on this (the worker) thread.
+    send({ type: "job", id: 1, meta: metaFor("s1", 1), turn: turn("s1") });
     expect(sent.at(-1)).toEqual({ type: "written", id: 1 });
 
     // flush commits the batch.
@@ -180,10 +184,10 @@ describe("writer-worker: the WriterRequest handler", () => {
     expect(sent.at(-1)).toEqual({ type: "closed", id: 4 });
   });
 
-  test("a job with a null body is indexed with an absent payload (shed)", () => {
+  test("a job with a null record is indexed with an absent payload (shed)", () => {
     send({ type: "init", config: config() });
     sent = [];
-    send({ type: "job", id: 9, meta: metaFor("s2", 1), body: null });
+    send({ type: "job", id: 9, meta: metaFor("s2", 1), turn: null });
     expect(sent).toEqual([{ type: "written", id: 9 }]);
     send({ type: "flush", id: 10 });
     const db = reader();
@@ -223,7 +227,7 @@ describe("writer-worker: the WriterRequest handler", () => {
     send({ type: "init", config: config() });
     send({ type: "close", id: 1 });
     sent = [];
-    send({ type: "job", id: 2, meta: metaFor("s3", 1), body: null });
+    send({ type: "job", id: 2, meta: metaFor("s3", 1), turn: null });
     expect(sent).toEqual([{ type: "error", id: 2, message: "job received before init" }]);
   });
 
@@ -359,6 +363,68 @@ describe("WorkerWriter: real worker thread", () => {
     db.close();
     await w.close();
   });
+
+  test("a multi-MiB turn crosses as a structured clone and round-trips byte-exact", async () => {
+    const w = new WorkerWriter(config());
+    // ~6 MiB of conversation: far more than a request thread should ever
+    // serialize synchronously.
+    const big = turn("s-big", {
+      messages: Array.from({ length: 3000 }, (_, i) => ({
+        role: i % 2 === 0 ? "user" : "assistant",
+        content: [{ type: "text", text: `${i}:${"x".repeat(2048)}` }],
+      })),
+    });
+    expect(JSON.stringify(big).length).toBeGreaterThan(5 * 1024 * 1024);
+    w.write(job("s-big", 1, { turn: big }));
+    // Accounted against the budget by the structural estimate until committed.
+    expect(w.stats().inFlightBytes).toBeGreaterThan(5 * 1024 * 1024);
+    await w.flush();
+    expect(w.stats().inFlightBytes).toBe(0);
+
+    const db = reader();
+    const t = db.listTurns("s-big")[0];
+    expect(t?.bodyState).toBe("full");
+    const raw = zstd.zstdDecompressSync(
+      new Uint8Array(readFileSync(join(root, t?.bodyFile ?? ""))),
+    );
+    expect(JSON.parse(new TextDecoder().decode(raw))).toEqual(big);
+    db.close();
+    await w.close();
+  });
+
+  test("a record the core cannot serialize (a BigInt) is indexed body-less, never lost", async () => {
+    // BigInt clones across the thread boundary but JSON.stringify rejects it —
+    // on the WORKER thread, inside the core's encode: the row lands `shed`.
+    const w = new WorkerWriter(config());
+    w.write(job("s-bigint", 1, { turn: turn("s-bigint", { messages: [1n] }) }));
+    await w.flush();
+    const db = reader();
+    const t = db.listTurns("s-bigint")[0];
+    expect(t?.bodyState).toBe("shed");
+    expect(t?.bodyFile).toBeNull();
+    expect(t?.stopReason).toBe("end_turn");
+    expect(w.stats().writtenCount).toBe(1);
+    expect(w.stats().inFlightBytes).toBe(0);
+    db.close();
+    await w.close();
+  });
+
+  test("a record that cannot be cloned (a function) is re-sent body-less and its row lands", async () => {
+    // postMessage throws DataCloneError synchronously on THIS thread: the job
+    // is re-queued body-less (counted as shed) and its metadata still lands.
+    const w = new WorkerWriter(config());
+    w.write(job("s-fn", 1, { turn: turn("s-fn", { messages: [() => 1] }) }));
+    await w.flush();
+    const db = reader();
+    const t = db.listTurns("s-fn")[0];
+    expect(t?.bodyState).toBe("shed");
+    expect(t?.bodyFile).toBeNull();
+    expect(t?.stopReason).toBe("end_turn");
+    expect(w.stats().writtenCount).toBe(1);
+    expect(w.stats().shedCount).toBe(1);
+    db.close();
+    await w.close();
+  });
 });
 
 /* ================================================================== *
@@ -380,6 +446,12 @@ class ScriptedWorker {
   static throwNext = false;
   /** Control-request types the scripted thread leaves unanswered (test-driven). */
   static heldRequests = new Set<string>();
+  /**
+   * Job posts the scripted thread REFUSES with a synchronous throw, the way a
+   * real `postMessage` throws `DataCloneError` for a value it cannot clone:
+   * `"body"` only when the job still carries a record, `"all"` for every job.
+   */
+  static throwOnJob: "body" | "all" | null = null;
 
   static reset(): void {
     ScriptedWorker.latest = null;
@@ -387,6 +459,7 @@ class ScriptedWorker {
     ScriptedWorker.autoJobs = true;
     ScriptedWorker.throwNext = false;
     ScriptedWorker.heldRequests = new Set<string>();
+    ScriptedWorker.throwOnJob = null;
   }
 
   onmessage: ((ev: { data: WriterResponse }) => void) | null = null;
@@ -412,6 +485,12 @@ class ScriptedWorker {
 
   postMessage(msg: WriterRequest, _transfer?: unknown[]): void {
     this.posted.push(msg);
+    if (msg.type === "job") {
+      const refuse =
+        ScriptedWorker.throwOnJob === "all" ||
+        (ScriptedWorker.throwOnJob === "body" && msg.turn !== null);
+      if (refuse) throw new Error("scripted DataCloneError: The object can not be cloned.");
+    }
     switch (msg.type) {
       case "init":
         if (ScriptedWorker.autoReady) this.emit({ type: "ready" });
@@ -510,9 +589,9 @@ describe("WorkerWriter: scripted thread", () => {
     w.write(job("s1", 1));
     w.write(job("s1", 2));
     const firstJobs = w1.posted.filter((m) => m.type === "job");
-    // The bodies were transferred out, so the crash cannot keep them.
+    // The records were cloned out, so the crash cannot keep them.
     expect(firstJobs).toHaveLength(2);
-    for (const j of firstJobs) if (j.type === "job") expect(j.body).not.toBeNull();
+    for (const j of firstJobs) if (j.type === "job") expect(j.turn).not.toBeNull();
 
     // A control request left outstanding must survive into the replacement.
     const pruneP = w.pruneBodies();
@@ -534,7 +613,7 @@ describe("WorkerWriter: scripted thread", () => {
     expect(rebuilt).toHaveLength(2);
     for (const j of rebuilt) {
       if (j.type === "job") {
-        expect(j.body).toBeNull();
+        expect(j.turn).toBeNull();
         expect(j.meta.bodyState).toBe("shed");
       }
     }
@@ -620,9 +699,7 @@ describe("WorkerWriter: scripted thread", () => {
     expect(w.stats().shedCount).toBe(1);
     const reposted = wk.posted.filter((m) => m.type === "job");
     expect(reposted).toHaveLength(2);
-    expect(
-      reposted[1]?.type === "job" ? (reposted[1] as { body: ArrayBuffer | null }).body : null,
-    ).toBeNull();
+    expect(reposted[1]?.type === "job" ? reposted[1].turn : "not a job").toBeNull();
 
     // Acknowledge + commit the rebuilt job so the writer can drain and close.
     const id2 = reposted[1]?.type === "job" ? reposted[1].id : -1;
@@ -684,6 +761,125 @@ describe("WorkerWriter: scripted thread", () => {
     wk.emit({ type: "committed", flushCount: 1, turns: 1, ids: [id2] });
     expect(w.stats().writtenCount).toBe(1);
     await w.close();
+  });
+
+  test("the enqueue path hands over the record object itself — nothing is serialized on the request thread", async () => {
+    ScriptedWorker.autoReady = false;
+    ScriptedWorker.autoJobs = false; // no acks: the estimate stays accounted until we commit
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+
+    const big = turn("s1", {
+      messages: Array.from({ length: 500 }, (_, i) => ({
+        role: "user",
+        content: `${i}:${"x".repeat(1000)}`,
+      })),
+    });
+    const stringify = JSON.stringify;
+    let stringifyCalls = 0;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      stringifyCalls += 1;
+      return stringify(...args);
+    }) as typeof JSON.stringify;
+    try {
+      w.write(job("s1", 1, { turn: big }));
+    } finally {
+      JSON.stringify = stringify;
+    }
+    // Not one serialization on the request thread; the SAME object crossed the
+    // seam (identity proves a hand-over, not an encode + copy).
+    expect(stringifyCalls).toBe(0);
+    const posted = wk.posted.find((m) => m.type === "job");
+    expect(posted?.type === "job" ? posted.turn : null).toBe(big);
+    // The budget holds a structural estimate until the row is committed.
+    expect(w.stats().inFlightBytes).toBe(estimateTurnBytes(big));
+
+    wk.emit({ type: "written", id: 1 });
+    wk.emit({ type: "committed", flushCount: 1, turns: 1, ids: [1] });
+    expect(w.stats().inFlightBytes).toBe(0);
+    await w.close();
+  });
+
+  test("a refused post (DataCloneError) re-sends the job body-less and releases its budget estimate", async () => {
+    ScriptedWorker.autoReady = false;
+    ScriptedWorker.autoJobs = false;
+    ScriptedWorker.throwOnJob = "body";
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+
+    w.write(job("s1", 1));
+    const jobs = wk.posted.filter((m) => m.type === "job");
+    expect(jobs).toHaveLength(2);
+    expect(jobs[0]?.type === "job" ? jobs[0].turn : null).not.toBeNull();
+    const resent = jobs[1];
+    expect(resent?.type).toBe("job");
+    if (resent?.type === "job") {
+      expect(resent.id).toBe(1);
+      expect(resent.turn).toBeNull();
+      expect(resent.meta.bodyState).toBe("shed");
+    }
+    expect(w.stats().shedCount).toBe(1);
+    expect(w.stats().inFlightBytes).toBe(0);
+    expect(w.stats().queueDepth).toBe(1);
+
+    wk.emit({ type: "written", id: 1 });
+    wk.emit({ type: "committed", flushCount: 1, turns: 1, ids: [1] });
+    expect(w.stats().writtenCount).toBe(1);
+    await w.close();
+  });
+
+  test("when even a body-less job cannot be posted it waits at the head of the queue instead of spinning", async () => {
+    ScriptedWorker.autoReady = false;
+    ScriptedWorker.autoJobs = false;
+    ScriptedWorker.throwOnJob = "all";
+    const w = new WorkerWriter(config());
+    const wk = ScriptedWorker.latest as ScriptedWorker;
+    wk.emit({ type: "ready" });
+
+    w.write(job("s1", 1));
+    w.write(job("s1", 2, { turn: turn("s1", { stopReason: "tool_use" }) }));
+    // Job 1: refused with its record, then its body-less re-send refused too and
+    // the pump stops. The second write re-pumps once (one more refusal of the
+    // body-less job 1, then stop) — the jobs stay queued, never dropped.
+    expect(
+      wk.posted.filter((m) => m.type === "job").map((j) => (j.type === "job" ? j.id : -1)),
+    ).toEqual([1, 1, 1]);
+    expect(w.stats().queueDepth).toBe(2);
+    expect(w.stats().shedCount).toBe(1);
+
+    // Once the boundary accepts jobs again the queued jobs are pumped in order:
+    // the body-less re-send first, then the untouched second job.
+    ScriptedWorker.throwOnJob = null;
+    wk.emit({ type: "ready" });
+    const jobs = wk.posted.filter((m) => m.type === "job");
+    expect(jobs.map((j) => (j.type === "job" ? j.id : -1))).toEqual([1, 1, 1, 1, 2]);
+    expect(jobs[3]?.type === "job" ? jobs[3].turn : "x").toBeNull();
+    expect(jobs[4]?.type === "job" ? jobs[4].turn : null).not.toBeNull();
+
+    for (const id of [1, 2]) wk.emit({ type: "written", id });
+    wk.emit({ type: "committed", flushCount: 1, turns: 2, ids: [1, 2] });
+    expect(w.stats().writtenCount).toBe(2);
+    await w.close();
+  });
+});
+
+describe("estimateTurnBytes: the request-thread budget estimate", () => {
+  const est = (messages: unknown): number =>
+    estimateTurnBytes(turn("s", { messages, responseContent: [] }));
+
+  test("counts strings by length and every other primitive at a fixed cost", () => {
+    expect(est(["x".repeat(1000)]) - est(["x".repeat(500)])).toBe(500);
+    // number / boolean / bigint: 8 each; null: 4; function / undefined: 0.
+    expect(est([7]) - est([() => 0])).toBe(8);
+    expect(est([true]) - est([() => 0])).toBe(8);
+    expect(est([1n]) - est([() => 0])).toBe(8);
+    expect(est([null]) - est([() => 0])).toBe(4);
+    expect(est([undefined])).toBe(est([() => 0]));
+    // Nested arrays and objects add their separators and keys.
+    expect(est([{ abc: "x".repeat(10) }])).toBeGreaterThan(est(["x".repeat(10)]));
+    expect(est([[]])).toBeGreaterThan(est([]));
   });
 });
 
