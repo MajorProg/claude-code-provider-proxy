@@ -9,8 +9,8 @@
  *   1. `role: "system"` messages injected into the `messages` array
  *      (`<system-reminder>` blocks). Neither Converse nor OpenAI accept a system
  *      turn in the conversation; the text belongs in the system prompt.
- *   2. Empty text blocks (`{ type: "text", text: "" }`) — Converse rejects an
- *      empty/whitespace content block outright.
+ *   2. Empty/whitespace text blocks (`{ type: "text", text: "   " }`) — Converse
+ *      rejects an empty/whitespace content block outright.
  *   3. Anthropic *server-tools* (`{ type: "bash_20250825", name: "Bash" }`, no
  *      `input_schema`) — no equivalent on Converse/OpenAI; forwarding one emits
  *      an `undefined` schema the upstream rejects with a 400.
@@ -23,6 +23,7 @@
  * Path P (passthrough) MUST NOT use this — it relays the body verbatim so the
  * native Anthropic route keeps full fidelity (server-tools, reminders, etc.).
  */
+import { BadRequestError } from "../errors.ts";
 import { logger } from "../logging/logger.ts";
 import { isCustomTool } from "./relay.ts";
 
@@ -47,6 +48,18 @@ export interface NormalizedRequest {
   readonly messages: NormalizedMessage[];
   /** Custom tools only (Anthropic server-tools removed). */
   readonly tools: NormalizedTool[];
+}
+
+/** Internal turn carrying the demotion marker used by tool reconciliation. */
+interface Turn {
+  readonly role: "user" | "assistant";
+  readonly content: unknown;
+  /**
+   * True when this user turn was demoted from a mid-conversation `role:
+   * "system"` message (SEC-5). Tool reconciliation treats such turns as
+   * transparent when pairing a `tool_use` with the following real user turn.
+   */
+  readonly demoted: boolean;
 }
 
 /** Flatten an Anthropic `system` field (string or block array) to plain text. */
@@ -78,6 +91,11 @@ export function systemFieldToText(system: unknown): string {
   return "";
 }
 
+/** True for a plain (non-null, non-array) object. */
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 /** Extract the plain text of a message's content (string or block array). */
 function messageText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -93,31 +111,26 @@ function messageText(content: unknown): string {
   return "";
 }
 
-/** True when a content block is an empty text block (no usable payload). */
+/** True when a content block is an empty/whitespace-only text block (no payload). */
 function isEmptyTextBlock(block: unknown): boolean {
   return (
-    typeof block === "object" &&
-    block !== null &&
-    (block as { type?: unknown }).type === "text" &&
-    String((block as { text?: unknown }).text ?? "").length === 0
+    isObject(block) &&
+    block.type === "text" &&
+    String((block as { text?: unknown }).text ?? "").trim().length === 0
   );
 }
 
 /**
- * Drop empty text blocks from a message's content. A string content is returned
- * as-is (empty strings are handled at the message level). Returns the filtered
- * content and whether any usable content remains.
+ * Drop empty/whitespace-only text blocks from a message's content. A string
+ * content is returned as-is (empty strings are handled at the message level).
+ * Returns the filtered content and whether any usable content remains.
  */
-function stripEmptyBlocks(content: unknown): { content: unknown; hasContent: boolean } {
+function stripEmptyBlocks(content: string | unknown[]): { content: unknown; hasContent: boolean } {
   if (typeof content === "string") {
     return { content, hasContent: content.length > 0 };
   }
-  if (Array.isArray(content)) {
-    const filtered = content.filter((b) => !isEmptyTextBlock(b));
-    return { content: filtered, hasContent: filtered.length > 0 };
-  }
-  // Unknown content shape: keep it (translators decide how to handle).
-  return { content, hasContent: content !== undefined && content !== null };
+  const filtered = content.filter((b) => !isEmptyTextBlock(b));
+  return { content: filtered, hasContent: filtered.length > 0 };
 }
 
 /**
@@ -140,10 +153,11 @@ export function normalizeForIrPaths(req: Record<string, unknown>): NormalizedReq
   //    normal user turn so its text is still delivered but clearly attributed to
   //    the conversation, not the system prompt.
   const rawMessages = Array.isArray(req.messages) ? req.messages : [];
-  const messages: NormalizedMessage[] = [];
+  const turns: Turn[] = [];
   let seenUserTurn = false;
-  for (const m of rawMessages) {
-    if (typeof m !== "object" || m === null) continue;
+  for (let index = 0; index < rawMessages.length; index++) {
+    const m = rawMessages[index];
+    if (!isObject(m)) continue;
     const msg = m as { role?: unknown; content?: unknown };
     if (msg.role === "system") {
       const text = messageText(msg.content);
@@ -153,15 +167,24 @@ export function normalizeForIrPaths(req: Record<string, unknown>): NormalizedReq
         system.push(text);
       } else {
         // Mid-conversation system message: demote to a user turn (trust-preserving).
-        messages.push({ role: "user", content: text });
+        turns.push({ role: "user", content: text, demoted: true });
       }
       continue;
     }
     if (msg.role !== "user" && msg.role !== "assistant") continue;
-    if (msg.role === "user") seenUserTurn = true;
-    const { content, hasContent } = stripEmptyBlocks(msg.content);
+    const content = msg.content;
+    if (typeof content !== "string" && !Array.isArray(content)) {
+      throw new BadRequestError(
+        `messages[${index}].content must be a string or an array of content blocks`,
+      );
+    }
+    const { content: stripped, hasContent } = stripEmptyBlocks(content);
     if (!hasContent) continue;
-    messages.push({ role: msg.role, content });
+    // SEC-5/LOW: mark the first user turn only once a NON-EMPTY user turn is
+    // actually kept — an empty user turn (dropped above) must not make a later
+    // system message look "mid-conversation".
+    if (msg.role === "user") seenUserTurn = true;
+    turns.push({ role: msg.role, content: stripped, demoted: false });
   }
 
   // 3. Keep only custom tools (server-tools have no Converse/OpenAI equivalent).
@@ -183,9 +206,10 @@ export function normalizeForIrPaths(req: Record<string, unknown>): NormalizedReq
   //    after role 'user'"; Anthropic 400s on both dangling and orphan) require
   //    every assistant tool_use to be answered by a tool_result in the next
   //    turn, and every tool_result to reference a known tool_use.
-  const reconciled = reconcileToolBlocks(messages);
+  const reconciled = reconcileToolBlocks(turns);
+  const messages: NormalizedMessage[] = reconciled.map(({ role, content }) => ({ role, content }));
 
-  return { system, messages: reconciled, tools };
+  return { system, messages, tools };
 }
 
 /** Collect the `tool_use` ids declared in a message's content. */
@@ -193,16 +217,16 @@ function toolUseIds(content: unknown): string[] {
   if (!Array.isArray(content)) return [];
   const ids: string[] = [];
   for (const b of content) {
-    if (
-      b &&
-      typeof b === "object" &&
-      (b as { type?: unknown }).type === "tool_use" &&
-      typeof (b as { id?: unknown }).id === "string"
-    ) {
+    if (isObject(b) && b.type === "tool_use" && typeof (b as { id?: unknown }).id === "string") {
       ids.push((b as { id: string }).id);
     }
   }
   return ids;
+}
+
+/** True for a `tool_result` content block. */
+function isToolResultBlock(block: unknown): block is Record<string, unknown> {
+  return isObject(block) && block.type === "tool_result";
 }
 
 /** Collect the `tool_result` `tool_use_id`s referenced in a message's content. */
@@ -210,13 +234,8 @@ function toolResultIds(content: unknown): string[] {
   if (!Array.isArray(content)) return [];
   const ids: string[] = [];
   for (const b of content) {
-    if (
-      b &&
-      typeof b === "object" &&
-      (b as { type?: unknown }).type === "tool_result" &&
-      typeof (b as { tool_use_id?: unknown }).tool_use_id === "string"
-    ) {
-      ids.push((b as { tool_use_id: string }).tool_use_id);
+    if (isToolResultBlock(b) && typeof b.tool_use_id === "string") {
+      ids.push(b.tool_use_id);
     }
   }
   return ids;
@@ -235,53 +254,99 @@ function syntheticToolResult(id: string): {
   };
 }
 
+/** Convert a message content (string or block array) into a block array. */
+function contentBlocks(content: unknown): unknown[] {
+  return typeof content === "string" ? [{ type: "text", text: content }] : (content as unknown[]);
+}
+
+/**
+ * Prune orphan `tool_result` blocks from a user turn that is NOT directly
+ * answered by an assistant `tool_use` (G2). Every such tool_result references a
+ * tool_use that is not in the immediately preceding assistant turn — a strict
+ * backend rejects it as orphaned. Returns null when the turn had nothing left.
+ */
+function pruneOrphanToolResults(msg: Turn): Turn | null {
+  if (typeof msg.content === "string") return msg;
+  const content = msg.content as unknown[];
+  const pruned = content.filter((b) => !isToolResultBlock(b));
+  if (pruned.length === content.length) return msg;
+  if (pruned.length === 0) return null;
+  return { role: msg.role, content: pruned, demoted: msg.demoted };
+}
+
 /**
  * Reconcile tool_use/tool_result pairing, returning a NEW message list (G2):
  *   - **Inject** a synthetic `tool_result` (placeholder content) for any
- *     assistant `tool_use` that has no matching `tool_result` in the immediately
- *     following user turn — a dangling tool_use otherwise becomes an assistant
+ *     assistant `tool_use` that has no matching `tool_result` in the next REAL
+ *     user turn — a dangling tool_use otherwise becomes an assistant
  *     `tool_calls` with no answering `role:"tool"` message and 400s on strict
  *     backends.
  *   - **Prune** any `tool_result` whose `tool_use_id` does not correspond to a
- *     `tool_use` in the immediately preceding assistant turn (orphan).
+ *     `tool_use` in the immediately preceding assistant turn (orphan). This runs
+ *     for EVERY user turn, including the first message and a user turn following
+ *     a text-only assistant (which declared no tool_use at all).
  *
- * Only adjacent assistant->user pairs are reconciled, mirroring Anthropic's own
+ * A demoted mid-conversation system message (SEC-5) is a text-only user turn
+ * with no tool_result blocks; it is skipped when pairing an assistant's
+ * tool_use with the following real user turn, so it never forces a duplicate or
+ * synthetic tool_result between the tool_use and its genuine tool_result. Only
+ * adjacent assistant->user pairs are reconciled, mirroring Anthropic's own
  * "tool_result must respond to tool_use in the previous turn" rule. Pure — never
  * mutates the input messages or their content arrays.
  */
-function reconcileToolBlocks(messages: NormalizedMessage[]): NormalizedMessage[] {
-  const out: NormalizedMessage[] = [];
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i];
-    if (!msg) continue;
+function reconcileToolBlocks(turns: Turn[]): Turn[] {
+  const out: Turn[] = [];
+  let i = 0;
+  while (i < turns.length) {
+    // `i < turns.length` guarantees the index is in range.
+    const msg = turns[i] as Turn;
     if (msg.role !== "assistant") {
-      out.push(msg);
+      const kept = pruneOrphanToolResults(msg);
+      if (kept !== null) out.push(kept);
+      i++;
       continue;
     }
+
     const pending = toolUseIds(msg.content);
     out.push(msg);
-    if (pending.length === 0) continue;
-
+    if (pending.length === 0) {
+      i++;
+      continue;
+    }
     const pendingSet = new Set(pending);
-    const next = messages[i + 1];
-    if (next && next.role === "user" && Array.isArray(next.content)) {
-      // Prune orphan tool_result blocks (reference an id not in this turn).
-      const pruned = (next.content as unknown[]).filter((b) => {
-        if (b && typeof b === "object" && (b as { type?: unknown }).type === "tool_result") {
-          const id = (b as { tool_use_id?: unknown }).tool_use_id;
-          return typeof id === "string" && pendingSet.has(id);
-        }
-        return true;
-      });
+
+    // Skip demoted (system-derived) text-only user turns to find the real user
+    // turn that answers this assistant.
+    let j = i + 1;
+    while (j < turns.length && turns[j]?.role === "user" && turns[j]?.demoted === true) {
+      j++;
+    }
+    const next = turns[j];
+    if (next && next.role === "user") {
+      // Emit the skipped demoted turns verbatim (their text stays attributed to
+      // the conversation), then pair the real user turn with this assistant.
+      for (let k = i + 1; k < j; k++) out.push(turns[k] as Turn);
+      const blocks = contentBlocks(next.content);
+      const pruned = blocks.filter(
+        (b) =>
+          !isToolResultBlock(b) ||
+          (typeof b.tool_use_id === "string" && pendingSet.has(b.tool_use_id)),
+      );
       const present = new Set(toolResultIds(pruned));
       const missing = pending.filter((id) => !present.has(id));
       // Synthetic results precede any user text (matches OpenAI/Converse order).
-      const merged = [...missing.map(syntheticToolResult), ...pruned];
-      out.push({ role: "user", content: merged });
-      i += 1; // consumed the next message
+      out.push({
+        role: "user",
+        content: [...missing.map(syntheticToolResult), ...pruned],
+        demoted: false,
+      });
+      i = j + 1;
     } else {
-      // No following user turn: insert one carrying synthetic results.
-      out.push({ role: "user", content: pending.map(syntheticToolResult) });
+      // No real user turn follows: keep any demoted turns, then insert one
+      // carrying synthetic results for the dangling tool_use.
+      for (let k = i + 1; k < j; k++) out.push(turns[k] as Turn);
+      out.push({ role: "user", content: pending.map(syntheticToolResult), demoted: false });
+      i = j;
     }
   }
   return out;
@@ -322,32 +387,67 @@ const OPENAI_STRICT_UNSUPPORTED = new Set([
 ]);
 
 /**
- * Normalize a tool `input_schema` for a target dialect (TC3). Pure — returns a
- * new object, never mutates the input. Non-object inputs are returned as-is.
+ * Schema-object keys whose value is a MAP keyed by arbitrary names (property
+ * names, regex patterns, dependency names) rather than schema keywords. The
+ * strict-dialect keyword filter must never be applied to those keys: a property
+ * literally named `format`, `default`, `const`, `$defs`, etc. is a legitimate
+ * schema property, not an unsupported keyword.
  */
-export function normalizeToolSchema(schema: unknown, dialect: SchemaDialect): unknown {
-  if (schema === null || typeof schema !== "object") return schema;
-  if (Array.isArray(schema)) {
-    return schema.map((item) => normalizeToolSchema(item, dialect));
+const PROPERTY_NAME_MAP_KEYS = new Set([
+  "properties",
+  "$defs",
+  "definitions",
+  "patternProperties",
+  "dependentSchemas",
+  "dependencies",
+]);
+
+/** Normalize the entries of a property-name map (keys kept verbatim). */
+function normalizePropertyMap(value: unknown, dialect: SchemaDialect): unknown {
+  if (!isObject(value)) return normalizeSchemaNode(value, dialect);
+  const out: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(value)) {
+    out[key] = normalizeSchemaNode(child, dialect);
   }
-  const src = schema as Record<string, unknown>;
+  return out;
+}
+
+/** Normalize one JSON-Schema node (object/array/scalar), never mutating input. */
+function normalizeSchemaNode(value: unknown, dialect: SchemaDialect): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    return value.map((item) => normalizeSchemaNode(item, dialect));
+  }
+  const src = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   const strict = dialect === "openai-strict";
 
-  for (const [key, value] of Object.entries(src)) {
+  for (const [key, child] of Object.entries(src)) {
     // Both non-strict dialects strip only the top-level meta `$schema` URI; the
-    // strict dialect strips the wider unsupported-keyword set.
+    // strict dialect strips the wider unsupported-keyword set. Keyword stripping
+    // runs BEFORE the map check so a forbidden map keyword ($defs/definitions/
+    // patternProperties) is still dropped in strict mode.
     if (key === "$schema" && !strict) continue;
     if (strict && OPENAI_STRICT_UNSUPPORTED.has(key)) continue;
-    out[key] = normalizeToolSchema(value, dialect);
+    out[key] = PROPERTY_NAME_MAP_KEYS.has(key)
+      ? normalizePropertyMap(child, dialect)
+      : normalizeSchemaNode(child, dialect);
   }
 
   if (strict && out.type === "object") {
     // Strict mode: forbid extra properties and require every declared property.
     out.additionalProperties = false;
-    if (out.properties !== null && typeof out.properties === "object") {
-      out.required = Object.keys(out.properties as Record<string, unknown>);
+    if (isObject(out.properties)) {
+      out.required = Object.keys(out.properties);
     }
   }
   return out;
+}
+
+/**
+ * Normalize a tool `input_schema` for a target dialect (TC3). Pure — returns a
+ * new object, never mutates the input. Non-object inputs are returned as-is.
+ */
+export function normalizeToolSchema(schema: unknown, dialect: SchemaDialect): unknown {
+  return normalizeSchemaNode(schema, dialect);
 }

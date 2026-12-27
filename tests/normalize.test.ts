@@ -409,3 +409,177 @@ describe("systemFieldToText (TC5)", () => {
     expect(systemFieldToText(42)).toBe("");
   });
 });
+
+describe("normalizeForIrPaths — malformed content rejection", () => {
+  test("a user message with non-string/non-array content is a 400, not a 500", () => {
+    for (const bad of [{ weird: true }, 42, null, true]) {
+      expect(() => normalizeForIrPaths({ messages: [{ role: "user", content: bad }] })).toThrow(
+        "must be a string or an array of content blocks",
+      );
+    }
+  });
+
+  test("an assistant message with non-string/non-array content is a 400", () => {
+    expect(() => normalizeForIrPaths({ messages: [{ role: "assistant", content: 7 }] })).toThrow(
+      "must be a string or an array of content blocks",
+    );
+  });
+
+  test("unknown-role and system messages are not content-validated as turns", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        { role: "system", content: 42 }, // no system text -> skipped
+        { role: "tool", content: 42 }, // unknown role -> skipped
+        { role: "user", content: "ok" },
+      ],
+    });
+    expect(n.messages).toEqual([{ role: "user", content: "ok" }]);
+  });
+});
+
+describe("normalizeForIrPaths — whitespace-only text blocks", () => {
+  test("whitespace-only text blocks are stripped like empty ones", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "   \n\t" },
+            { type: "text", text: "kept" },
+          ],
+        },
+      ],
+    });
+    expect(n.messages).toEqual([{ role: "user", content: [{ type: "text", text: "kept" }] }]);
+  });
+
+  test("a message whose only text block is whitespace is dropped", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "  " }] },
+        { role: "user", content: "next" },
+      ],
+    });
+    expect(n.messages).toEqual([{ role: "user", content: "next" }]);
+  });
+
+  test("non-empty text is kept verbatim (no trimming of real content)", () => {
+    const n = normalizeForIrPaths({
+      messages: [{ role: "user", content: [{ type: "text", text: "  pad  " }] }],
+    });
+    expect(n.messages).toEqual([{ role: "user", content: [{ type: "text", text: "  pad  " }] }]);
+  });
+});
+
+describe("normalizeForIrPaths — seenUserTurn only after a non-empty user turn", () => {
+  test("a dropped empty user turn does not demote a following system message", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        { role: "user", content: "" }, // dropped, not a real user turn
+        { role: "system", content: "STILL LEADING" },
+        { role: "user", content: "hi" },
+      ],
+    });
+    expect(n.system).toEqual(["STILL LEADING"]);
+    expect(n.messages).toEqual([{ role: "user", content: "hi" }]);
+  });
+});
+
+describe("normalizeForIrPaths — demotion + tool pairing (no duplicate/synthetic results)", () => {
+  test("a demoted system message between tool_use and tool_result stays its own user turn", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        { role: "user", content: "go" },
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "t1", name: "Read", input: {} }],
+        },
+        { role: "system", content: "INJECTED" },
+        { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "42" }] },
+      ],
+    });
+    const roles = n.messages.map((m) => m.role);
+    // assistant -> user(demoted) -> user(real result); no synthetic injected.
+    expect(roles).toEqual(["user", "assistant", "user", "user"]);
+    const blocks = n.messages[3]?.content as Array<Record<string, unknown>>;
+    expect(blocks).toEqual([{ type: "tool_result", tool_use_id: "t1", content: "42" }]);
+    // The demoted text is preserved as its own turn, not hoisted.
+    expect(n.messages[2]?.content).toBe("INJECTED");
+    expect(n.system.join(" ")).not.toContain("INJECTED");
+    // Exactly one tool_result for t1 across the whole conversation.
+    const toolResults = n.messages.flatMap((m) =>
+      Array.isArray(m.content)
+        ? (m.content as Array<{ type: string }>).filter((b) => b.type === "tool_result")
+        : [],
+    );
+    expect(toolResults).toHaveLength(1);
+  });
+
+  test("orphan tool_result after a text-only assistant is pruned", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        { role: "assistant", content: [{ type: "text", text: "no tools" }] },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "ghost", content: "orphan" },
+            { type: "text", text: "kept" },
+          ],
+        },
+      ],
+    });
+    expect(n.messages[1]?.content).toEqual([{ type: "text", text: "kept" }]);
+  });
+
+  test("orphan tool_result on the very first message is pruned", () => {
+    const n = normalizeForIrPaths({
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "ghost", content: "orphan" }],
+        },
+      ],
+    });
+    expect(n.messages).toEqual([]);
+  });
+});
+
+describe("normalizeToolSchema — context-aware keyword filtering (strict)", () => {
+  test("property names that collide with unsupported keywords survive strict mode", () => {
+    const schema = {
+      type: "object",
+      properties: {
+        format: { type: "string" },
+        default: { type: "number" },
+        const: { type: "boolean" },
+        $defs: { type: "string" },
+      },
+      required: ["format"],
+    };
+    const out = normalizeToolSchema(schema, "openai-strict") as Record<string, unknown>;
+    const props = out.properties as Record<string, unknown>;
+    expect(Object.keys(props).sort()).toEqual(["$defs", "const", "default", "format"]);
+    // The property VALUES are schemas; a nested real `format` keyword is still stripped.
+    const formatProp = props.format as Record<string, unknown>;
+    expect(formatProp).toEqual({ type: "string" });
+    expect([...(out.required as string[])].sort()).toEqual(["$defs", "const", "default", "format"]);
+    expect(out.additionalProperties).toBe(false);
+  });
+
+  test("a real `format` KEYWORD is still stripped in strict mode", () => {
+    const out = normalizeToolSchema(
+      { type: "object", properties: { a: { type: "string", format: "email" } } },
+      "openai-strict",
+    ) as Record<string, unknown>;
+    const a = (out.properties as Record<string, unknown>).a as Record<string, unknown>;
+    expect("format" in a).toBe(false);
+  });
+
+  test("non-strict dialects still keep property names and keywords", () => {
+    const out = normalizeToolSchema(
+      { type: "object", properties: { format: { type: "string" } } },
+      "openai",
+    ) as Record<string, unknown>;
+    expect(Object.keys(out.properties as Record<string, unknown>)).toEqual(["format"]);
+  });
+});

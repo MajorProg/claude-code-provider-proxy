@@ -71,10 +71,13 @@ describe("anthropicToConverseRequest", () => {
       model: "m",
       messages: [
         {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "tu1", name: "calc", input: { a: 1 } }],
+        },
+        {
           role: "user",
           content: [
             { type: "image", source: { type: "base64", media_type: "image/png", data: "AAAA" } },
-            { type: "tool_use", id: "tu1", name: "calc", input: { a: 1 } },
             {
               type: "tool_result",
               tool_use_id: "tu1",
@@ -85,10 +88,11 @@ describe("anthropicToConverseRequest", () => {
         },
       ],
     } as never);
-    const blocks = body.messages[0]?.content as Record<string, unknown>[];
-    expect(blocks[0]).toEqual({ image: { format: "png", source: { bytes: "AAAA" } } });
-    expect(blocks[1]).toEqual({ toolUse: { toolUseId: "tu1", name: "calc", input: { a: 1 } } });
-    expect(blocks[2]).toEqual({
+    const useBlocks = body.messages[0]?.content as Record<string, unknown>[];
+    expect(useBlocks[0]).toEqual({ toolUse: { toolUseId: "tu1", name: "calc", input: { a: 1 } } });
+    const userBlocks = body.messages[1]?.content as Record<string, unknown>[];
+    expect(userBlocks[0]).toEqual({ image: { format: "png", source: { bytes: "AAAA" } } });
+    expect(userBlocks[1]).toEqual({
       toolResult: { toolUseId: "tu1", content: [{ text: "42" }], status: "error" },
     });
   });
@@ -97,6 +101,14 @@ describe("anthropicToConverseRequest", () => {
     const body = anthropicToConverseRequest({
       model: "m",
       messages: [
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "a", name: "t", input: {} },
+            { type: "tool_use", id: "b", name: "t", input: {} },
+            { type: "tool_use", id: "c", name: "t", input: {} },
+          ],
+        },
         {
           role: "user",
           content: [
@@ -111,7 +123,7 @@ describe("anthropicToConverseRequest", () => {
         },
       ],
     } as never);
-    const blocks = body.messages[0]?.content as Array<{ toolResult: { content: unknown } }>;
+    const blocks = body.messages[1]?.content as Array<{ toolResult: { content: unknown } }>;
     expect(blocks[0]?.toolResult.content).toEqual([{ text: "hi" }]);
     // Non-text/array content is JSON-stringified.
     expect(blocks[1]?.toolResult.content).toEqual([{ text: JSON.stringify({ nested: true }) }]);
@@ -336,12 +348,14 @@ describe("anthropicToOpenAIRequest", () => {
       {
         model: "m",
         messages: [
+          { role: "assistant", content: [{ type: "tool_use", id: "x", name: "t", input: {} }] },
           { role: "user", content: [{ type: "tool_result", tool_use_id: "x", content: "r" }] },
         ],
       } as never,
       "m",
     );
-    expect(body.messages).toEqual([{ role: "tool", tool_call_id: "x", content: "r" }]);
+    const toolMsg = body.messages.find((m) => m.role === "tool");
+    expect(toolMsg).toEqual({ role: "tool", tool_call_id: "x", content: "r" });
   });
 
   test("inference params (max_tokens/temperature/top_p/stop) map to OpenAI fields", () => {
@@ -400,10 +414,18 @@ describe("anthropicToOpenAIRequest", () => {
         model: "m",
         messages: [
           {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "a", name: "t", input: {} }],
+          },
+          {
             role: "user",
             content: [
               { type: "tool_result", tool_use_id: "a", content: [{ type: "text", text: "hi" }] },
             ],
+          },
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "b", name: "t", input: {} }],
           },
           {
             role: "user",
@@ -423,6 +445,10 @@ describe("anthropicToOpenAIRequest", () => {
       {
         model: "m",
         messages: [
+          {
+            role: "assistant",
+            content: [{ type: "tool_use", id: "c", name: "t", input: {} }],
+          },
           {
             role: "user",
             content: [

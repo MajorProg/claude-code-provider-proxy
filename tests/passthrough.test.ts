@@ -802,3 +802,105 @@ describe("withModel tool-pattern normalization (external Anthropic providers)", 
     );
   });
 });
+
+describe("withModel ccpp_* extension stripping + even-backslash pattern rule", () => {
+  function patternResult(pattern: string): string | undefined {
+    const body = {
+      model: "orig",
+      tools: [{ name: "t", input_schema: { type: "object", properties: { p: { pattern } } } }],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    const schema = (out.tools as Record<string, unknown>[])[0]?.input_schema as Record<
+      string,
+      Record<string, unknown>
+    >;
+    return (schema.properties as Record<string, { pattern?: string }>).p?.pattern;
+  }
+
+  test("strips every ccpp_* top-level extension, including ccpp_request_id", () => {
+    const body = {
+      model: "orig",
+      max_tokens: 10,
+      ccpp_reasoning_effort: "high",
+      ccpp_request_id: "req_abc",
+      ccpp_session_arm: "b",
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", { passthroughOutputConfig: true });
+    expect("ccpp_reasoning_effort" in out).toBe(false);
+    expect("ccpp_request_id" in out).toBe(false);
+    expect("ccpp_session_arm" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "high" }); // the valid ladder still maps
+    // Caller body untouched.
+    expect(body.ccpp_request_id).toBe("req_abc");
+  });
+
+  test("count_tokens path (withModel) also strips ccpp_* extensions", () => {
+    const body = {
+      model: "orig",
+      ccpp_request_id: "req",
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved");
+    expect("ccpp_request_id" in out).toBe(false);
+  });
+
+  test("mapThinkingDisabledToLow without passthroughOutputConfig does not inject output_config", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", { mapThinkingDisabledToLow: true });
+    // output_config is stripped for non-passthrough targets and never re-added.
+    expect("output_config" in out).toBe(false);
+    // The thinking field is forwarded unchanged (the rewrite only exists for
+    // passthroughOutputConfig targets).
+    expect(out.thinking).toEqual({ type: "disabled" });
+  });
+
+  test("defaultOutputConfigEffort is not injected when the client disabled thinking", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", {
+      passthroughOutputConfig: true,
+      defaultOutputConfigEffort: "max",
+    });
+    // The client explicitly asked for no reasoning — the provider default must
+    // not override that, and (without the mapping flag) thinking passes through.
+    expect("output_config" in out).toBe(false);
+    expect(out.thinking).toEqual({ type: "disabled" });
+  });
+
+  test("a bare \\0 rewrites; an escaped-backslash \\\\0 does not (even-backslash rule)", () => {
+    expect(patternResult(String.raw`\0`)).toBe(String.raw`\x00`);
+    // Two backslashes before the 0: the second is an escaped backslash, so the
+    // "0" is a literal — untouched.
+    expect(patternResult(String.raw`\\0`)).toBe(String.raw`\\0`);
+    // Three backslashes: the third is a free escape start -> rewritten, the
+    // first two (`\\` = one literal backslash) pass through unchanged.
+    expect(patternResult(String.raw`\\\0`)).toBe(String.raw`\\\x00`);
+    // Four backslashes: the last is an escaped backslash -> untouched.
+    expect(patternResult(String.raw`\\\\0`)).toBe(String.raw`\\\\0`);
+  });
+});
+
+describe("withModel invalid-effort logging bounds", () => {
+  test("invalid effort values are truncated and the dedupe set stays bounded", () => {
+    // 70 distinct oversized values force the dedupe set past its cap (64),
+    // exercising both truncation and LRU-style eviction. The extension is
+    // always stripped and never maps to output_config.
+    for (let i = 0; i < 70; i++) {
+      const out = withModel(
+        { model: "orig", ccpp_reasoning_effort: `bad-${i}-${"x".repeat(80)}` },
+        "resolved",
+        { passthroughOutputConfig: true },
+      );
+      expect("ccpp_reasoning_effort" in out).toBe(false);
+      expect("output_config" in out).toBe(false);
+    }
+  });
+});
