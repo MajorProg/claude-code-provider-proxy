@@ -731,6 +731,15 @@ async function drainStream(stream: ReadableStream<Uint8Array>): Promise<string> 
   return out;
 }
 
+/** Poll until a condition holds (avoids fixed-sleep timing flakiness). */
+async function waitForCondition(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitForCondition timed out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
 describe("openAiStreamToAnthropicSse multi-chunk tool-call reassembly (G3)", () => {
   test("three split fragments for tool 0 + a second tool 1 -> ordered blocks, joined JSON", async () => {
     const enc = new TextEncoder();
@@ -885,5 +894,337 @@ describe("openAiStreamToAnthropicSse cached-input framing + clamp (G5)", () => {
     expect(usage?.input_tokens).toBe(0);
     expect(usage?.cache_read_input_tokens).toBe(50);
     expect(usage).toMatchObject({ output_tokens: 3 });
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * Wave 1 audit fixes: tool-call id/name buffering, default tool_use stop
+ * reason, z.ai error pump teardown, redirect body cancel, malformed
+ * Converse headers, synthetic tool id, and streaming backpressure.
+ * ------------------------------------------------------------------ */
+
+describe("openAiStreamToAnthropicSse tool-call id/name split + default stop reason", () => {
+  test("id arriving before name buffers args until the name arrives (no empty name)", async () => {
+    const enc = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{\\"a\\""}}]},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":":1}"}}]},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const ch of chunks) c.enqueue(enc.encode(ch));
+        c.close();
+      },
+    });
+    const out = await drainStream(openAiStreamToAnthropicSse(body, "m"));
+    const events = parseSseEvents(out);
+    const starts = toolUseStarts(events);
+    expect(starts).toHaveLength(1);
+    expect(starts[0]?.data.content_block).toMatchObject({
+      type: "tool_use",
+      id: "call_1",
+      name: "lookup",
+    });
+    expect(inputJsonByBlock(events).get(0)).toBe('{"a":1}');
+  });
+
+  test("an id-only tool call (no name ever) still closes with its real id", async () => {
+    const enc = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_x","function":{"arguments":"{}"}}]},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls","index":0}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const ch of chunks) c.enqueue(enc.encode(ch));
+        c.close();
+      },
+    });
+    const out = await drainStream(openAiStreamToAnthropicSse(body, "m"));
+    const starts = toolUseStarts(parseSseEvents(out));
+    expect(starts).toHaveLength(1);
+    expect(starts[0]?.data.content_block).toMatchObject({ type: "tool_use", id: "call_x" });
+  });
+
+  test("tool_calls stream with no finish_reason still stops with tool_use", async () => {
+    const enc = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{}"}}]},"index":0}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        for (const ch of chunks) c.enqueue(enc.encode(ch));
+        c.close();
+      },
+    });
+    const out = await drainStream(openAiStreamToAnthropicSse(body, "m"));
+    expect(out).toContain('"stop_reason":"tool_use"');
+  });
+
+  test("z.ai stream-error fail() updates usage before failing and cancels the upstream reader", async () => {
+    const enc = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"par"},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{},"finish_reason":"network_error","index":0}],"usage":{"completion_tokens":42}}\n\n',
+      'data: {"choices":[{"delta":{"content":"SHOULD_NOT_APPEAR"},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"SHOULD_NOT_APPEAR"},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"SHOULD_NOT_APPEAR"},"index":0}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"SHOULD_NOT_APPEAR"},"index":0}]}\n\n',
+    ];
+    let pulls = 0;
+    let cancelled = false;
+    const upstream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (pulls < chunks.length) {
+            c.enqueue(enc.encode(chunks[pulls] as string));
+            pulls++;
+          } else {
+            c.close();
+          }
+        },
+        cancel() {
+          cancelled = true;
+          // A rejecting upstream cancel must still be swallowed during teardown.
+          return Promise.reject(new Error("cancel failed"));
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const out = await drainStream(openAiStreamToAnthropicSse(upstream, "m", 0, true));
+    expect(cancelled).toBe(true);
+    expect(pulls).toBeLessThan(chunks.length);
+    expect(out).not.toContain("SHOULD_NOT_APPEAR");
+    const events = parseSseEvents(out);
+    const errorIdx = events.findIndex((e) => e.event === "error");
+    expect(errorIdx).toBeGreaterThan(0);
+    const usageBeforeError = events
+      .slice(0, errorIdx)
+      .reverse()
+      .find(
+        (e) =>
+          e.event === "message_delta" &&
+          (e.data.usage as { output_tokens?: number } | undefined)?.output_tokens === 42,
+      );
+    expect(usageBeforeError).toBeDefined();
+  });
+});
+
+describe("postJson redirect body cancellation", () => {
+  test("cancels the refused redirect response body even when cancel rejects", async () => {
+    let cancelled = false;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start() {},
+        cancel() {
+          cancelled = true;
+          return Promise.reject(new Error("cancel failed"));
+        },
+      });
+      return new Response(stream, {
+        status: 302,
+        headers: { location: "https://evil.example.test/" },
+      });
+    }) as unknown as typeof fetch;
+    await expect(postJson("https://api.example.test/x", {}, "{}")).rejects.toBeInstanceOf(
+      UpstreamRedirectError,
+    );
+    expect(cancelled).toBe(true);
+  });
+});
+
+describe("EventStreamDecoder malformed header bounds", () => {
+  /** Build a frame with explicit arbitrary header bytes and optional payload. */
+  function encodeRawFrame(
+    headerBytes: Uint8Array,
+    payloadBytes: Uint8Array = new Uint8Array(0),
+  ): Uint8Array {
+    const totalLen = 12 + headerBytes.length + payloadBytes.length + 4;
+    const buf = new Uint8Array(totalLen);
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(0, totalLen);
+    dv.setUint32(4, headerBytes.length);
+    dv.setUint32(8, 0);
+    buf.set(headerBytes, 12);
+    buf.set(payloadBytes, 12 + headerBytes.length);
+    dv.setUint32(totalLen - 4, 0);
+    return buf;
+  }
+
+  test("headersLen > totalLen - 16 is rejected without RangeError or scanning the next frame", () => {
+    const corrupt = new Uint8Array(20);
+    const dv = new DataView(corrupt.buffer);
+    dv.setUint32(0, 20); // totalLen
+    dv.setUint32(4, 8); // headersLen 8 > 20 - 16 = 4
+    const valid = encodeFrame("messageStop", { stopReason: "end_turn" });
+    const combined = new Uint8Array(corrupt.length + valid.length);
+    combined.set(corrupt, 0);
+    combined.set(valid, corrupt.length);
+    const decoder = new EventStreamDecoder();
+    expect(() => decoder.push(combined)).not.toThrow();
+    expect(decoder.push(combined)).toEqual([]);
+  });
+
+  test("a truncated header name is rejected without throwing", () => {
+    const header = Uint8Array.from([5, 0x3a]); // nameLen=5 but only 1 byte remains
+    expect(new EventStreamDecoder().push(encodeRawFrame(header))).toEqual([]);
+  });
+
+  test("a truncated length-prefixed header value is rejected", () => {
+    const name = new TextEncoder().encode(":event-type");
+    const header = Uint8Array.from([name.length, ...name, 7, 0x00]); // only 1 of 2 len bytes
+    expect(new EventStreamDecoder().push(encodeRawFrame(header))).toEqual([]);
+  });
+
+  test("a header value longer than the header block is rejected", () => {
+    const name = new TextEncoder().encode(":event-type");
+    const header = Uint8Array.from([name.length, ...name, 7, 0x00, 0x64]); // claims 100 bytes
+    expect(new EventStreamDecoder().push(encodeRawFrame(header))).toEqual([]);
+  });
+
+  test("a fixed-size header value truncated at the block boundary is rejected", () => {
+    const header = Uint8Array.from([2, 0x3a, 0x78, 2]); // name ":x", type byte, no value byte
+    expect(new EventStreamDecoder().push(encodeRawFrame(header))).toEqual([]);
+  });
+});
+
+describe("converseStreamToAnthropicSse synthetic tool-use id fallback", () => {
+  test("missing toolUseId falls back to a sanitized id derived from the name", async () => {
+    const frames = [
+      encodeFrame("messageStart", { role: "assistant" }),
+      encodeFrame("contentBlockStart", {
+        contentBlockIndex: 0,
+        start: { toolUse: { name: "get.weather" } },
+      }),
+      encodeFrame("contentBlockDelta", {
+        contentBlockIndex: 0,
+        delta: { toolUse: { input: "{}" } },
+      }),
+      encodeFrame("contentBlockStop", { contentBlockIndex: 0 }),
+      encodeFrame("contentBlockStart", {
+        contentBlockIndex: 1,
+        start: { toolUse: {} },
+      }),
+      encodeFrame("contentBlockStop", { contentBlockIndex: 1 }),
+      encodeFrame("messageStop", { stopReason: "tool_use" }),
+    ];
+    const whole = concat(frames);
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(whole);
+        c.close();
+      },
+    });
+    const starts = toolUseStarts(
+      parseSseEvents(await drainStream(converseStreamToAnthropicSse(body, "m"))),
+    );
+    expect(starts).toHaveLength(2);
+    const ids = starts.map((s) => (s.data.content_block as { id?: string } | undefined)?.id);
+    expect(ids).toEqual(["get_weather", "tool_call"]);
+  });
+});
+
+describe("streaming pumps respect consumer backpressure", () => {
+  test("openAiStreamToAnthropicSse pauses upstream reads while no one consumes", async () => {
+    const enc = new TextEncoder();
+    const total = 20;
+    let pulls = 0;
+    const upstream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (pulls < total) {
+            pulls++;
+            c.enqueue(
+              enc.encode(`data: {"choices":[{"delta":{"content":"c${pulls}"},"index":0}]}\n\n`),
+            );
+          } else {
+            c.enqueue(
+              enc.encode('data: {"choices":[{"delta":{},"finish_reason":"stop","index":0}]}\n\n'),
+            );
+            c.enqueue(enc.encode("data: [DONE]\n\n"));
+            c.close();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const sse = openAiStreamToAnthropicSse(upstream, "m");
+    // Wait until the pump has taken the first chunk, then yield once to confirm
+    // it pauses there instead of draining the rest.
+    await waitForCondition(() => pulls >= 1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pulls).toBe(1);
+    // Draining releases backpressure and delivers the rest.
+    const out = await drainStream(sse);
+    expect(out).toContain("c1");
+    expect(out).toContain("event: message_stop");
+  });
+
+  test("converseStreamToAnthropicSse pauses upstream reads while no one consumes", async () => {
+    const frames: Uint8Array[] = [encodeFrame("messageStart", { role: "assistant" })];
+    for (let i = 0; i < 20; i++) {
+      frames.push(
+        encodeFrame("contentBlockDelta", {
+          contentBlockIndex: 0,
+          delta: { text: `c${i + 1}` },
+        }),
+      );
+    }
+    frames.push(encodeFrame("messageStop", { stopReason: "end_turn" }));
+    let pulls = 0;
+    const upstream = new ReadableStream<Uint8Array>(
+      {
+        pull(c) {
+          if (pulls < frames.length) {
+            c.enqueue(frames[pulls] as Uint8Array);
+            pulls++;
+          } else {
+            c.close();
+          }
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const sse = converseStreamToAnthropicSse(upstream, "m");
+    await waitForCondition(() => pulls >= 1);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(pulls).toBe(1);
+    const out = await drainStream(sse);
+    expect(out).toContain("c1");
+    expect(out).toContain("event: message_stop");
+  });
+});
+
+describe("openAiStreamToAnthropicSse trailing event flush (no blank-line terminator)", () => {
+  test("flushes a final unterminated event through the pump", async () => {
+    const enc = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc.encode('data: {"choices":[{"delta":{"content":"tail"},"index":0}]}'));
+        c.close();
+      },
+    });
+    const out = await drainStream(openAiStreamToAnthropicSse(body, "m"));
+    expect(out).toContain('"text":"tail"');
+    expect(out).toContain("event: message_stop");
+  });
+
+  test("an unterminated zai error finish_reason fails without a message_stop", async () => {
+    const enc = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(
+          enc.encode('data: {"choices":[{"delta":{},"finish_reason":"network_error","index":0}]}'),
+        );
+        c.close();
+      },
+    });
+    const out = await drainStream(openAiStreamToAnthropicSse(body, "m", 0, true));
+    expect(out).toContain("event: error");
+    expect(out).not.toContain("event: message_stop");
   });
 });

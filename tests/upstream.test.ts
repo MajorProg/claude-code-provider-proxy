@@ -10,6 +10,7 @@ import {
   postJson,
   preconnectOrigin,
   readWithIdleTimeout,
+  UpstreamRequestError,
 } from "../src/http/upstream.ts";
 
 const realFetch = globalThis.fetch;
@@ -62,7 +63,25 @@ describe("postJson", () => {
     expect(calls).toBe(1);
   });
 
-  test("PC2: connection errors are still retried even when retryTransientStatus is false", async () => {
+  test("PC2: retryTransientStatus:false does NOT replay the body on a pre-header connection error", async () => {
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      throw new Error("ECONNRESET");
+    }) as unknown as typeof fetch;
+    // Default retryConnectionErrors is tied to retryTransientStatus: a message
+    // body is never replayed on a connection reset/timeout either (the upstream
+    // may have received and billed the generation before headers were lost).
+    const err = await postJson("https://x.test/stream", {}, "{}", {
+      maxRetries: 2,
+      retryTransientStatus: false,
+    }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(UpstreamRequestError);
+    expect((err as UpstreamRequestError).attempts).toBe(1);
+    expect(calls).toBe(1);
+  });
+
+  test("retryConnectionErrors:true opts in to retrying pre-header connection errors", async () => {
     let calls = 0;
     globalThis.fetch = (async () => {
       calls++;
@@ -72,8 +91,8 @@ describe("postJson", () => {
     const res = await postJson("https://x.test/stream", {}, "{}", {
       maxRetries: 2,
       retryTransientStatus: false,
+      retryConnectionErrors: true,
     });
-    // A pre-response connection error is safe to retry (no processing happened).
     expect(res.status).toBe(200);
     expect(calls).toBe(2);
   });
@@ -162,6 +181,116 @@ describe("postJson", () => {
     });
     expect(res.status).toBe(200);
     expect(calls).toBe(2);
+  });
+
+  test("aborting during a Retry-After sleep rejects promptly (no 30s hang)", async () => {
+    const ac = new AbortController();
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      const stream = new ReadableStream<Uint8Array>({
+        start() {},
+        cancel() {
+          // Abort on the next macrotask, while postJson is inside the
+          // Retry-After sleep.
+          setTimeout(() => ac.abort(new Error("client went away")), 0);
+        },
+      });
+      return new Response(stream, { status: 429, headers: { "retry-after": "30" } });
+    }) as unknown as typeof fetch;
+    const pending = postJson("https://x.test/api", {}, "{}", {
+      signal: ac.signal,
+      maxRetries: 2,
+    });
+    const outcome = await Promise.race([
+      pending.then(
+        () => "resolved",
+        (err: unknown) => err,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 300)),
+    ]);
+    expect(outcome).toBeInstanceOf(Error);
+    expect((outcome as Error).message).toBe("client went away");
+    expect(calls).toBe(1);
+  });
+
+  test("aborting after headers aborts the upstream response body (listener handed off)", async () => {
+    let upstreamError: ((err: unknown) => void) | undefined;
+    let fetchSignal: AbortSignal | undefined;
+    globalThis.fetch = (async (_url: string, init?: RequestInit) => {
+      fetchSignal = init?.signal ?? undefined;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          upstreamError = (err) => controller.error(err);
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "x-upstream": "yes" } });
+    }) as unknown as typeof fetch;
+    const ac = new AbortController();
+    const res = await postJson("https://x.test/stream", {}, "{}", { signal: ac.signal });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("x-upstream")).toBe("yes");
+    expect(fetchSignal?.aborted).toBe(false);
+    // Mirror real fetch: aborting the fetch signal errors the response body.
+    fetchSignal?.addEventListener("abort", () => upstreamError?.(new Error("aborted by client")));
+    const reader = res.body?.getReader();
+    ac.abort(new Error("client gone"));
+    expect(fetchSignal?.aborted).toBe(true);
+    await expect(reader?.read()).rejects.toThrow(/aborted by client/);
+  });
+
+  test("reads a body through the abort-cleanup wrapper and removes the listener on completion", async () => {
+    globalThis.fetch = (async () =>
+      new Response("ok", {
+        status: 200,
+        headers: { "content-type": "text/plain" },
+      })) as unknown as typeof fetch;
+    const ac = new AbortController();
+    const res = await postJson("https://x.test/api", {}, "{}", { signal: ac.signal });
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toBe("text/plain");
+    expect(await res.text()).toBe("ok");
+    // Aborting after the body completed is a harmless no-op (listener removed).
+    expect(() => ac.abort()).not.toThrow();
+  });
+
+  test("a null-body response with a signal resolves without wrapping and cleans up", async () => {
+    globalThis.fetch = (async () => new Response(null, { status: 204 })) as unknown as typeof fetch;
+    const ac = new AbortController();
+    const res = await postJson("https://x.test/api", {}, "{}", { signal: ac.signal });
+    expect(res.status).toBe(204);
+    expect(res.body).toBeNull();
+    ac.abort();
+  });
+
+  test("cancelling the response body releases the upstream reader (resolving and rejecting)", async () => {
+    let cancelledResolve = false;
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start() {},
+        cancel() {
+          cancelledResolve = true;
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+    const ac = new AbortController();
+    const res1 = await postJson("https://x.test/api", {}, "{}", { signal: ac.signal });
+    await res1.body?.cancel();
+    expect(cancelledResolve).toBe(true);
+
+    globalThis.fetch = (async () => {
+      const stream = new ReadableStream<Uint8Array>({
+        start() {},
+        cancel() {
+          return Promise.reject(new Error("upstream cancel failed"));
+        },
+      });
+      return new Response(stream, { status: 200 });
+    }) as unknown as typeof fetch;
+    const res2 = await postJson("https://x.test/api", {}, "{}", { signal: ac.signal });
+    // A rejecting upstream cancel must not reject the client cancel.
+    await expect(res2.body?.cancel()).resolves.toBeUndefined();
   });
 });
 

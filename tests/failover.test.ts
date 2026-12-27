@@ -181,12 +181,12 @@ describe("pre-stream failover via createFetchHandler", () => {
   });
 
   test("connect exhaustion advances to the next attempt (key)", async () => {
-    // postJson retries network errors 3x per attempt — three error specs exhaust
-    // zai's primary key at the connect level; the next attempt (zai secondary)
+    // Message path callers pass retryTransientStatus:false, so postJson also
+    // disables pre-header connection-error replay (one fetch per attempt — a
+    // non-idempotent message body is never replayed). The connect error on
+    // zai's primary key advances to the next attempt (zai secondary), which
     // succeeds on its first try.
     const mock = installFetchMock([
-      { error: "connect ECONNREFUSED" },
-      { error: "connect ECONNREFUSED" },
       { error: "connect ECONNREFUSED" },
       { status: 200, json: ANTHROPIC_OK },
     ]);
@@ -195,9 +195,9 @@ describe("pre-stream failover via createFetchHandler", () => {
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
       );
       expect(res.status).toBe(200);
-      expect(mock.requests).toHaveLength(4);
-      expect(mock.requests[3]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages");
-      expect(mock.requests[3]?.headers.authorization).toBe("Bearer secondary-key");
+      expect(mock.requests).toHaveLength(2);
+      expect(mock.requests[1]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages");
+      expect(mock.requests[1]?.headers.authorization).toBe("Bearer secondary-key");
     } finally {
       mock.restore();
     }

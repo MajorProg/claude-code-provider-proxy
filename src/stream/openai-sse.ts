@@ -90,7 +90,11 @@ export class SseLineParser {
   // Per-instance decoder: a shared module-level TextDecoder with {stream:true}
   // carries partial multi-byte UTF-8 state across calls, so sharing it between
   // concurrent streams corrupts interleaved output. One decoder per parser.
-  private readonly decoder = new TextDecoder();
+  private readonly decoder: TextDecoder;
+
+  constructor() {
+    this.decoder = new TextDecoder();
+  }
 
   /**
    * SR7: hard cap on the raw unparsed buffer (a pending partial line) AND on the
@@ -199,18 +203,25 @@ export function openAiStreamToAnthropicSse(
   let thinkingBlockIndex: number | undefined;
   let textBlockIndex: number | undefined;
   // OpenAI tool-call index -> streamed tool-call state (SR8). The Anthropic
-  // block is opened lazily once an id is known; arg fragments arriving before
-  // the id are buffered in `pendingArgs`.
+  // block is opened lazily once BOTH a non-empty id and a non-empty name are
+  // known (some providers split them across chunks, in either order); any
+  // fragments arriving before then are buffered in `pendingArgs`.
   interface ToolCallEntry {
     blockIdx: number | undefined;
     pendingArgs: string;
+    id: string;
     name: string;
   }
   const toolBlocks = new Map<number, ToolCallEntry>();
   let stopReason: ReturnType<typeof mapOpenAIFinishReason> = "end_turn";
+  // Whether an explicit upstream finish_reason was seen (vs stream just ending).
+  let sawFinishReason = false;
   // SR11: set once a finish_reason arrives; late trailing deltas are then
   // ignored so they can't reopen content out of R4 order.
   let finished = false;
+  // Set on a z.ai in-stream error finish_reason: the pump stops reading and
+  // cancels the upstream reader once the current payload finishes.
+  let terminated = false;
   let outputTokens = 0;
   let inputTokens = 0;
   let cacheReadTokens: number | undefined;
@@ -253,16 +264,29 @@ export function openAiStreamToAnthropicSse(
     }
   };
 
+  // Open a streamed tool-call block once both id and name are known. Returns
+  // true when the block is open (either already or opened now).
+  const openToolEntry = (entry: ToolCallEntry): boolean => {
+    if (entry.blockIdx !== undefined) return true;
+    if (entry.id.length === 0 || entry.name.length === 0) return false;
+    entry.blockIdx = emitter.startToolUseBlock(sanitizeToolCallId(entry.id), entry.name);
+    if (entry.pendingArgs.length > 0) {
+      emitter.appendToolInputJson(entry.blockIdx, entry.pendingArgs);
+      entry.pendingArgs = "";
+    }
+    return true;
+  };
+
   const closeAllBlocks = (): void => {
     closeThinking();
     closeText();
     for (const entry of toolBlocks.values()) {
-      // SR8: a tool call that streamed args/name but never an id still needs a
-      // block so its arguments aren't silently dropped — open it now with a
-      // stable synthetic id derived from the accumulated name.
+      // SR8: a tool call that never received both id + name still needs a block
+      // so its arguments aren't silently dropped — open it now with the real id
+      // when present, else a stable synthetic id derived from the name.
       if (entry.blockIdx === undefined) {
         entry.blockIdx = emitter.startToolUseBlock(
-          sanitizeToolCallId(entry.name || "tool_call"),
+          sanitizeToolCallId(entry.id || entry.name || "tool_call"),
           entry.name,
         );
         if (entry.pendingArgs.length > 0) {
@@ -273,6 +297,17 @@ export function openAiStreamToAnthropicSse(
       emitter.stopBlock(entry.blockIdx);
     }
     toolBlocks.clear();
+  };
+
+  // SR3: keep the emitter's best-effort cumulative usage current so a periodic
+  // message_delta (and any early-death usage) reflects progress. Prefer real
+  // upstream output tokens; fall back to the char estimate.
+  const syncUsage = (): void => {
+    const runningOutput = outputTokens > 0 ? outputTokens : estimateTokensFromChars(outputChars);
+    const reportedInput = reportedInputTokens();
+    emitter.updateUsage(runningOutput, reportedInput > 0 ? reportedInput : undefined, {
+      ...(cacheReadTokens !== undefined ? { cacheReadInputTokens: cacheReadTokens } : {}),
+    });
   };
 
   const handleChunk = (chunk: OpenAIStreamChunk): void => {
@@ -348,27 +383,21 @@ export function openAiStreamToAnthropicSse(
       const oaiIndex = tc.index ?? 0;
       let entry = toolBlocks.get(oaiIndex);
       if (entry === undefined) {
-        entry = { blockIdx: undefined, pendingArgs: "", name: "" };
+        entry = { blockIdx: undefined, pendingArgs: "", id: "", name: "" };
         toolBlocks.set(oaiIndex, entry);
       }
+      if (typeof tc.id === "string" && tc.id.length > 0) entry.id = tc.id;
       if (tc.function?.name) entry.name = tc.function.name;
-      const rawId = tc.id;
-      if (entry.blockIdx === undefined && typeof rawId === "string" && rawId.length > 0) {
-        // SR8: id now known -> open the block with the sanitized id (G3) and
-        // flush any argument fragments that arrived before the id.
-        entry.blockIdx = emitter.startToolUseBlock(sanitizeToolCallId(rawId), entry.name);
-        if (entry.pendingArgs.length > 0) {
-          emitter.appendToolInputJson(entry.blockIdx, entry.pendingArgs);
-          entry.pendingArgs = "";
-        }
-      }
+      // Open only once both id and name are known; a late name arriving after
+      // the id is therefore preserved instead of opening an empty-name block.
+      const opened = openToolEntry(entry);
       const argFragment = tc.function?.arguments;
       if (argFragment) {
         outputChars += argFragment.length;
-        if (entry.blockIdx === undefined) {
+        if (!opened) {
           entry.pendingArgs += argFragment; // buffer until the block opens
         } else {
-          emitter.appendToolInputJson(entry.blockIdx, argFragment);
+          emitter.appendToolInputJson(entry.blockIdx as number, argFragment);
         }
       }
     }
@@ -386,22 +415,20 @@ export function openAiStreamToAnthropicSse(
             kind: zaiErr.kind,
             model,
           });
+          // Include this final chunk's usage before failing, then stop the
+          // pump/upstream reader so no further tokens are consumed.
+          syncUsage();
           emitter.fail(zaiErr.message, zaiErr.anthropicErrorType);
+          terminated = true;
           return;
         }
       }
       stopReason = mapOpenAIFinishReason(choice.finish_reason);
+      sawFinishReason = true;
       finished = true; // SR11: subsequent late deltas are ignored (R4 ordering)
     }
 
-    // SR3: keep the emitter's best-effort cumulative usage current so a
-    // periodic message_delta (and any early-death usage) reflects progress.
-    // Prefer real upstream output tokens; fall back to the char estimate.
-    const runningOutput = outputTokens > 0 ? outputTokens : estimateTokensFromChars(outputChars);
-    const reportedInput = reportedInputTokens();
-    emitter.updateUsage(runningOutput, reportedInput > 0 ? reportedInput : undefined, {
-      ...(cacheReadTokens !== undefined ? { cacheReadInputTokens: cacheReadTokens } : {}),
-    });
+    syncUsage();
   };
 
   const pump = async (): Promise<void> => {
@@ -410,6 +437,15 @@ export function openAiStreamToAnthropicSse(
     emitter.setOnCancel(() => {
       void reader.cancel().catch(() => {});
     });
+    // Cancel the upstream reader on an in-stream error; a failing cancel must
+    // never mask the client-facing typed error event.
+    const cancelReader = async (): Promise<void> => {
+      try {
+        await reader.cancel();
+      } catch {
+        // Upstream teardown failure is irrelevant to the stream error already surfaced.
+      }
+    };
     try {
       const processPayload = (payload: string): void => {
         if (payload === "[DONE]") return;
@@ -428,11 +464,32 @@ export function openAiStreamToAnthropicSse(
         const { done, value } = await readWithIdleTimeout(reader);
         if (done) break;
         if (!value) continue;
-        for (const payload of parser.push(value)) processPayload(payload);
+        for (const payload of parser.push(value)) {
+          processPayload(payload);
+          if (terminated) break;
+          // Backpressure: pause upstream reads while the consumer is slow.
+          await emitter.waitForDrain();
+          if (terminated) break;
+        }
+        if (terminated) {
+          await cancelReader();
+          return;
+        }
       }
       // Flush a final event that lacked a trailing blank-line terminator (SR6).
-      for (const payload of parser.flush()) processPayload(payload);
+      for (const payload of parser.flush()) {
+        processPayload(payload);
+        if (terminated) break;
+        await emitter.waitForDrain();
+      }
+      if (terminated) {
+        await cancelReader();
+        return;
+      }
       ensureStarted();
+      // A tool_calls stream that ends without an explicit finish_reason still
+      // produced tool_use blocks -> the Anthropic stop reason must be tool_use.
+      if (!sawFinishReason && toolBlocks.size > 0) stopReason = "tool_use";
       closeAllBlocks();
       // PC7: if the upstream never reported usage, estimate output tokens from
       // the accumulated output characters so telemetry isn't a misleading 0.
@@ -444,6 +501,7 @@ export function openAiStreamToAnthropicSse(
         ...(cacheReadTokens !== undefined ? { cacheReadInputTokens: cacheReadTokens } : {}),
       });
     } catch (err) {
+      if (terminated) return;
       ensureStarted();
       await reader.cancel(err).catch(() => {});
       emitter.fail(err instanceof Error ? err.message : "stream error");

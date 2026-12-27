@@ -132,11 +132,20 @@ export interface PostJsonOptions {
    * request body (PC2). Default `true` for non-streaming requests. Streaming
    * callers MUST pass `false`: a transient status means the upstream already
    * received (and may have partially processed) the request, so replaying the
-   * body risks a duplicated/double-billed generation. Pre-response *connection*
-   * errors (thrown before any response) are still retried regardless, since no
-   * processing occurred.
+   * body risks a duplicated/double-billed generation.
    */
   retryTransientStatus?: boolean;
+  /**
+   * Whether to retry a request whose fetch threw before any response headers
+   * arrived (connection reset / pre-header timeout). Defaults to the value of
+   * {@link retryTransientStatus}: callers that disabled status replay for a
+   * non-idempotent message body (`passthrough`/`converse`/`mantle`) therefore
+   * also never replay that body on a pre-header connection error or timeout —
+   * the upstream may have received and billed the generation even though no
+   * headers came back. `count_tokens` leaves the default `true` and may retry.
+   * Set explicitly to `true` only for idempotent/non-billed requests.
+   */
+  retryConnectionErrors?: boolean;
   /**
    * Whether a 429 is retried in place (default `true`). Message-path callers
    * pass `false` so 429s are owned by the failover engine instead: a 429 is the
@@ -171,15 +180,16 @@ export async function postJson(
   const maxRetries = options.maxRetries ?? 2;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIME_TO_HEADERS_MS;
   const retryTransientStatus = options.retryTransientStatus ?? true;
+  const retryConnectionErrors = options.retryConnectionErrors ?? retryTransientStatus;
   const retryRateLimit = options.retryRateLimit ?? true;
   let lastError: unknown;
+  let attemptsMade = 0;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     // If the client already went away, stop before spending another attempt.
     if (options.signal?.aborted) {
-      throw options.signal.reason instanceof Error
-        ? options.signal.reason
-        : new Error("Request aborted by client");
+      throw abortReason(options.signal);
     }
+    attemptsMade++;
     const controller = new AbortController();
     const onAbort = (): void => controller.abort(options.signal?.reason);
     options.signal?.addEventListener("abort", onAbort, { once: true });
@@ -190,6 +200,7 @@ export async function postJson(
       () => controller.abort(new Error("Upstream timed out waiting for response headers")),
       timeoutMs,
     );
+    let handoffListener = false;
     try {
       const res = await fetch(url, {
         method: "POST",
@@ -209,6 +220,8 @@ export async function postJson(
       clearTimeout(timer);
       // A3: refuse a redirect rather than following it (see `redirect: "manual"`).
       if (res.status >= 300 && res.status < 400) {
+        // Release the refused response body before throwing.
+        await res.body?.cancel().catch(() => {});
         throw new UpstreamRedirectError(url, res.status, res.headers.get("location") ?? undefined);
       }
       const rateLimited = res.status === 429 && !retryRateLimit;
@@ -235,8 +248,18 @@ export async function postJson(
         });
         // Release the connection without buffering the discarded body.
         await res.body?.cancel().catch(() => {});
-        await sleep(delayMs);
+        await sleep(delayMs, options.signal);
         continue;
+      }
+      // Hand the inbound abort listener off to the response body lifecycle so a
+      // client disconnect AFTER headers still aborts the upstream body read.
+      if (options.signal) {
+        handoffListener = true;
+        const signal = options.signal;
+        const abortListener = onAbort;
+        return bindBodyAbortCleanup(res, () => {
+          signal.removeEventListener("abort", abortListener);
+        });
       }
       return res;
     } catch (err) {
@@ -247,21 +270,20 @@ export async function postJson(
       lastError = err;
       // A client-driven abort is terminal — don't retry it.
       if (options.signal?.aborted) throw err;
-      if (attempt < maxRetries) {
-        logger.warn("upstream request error, retrying", {
-          url,
-          attempt: attempt + 1,
-          maxRetries,
-          message: errorMessage(err),
-        });
-        await sleep(backoffDelay(attempt));
-      }
+      if (!retryConnectionErrors || attempt >= maxRetries) break;
+      logger.warn("upstream request error, retrying", {
+        url,
+        attempt: attempt + 1,
+        maxRetries,
+        message: errorMessage(err),
+      });
+      await sleep(backoffDelay(attempt), options.signal);
     } finally {
       clearTimeout(timer);
-      options.signal?.removeEventListener("abort", onAbort);
+      if (!handoffListener) options.signal?.removeEventListener("abort", onAbort);
     }
   }
-  throw new UpstreamRequestError(url, maxRetries + 1, { cause: lastError });
+  throw new UpstreamRequestError(url, attemptsMade, { cause: lastError });
 }
 
 /**
@@ -366,8 +388,77 @@ export function parseRetryAfter(
   return Math.max(0, dateMs - nowMs);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Normalize an AbortSignal's reason into a clean Error. */
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error ? signal.reason : new Error("Request aborted by client");
+}
+
+/**
+ * Sleep `ms` milliseconds, rejecting immediately if `signal` aborts. Used for
+ * retry backoff / Retry-After waits so a client disconnect never leaves the
+ * request hanging for up to 30s.
+ */
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal));
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const onAbort = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(abortReason(signal as AbortSignal));
+    };
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
+ * Tie the inbound abort listener to the response body lifecycle: cleanup runs
+ * when the body completes, errors, or is cancelled. The wrapper is pull-driven
+ * (preserves backpressure) and only constructed when an inbound signal exists.
+ */
+function bindBodyAbortCleanup(res: Response, cleanup: () => void): Response {
+  const body = res.body;
+  if (!body) {
+    cleanup();
+    return res;
+  }
+  const reader = body.getReader();
+  const wrapped = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          cleanup();
+          controller.close();
+          return;
+        }
+        if (value) controller.enqueue(value);
+      } catch (err) {
+        cleanup();
+        controller.error(err);
+      }
+    },
+    async cancel(reason) {
+      cleanup();
+      try {
+        await reader.cancel(reason);
+      } catch {
+        // A failing upstream cancel must not fail the client teardown.
+      }
+    },
+  });
+  return new Response(wrapped, {
+    status: res.status,
+    statusText: res.statusText,
+    headers: res.headers,
+  });
 }
 
 /**

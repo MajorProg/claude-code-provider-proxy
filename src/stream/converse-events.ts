@@ -21,7 +21,7 @@ import { logger } from "../logging/logger.ts";
  * synthetic pings during silent gaps.
  */
 import { mapConverseStopReason } from "../paths/converse.ts";
-import { estimateTokensFromChars } from "../paths/relay.ts";
+import { estimateTokensFromChars, sanitizeToolCallId } from "../paths/relay.ts";
 import { AnthropicSseEmitter } from "./anthropic-sse.ts";
 
 /** A decoded eventstream frame: its `:event-type` and parsed JSON payload. */
@@ -38,7 +38,11 @@ const textDecoder = new TextDecoder();
  */
 export class EventStreamDecoder {
   /** Unconsumed partial frame carried across pushes (bounded by one frame). */
-  private tail = new Uint8Array(0);
+  private tail: Uint8Array;
+
+  constructor() {
+    this.tail = new Uint8Array(0);
+  }
 
   push(chunk: Uint8Array): EventStreamFrame[] {
     // Concatenate only the (small) carried partial-frame tail with the new
@@ -67,6 +71,14 @@ export class EventStreamDecoder {
       if (buf.length - offset < totalLen) break; // wait for more bytes
 
       const headersLen = dv.getUint32(offset + 4);
+      // A frame is 12 bytes of prelude + header block + payload + 4-byte message
+      // CRC. headersLen must fit strictly between the prelude and the trailing
+      // CRC (totalLen - 16); otherwise reject the corrupt frame rather than
+      // reading/writing out of bounds or scanning into the next frame.
+      if (headersLen > totalLen - 16) {
+        offset = buf.length;
+        break;
+      }
       const headersStart = offset + 12;
       const headersEnd = headersStart + headersLen;
       const payloadEnd = offset + totalLen - 4; // minus trailing message CRC
@@ -101,6 +113,8 @@ export class EventStreamDecoder {
     while (ho < end) {
       const nameLen = buf[ho] as number;
       ho += 1;
+      // name bytes + the 1-byte value-type tag must fit inside the header block.
+      if (ho + nameLen + 1 > end) return undefined;
       const name = textDecoder.decode(buf.subarray(ho, ho + nameLen));
       ho += nameLen;
       const valueType = buf[ho] as number;
@@ -110,48 +124,49 @@ export class EventStreamDecoder {
       // `:event-type`, so we must advance past EVERY value type by its correct
       // length — aborting on the first non-string header silently drops the
       // whole frame (which could be a real contentBlockDelta / messageStop).
+      let valueLen: number;
       switch (valueType) {
         case 0: // bool true  — 0-byte value
         case 1: // bool false — 0-byte value
+          valueLen = 0;
           break;
         case 2: // byte
-          ho += 1;
+          valueLen = 1;
           break;
         case 3: // short
-          ho += 2;
+          valueLen = 2;
           break;
         case 4: // integer
-          ho += 4;
+          valueLen = 4;
           break;
         case 5: // long
-          ho += 8;
-          break;
-        case 6: {
-          // byte array — 2-byte length prefix + N bytes
-          const blen = dv.getUint16(ho);
-          ho += 2 + blen;
-          break;
-        }
-        case 7: {
-          // string — 2-byte length prefix + N bytes
-          const vlen = dv.getUint16(ho);
-          ho += 2;
-          const value = textDecoder.decode(buf.subarray(ho, ho + vlen));
-          ho += vlen;
-          if (name === ":event-type") return value;
-          break;
-        }
         case 8: // timestamp — 8-byte epoch millis
-          ho += 8;
+          valueLen = 8;
           break;
         case 9: // UUID — 16 bytes
-          ho += 16;
+          valueLen = 16;
+          break;
+        case 6: // byte array — 2-byte length prefix + N bytes
+        case 7: // string — 2-byte length prefix + N bytes
+          if (ho + 2 > end) return undefined;
+          valueLen = dv.getUint16(ho);
+          ho += 2;
           break;
         default:
           // Genuinely unknown value type: we cannot know its length, so we can
           // no longer safely advance. Stop scanning this frame's headers.
           return undefined;
       }
+      // Never read value bytes past the header block (which would scan into
+      // the frame payload / a following frame) — treat as malformed.
+      if (ho + valueLen > end) return undefined;
+      if (valueType === 7) {
+        const value = textDecoder.decode(buf.subarray(ho, ho + valueLen));
+        ho += valueLen;
+        if (name === ":event-type") return value;
+        continue;
+      }
+      ho += valueLen;
     }
     return undefined;
   }
@@ -232,6 +247,8 @@ export function converseStreamToAnthropicSse(
             ...(cacheReadTokens !== undefined ? { cacheReadInputTokens: cacheReadTokens } : {}),
             ...(cacheWriteTokens !== undefined ? { cacheWriteInputTokens: cacheWriteTokens } : {}),
           });
+          // Backpressure: pause upstream reads while the consumer is slow.
+          await emitter.waitForDrain();
         }
       }
       ensureStarted();
@@ -279,7 +296,11 @@ export function converseStreamToAnthropicSse(
         const cbi = p.contentBlockIndex ?? 0;
         const toolUse = p.start?.toolUse;
         if (toolUse) {
-          const idx = emitter.startToolUseBlock(toolUse.toolUseId ?? "", toolUse.name ?? "");
+          // Synthetic sanitized fallback when Converse omits toolUseId (same
+          // policy as the OpenAI bridge) so the Anthropic block never gets an
+          // empty id.
+          const toolId = sanitizeToolCallId(toolUse.toolUseId || toolUse.name || "tool_call");
+          const idx = emitter.startToolUseBlock(toolId, toolUse.name ?? "");
           blockIndexMap.set(cbi, idx);
         }
         break;
