@@ -20,7 +20,7 @@ graph LR
     end
     BR["bedrock-runtime<br/>(Converse + /anthropic)"]
     BM["bedrock-mantle<br/>(OpenAI + /anthropic)"]
-    EXT["External providers<br/>(DeepSeek, z.ai, Gemini,<br/>Alibaba, EUrouter, Mistral, Moonshot)"]
+    EXT["External providers<br/>(DeepSeek, z.ai, Gemini,<br/>Alibaba, EUrouter, Meta, Mistral, Moonshot)"]
 
     CC -- "POST /v1/messages<br/>Authorization: Bearer &lt;proxy key&gt;" --> RT
     RELAY -- "real Bedrock API key" --> BR
@@ -124,9 +124,10 @@ flowchart TD
   session routes). Order matters only for overlapping prefixes — the specific
   `exact` routes precede their `prefix` siblings.
 - **Auth policy.** The management/observability **API** endpoints
-  (`/api/config*`, `/api/logs/*`, `/api/chat`) set `requiresAuth: true` and are
-  gated by `authenticateManagement` (the same inbound key that protects
-  inference). The HTML **shells** (`/config`, `/logs`, `/chat`) stay public —
+  (`/api/config*`, `/api/logs/*`, `/api/chat`, `/api/providers/status`,
+  `/metrics`) set `requiresAuth: true` and are gated by
+  `authenticateManagement` (the same inbound key that protects inference). The
+  HTML **shells** (`/config`, `/providers`, `/logs`, `/chat`) stay public —
   they are static markup carrying no secret; the browser attaches the key from
   session storage on each fetch. The inference endpoints self-authenticate
   inside their dispatchers.
@@ -270,9 +271,11 @@ graph TB
   client is `null` — zero Bedrock network calls.
 - **No discovery failure is fatal.** Every region (including the primary) and
   every external provider gets a `SourceStatus` (`ok|error|skipped|disabled`)
-  on the immutable `Catalog`, surfaced via `/status.json` and
-  `/api/config/status`. Requests for a disabled provider get a 404
-  `ProviderDisabledError`.
+  on the immutable `Catalog`, surfaced via `/status.json`,
+  `/api/config/status`, `/providers`, and `/api/providers/status`. Requests
+  for a disabled provider get a 404 `ProviderDisabledError` (unless its pool
+  is merely in 429 cooldown, which answers 429 `ProviderCooldownError` +
+  `Retry-After`).
 - A refresh failure retains the previous catalog. The refresh timer is
   `unref()`'d so it never keeps the process alive on its own.
 
@@ -289,9 +292,10 @@ graph TB
 | **Trust boundary / anti-corruption** | `relay.ts` (`parseJsonObject`, `parseUpstreamJson`, `assertUpstreamOk`) + IR translators | Every untrusted JSON payload is validated as an object before use; malformed inbound → 400, malformed upstream → 502. |
 | **Strategy** | The three `paths/*` handlers behind `translationPath` | One dispatch point, three interchangeable translation strategies sharing `relay.ts`. |
 | **Passthrough / relay** | `paths/passthrough.ts` + `relayHeadersFrom` | Preserves upstream bodies and SSE byte-for-byte (Claude Code retry logic matches upstream wording). |
-| **Transparent tee** | `logging/capture.ts` | Observability without altering or blocking the client response. |
+| **Transparent tee** | `logging/capture.ts` + `stream/keepalive-tee.ts` | Observability without altering or blocking the client response; SSE pings only at event boundaries. |
+| **Pre-stream failover / cooldown** | `failover.ts` + `session-affinity.ts` | Sticky-session candidate affinity, keyed-HMAC experiment arms, cross-request 429 cooldown/quota state, bounded attempt plan over tier candidates × credential pools. |
 | **Leveled structured logging** | `logging/logger.ts` | Correlation id + route + status + latency as `key=value` fields; identifiers only, never secrets or bodies. |
-| **Fail fast on config, degrade gracefully at runtime** | strict `validateConfig`/`loadConfig` vs non-fatal discovery | Config errors fail loudly before boot; any discovery failure (Bedrock region or external provider) degrades to that source's absence with a surfaced `SourceStatus` instead of crashing the proxy. |
+| **Fail fast on structural config, degrade gracefully on missing info/runtime** | strict `validateConfig`/`loadConfig` vs non-fatal discovery | Structural config errors (wrong types, bad enums, non-https URLs) fail loudly; missing env refs degrade with a `loadWarning` (provider/region skipped), and any discovery failure degrades to that source's absence with a surfaced `SourceStatus` instead of crashing the proxy. |
 
 ---
 
@@ -320,7 +324,11 @@ replaced — all without a process restart.
 - **HTML hardening.** All served HTML pages carry a Content-Security-Policy plus
   `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`. The CSP
   locks `connect-src` to `'self'` (all API calls are same-origin) and
-  `object-src`/`base-uri`/`frame-ancestors` to `'none'`.
+  `object-src`/`base-uri`/`frame-ancestors` to `'none'`; `form-action 'self'`.
+  `'unsafe-inline'`/`'unsafe-eval'` remain for the inline page scripts and the
+  Tailwind Play CDN (accepted residual; untrusted values pass through audited
+  escaping). The Tailwind/Alpine CDN script tags are version-pinned with
+  SHA-384 SRI + `crossorigin="anonymous"`.
 - **Outbound credentials** are injected server-side. For the built-in chat page,
   the browser calls a server-side `/api/chat` endpoint — no credential is ever
   placed in the HTML.

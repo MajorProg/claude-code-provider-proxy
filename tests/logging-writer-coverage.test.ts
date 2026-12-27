@@ -875,14 +875,20 @@ describe("WorkerWriter: prompt, close and respawn edge branches", () => {
   });
 
   test("close clears a pending respawn timer", async () => {
-    ScriptedWorker.autoReady = false;
-    const w = new WorkerWriter(config());
-    const wk = ScriptedWorker.latest as ScriptedWorker;
-    wk.emit({ type: "ready" });
-    wk.emitError(new Error("boom"));
-    await expect(w.close()).resolves.toBeUndefined();
-    await new Promise((r) => setTimeout(r, 80));
-    // No replacement worker is spawned after close.
-    expect(ScriptedWorker.latest).toBe(wk);
+    timers.useFakeTimers();
+    try {
+      ScriptedWorker.autoReady = false;
+      const w = new WorkerWriter(config());
+      const wk = ScriptedWorker.latest as ScriptedWorker;
+      wk.emit({ type: "ready" });
+      wk.emitError(new Error("boom"));
+      await expect(w.close()).resolves.toBeUndefined();
+      // Advance well past the 50ms first-respawn delay: a cleared timer must
+      // not spawn a replacement worker (deterministic fake clock, no real wait).
+      timers.advanceTimersByTime(500);
+      expect(ScriptedWorker.latest).toBe(wk);
+    } finally {
+      timers.useRealTimers();
+    }
   });
 });

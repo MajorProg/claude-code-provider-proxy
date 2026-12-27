@@ -4,7 +4,7 @@
  * implementation (crafted SSE/eventstream wire bytes, real emitter/decoder);
  * no production code is stubbed.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { type CaptureContext, captureTurn } from "../src/logging/capture.ts";
 import type { LogStore, TurnRecord } from "../src/logging/log-store.ts";
 import { AnthropicSseEmitter } from "../src/stream/anthropic-sse.ts";
@@ -13,8 +13,23 @@ import { openAiStreamToAnthropicSse, SseLineParser } from "../src/stream/openai-
 
 const enc = new TextEncoder();
 
+const timers = jest as unknown as {
+  useFakeTimers(): void;
+  advanceTimersByTime(ms: number): void;
+  useRealTimers(): void;
+};
+
 async function drain(stream: ReadableStream<Uint8Array>): Promise<string> {
   return await new Response(stream).text();
+}
+
+/** Poll (bounded) until `pred()` holds (condition polling, no fixed sleep). */
+async function waitFor(pred: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
 }
 
 /* ---------------------- AnthropicSseEmitter ---------------------- */
@@ -45,7 +60,9 @@ describe("AnthropicSseEmitter cache/backpressure/fault paths", () => {
     const idx = e.startTextBlock();
     e.appendText(idx, "some output");
     e.updateUsage(4, 7, { cacheReadInputTokens: 2, cacheWriteInputTokens: 3 });
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait for the REAL periodic tick to emit the interim usage delta instead of
+    // sleeping a fixed real-time interval.
+    await waitFor(() => sse.includes('"cache_creation_input_tokens":3'));
     e.finish("end_turn", { outputTokens: 9, inputTokens: 7 });
     await consume;
     expect(sse).toContain(
@@ -54,15 +71,20 @@ describe("AnthropicSseEmitter cache/backpressure/fault paths", () => {
   });
 
   test("a periodic usage tick under backpressure is skipped", async () => {
-    const e = new AnthropicSseEmitter(1_000_000, 5);
-    e.start("m", 0);
-    e.startTextBlock();
-    e.updateUsage(4, 7);
-    // Do not read the stream: desiredSize <= 0 so the timer tick returns early.
-    await new Promise((r) => setTimeout(r, 30));
-    e.finish("end_turn", { outputTokens: 4, inputTokens: 7 });
-    const sse = await drain(e.readable);
-    expect(sse).not.toContain('"type":"message_delta","delta":{"stop_reason":null');
+    timers.useFakeTimers();
+    try {
+      const e = new AnthropicSseEmitter(1_000_000, 5);
+      e.start("m", 0);
+      e.startTextBlock();
+      e.updateUsage(4, 7);
+      // Do not read the stream: desiredSize <= 0 so the timer tick returns early.
+      timers.advanceTimersByTime(30);
+      e.finish("end_turn", { outputTokens: 4, inputTokens: 7 });
+      const sse = await drain(e.readable);
+      expect(sse).not.toContain('"type":"message_delta","delta":{"stop_reason":null');
+    } finally {
+      timers.useRealTimers();
+    }
   });
 
   test("a throwing controller.enqueue is swallowed as an implicit close", () => {
@@ -370,7 +392,7 @@ describe("capture.ts uncovered branches", () => {
     const resp = new Response(body, { headers: { "content-type": "application/json" } });
     const out = captureTurn(store, captureCtx(), resp);
     await out.json();
-    await new Promise((r) => setTimeout(r, 50));
+    await waitFor(() => turns.length === 1);
     expect(turns).toHaveLength(1);
     expect(turns[0]?.toolCalls).toEqual(["(unnamed)"]);
   });
@@ -382,7 +404,8 @@ describe("capture.ts uncovered branches", () => {
     });
     const out = captureTurn(store, captureCtx(), resp);
     expect(await out.text()).toBe("{not json");
-    await new Promise((r) => setTimeout(r, 50));
+    // Bounded settle for the detached parse-failure path: no turn recorded.
+    for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 1));
     expect(turns).toHaveLength(0);
   });
 });

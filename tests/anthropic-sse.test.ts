@@ -5,8 +5,15 @@
  * Anthropic SSE event sequence, plus the fail() error path, the setOnCancel
  * client-disconnect callback, and enqueue-after-close safety.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, jest, test } from "bun:test";
 import { AnthropicSseEmitter } from "../src/stream/anthropic-sse.ts";
+
+/** Bun fake-timer surface (drives the emitter's real interval callbacks). */
+const timers = jest as unknown as {
+  useFakeTimers(): void;
+  advanceTimersByTime(ms: number): void;
+  useRealTimers(): void;
+};
 
 /** Collect the whole SSE stream as text. */
 async function drain(emitter: AnthropicSseEmitter): Promise<string> {
@@ -162,15 +169,21 @@ describe("AnthropicSseEmitter", () => {
   });
 
   test("SR3: usage delta is coalesced (no emit without updateUsage or on no change)", async () => {
-    const e = new AnthropicSseEmitter(1_000_000, 5);
-    e.start("m", 0); // no updateUsage called
-    e.startTextBlock();
-    await new Promise((r) => setTimeout(r, 25));
-    e.finish("end_turn", { outputTokens: 0 });
-    const sse = await drain(e);
-    // Only the terminal message_delta — no interim usage-only deltas.
-    const deltaCount = sse.split("event: message_delta").length - 1;
-    expect(deltaCount).toBe(1);
+    timers.useFakeTimers();
+    try {
+      const e = new AnthropicSseEmitter(1_000_000, 5);
+      e.start("m", 0); // no updateUsage called
+      e.startTextBlock();
+      // Fire several REAL periodic usage ticks deterministically (fake clock).
+      timers.advanceTimersByTime(25);
+      e.finish("end_turn", { outputTokens: 0 });
+      const sse = await drain(e);
+      // Only the terminal message_delta — no interim usage-only deltas.
+      const deltaCount = sse.split("event: message_delta").length - 1;
+      expect(deltaCount).toBe(1);
+    } finally {
+      timers.useRealTimers();
+    }
   });
 
   test("SR4: finish() surfaces cache tokens in the terminal message_delta", async () => {
@@ -299,15 +312,20 @@ describe("AnthropicSseEmitter", () => {
   });
 
   test("ping timer skips ticks while the consumer applies backpressure", async () => {
-    const e = new AnthropicSseEmitter(5, 1_000_000);
-    e.start("m", 0);
-    e.startTextBlock();
-    // No reader yet: desiredSize <= 0, so the idle ping timer ticks are skipped.
-    await new Promise((r) => setTimeout(r, 20));
-    e.finish("end_turn", { outputTokens: 0 });
-    const sse = await drain(e);
-    // Only the immediate SR2 ping landed; no timer ping queued under backpressure.
-    expect(sse.split("event: ping").length - 1).toBe(1);
+    timers.useFakeTimers();
+    try {
+      const e = new AnthropicSseEmitter(5, 1_000_000);
+      e.start("m", 0);
+      e.startTextBlock();
+      // No reader yet: desiredSize <= 0, so the idle ping timer ticks are skipped.
+      timers.advanceTimersByTime(20);
+      e.finish("end_turn", { outputTokens: 0 });
+      const sse = await drain(e);
+      // Only the immediate SR2 ping landed; no timer ping queued under backpressure.
+      expect(sse.split("event: ping").length - 1).toBe(1);
+    } finally {
+      timers.useRealTimers();
+    }
   });
 
   test("waitForDrain resolves when the stream is cancelled while waiting", async () => {

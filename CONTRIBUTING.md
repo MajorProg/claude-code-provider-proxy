@@ -72,8 +72,8 @@ This repo enforces a strict, tooling-backed style. These points are
 - **Decouple from `Headers`.** Use the structural `HeaderReader` interface, not
   the global `Headers` type (it resolves ambiguously in tests).
 
-`bun run format` auto-formats `src/` and `tests/`. Run it **before** `lint`
-(`lint` only checks `src/`).
+`bun run format` auto-formats `src/`, `tests/`, and `scripts/`. Run it **before**
+`lint` (`lint` checks `src/` and `scripts/`).
 
 ---
 
@@ -81,16 +81,22 @@ This repo enforces a strict, tooling-backed style. These points are
 
 ```bash
 bun run test:unit
+bun run test:coverage   # hermetic suite + 100% line/function coverage gate
 ```
 
 Tests are `bun:test` suites under `tests/`, organized per subsystem and per
 external provider. They run in two lanes:
 
-- **Hermetic lane** — `bun run test:unit` (also plain `bun test`). The merge
-  gate. Mocks only the outbound `fetch` boundary and replays **real captured
-  upstream responses** in `tests/fixtures/` — no network, no provider cost.
+- **Hermetic lane** — `bun run test:unit` (also plain `bun test`); the merge
+  gate is `bun run test:coverage`, which runs the same hermetic suite under
+  `scripts/coverage-gate.ts` (100% line/function coverage for every `src/` file
+  plus an allowlist-staleness self-check). Mocks only the outbound `fetch`
+  boundary and replays **real captured upstream responses** in
+  `tests/fixtures/` — no network, no provider cost.
 - **Live lane** — `bun run test:live` (`RUN_LIVE=1 bun test`). Hits real AWS
-  Bedrock + external-provider endpoints; requires credentials:
+  Bedrock + external-provider endpoints; requires credentials. `RUN_LIVE=1`
+  without AWS creds fails loudly (no silent skip); provider-key suites skip
+  individually when their own key is absent:
 
 ```bash
 export AWS_ACCESS_KEY_ID=... AWS_SECRET_ACCESS_KEY=... AWS_SESSION_TOKEN=...
@@ -107,7 +113,7 @@ Re-capture fixtures when an upstream contract changes: `bun run test:capture`
 A change is complete only when this passes with **zero** errors and warnings:
 
 ```bash
-bun run format && bun run typecheck && bun run lint && bun run test:unit
+bun run format && bun run typecheck && bun run lint && bun run test:coverage
 ```
 
 The live lane (`bun run test:live`) is the ultimate source of truth; run it when

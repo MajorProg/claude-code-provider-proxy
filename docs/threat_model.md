@@ -32,7 +32,7 @@ flowchart LR
         AUTH["authenticateInbound<br/>(constant-time key check)"]
         CSRF["assertCsrf<br/>(x-ccpp-csrf + same-origin Origin)"]
         INFER["Inference routes<br/>/v1/messages, count_tokens"]
-        MGMT["Management routes<br/>/api/config*, /api/logs/*, /api/chat"]
+        MGMT["Management routes<br/>/api/config*, /api/logs/*, /api/chat,<br/>/api/providers/status, /metrics"]
         SECRETS["Resolved secrets<br/>(Bedrock + provider keys, inbound keys)"]
     end
 
@@ -77,14 +77,14 @@ also runs in Docker on a LAN, so loopback-only gating was rejected).
 |---|---|
 | **Inbound authentication** | `authenticateInbound` (constant-time) on all inference + management routes. |
 | **CSRF protection** | `assertCsrf` requires the `x-ccpp-csrf` header **and** a same-origin `Origin` on `POST /api/config` and `POST /api/chat`. |
-| **Browser hardening** | HTML pages carry `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. HTML interpolation is escaped (`escapeHtml` / `jsonForScript`). |
+| **Browser hardening** | HTML pages carry `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. HTML interpolation is escaped (`escapeHtml` / `jsonForScript` / `window.esc`). The Tailwind/Alpine CDN scripts are version-pinned with SHA-384 SRI + `crossorigin="anonymous"`. CSP still allows `'unsafe-inline'`/`'unsafe-eval'` for inline page scripts and the Tailwind Play CDN (accepted residual, compensated by the escaping audit). |
 | **Network exposure** | LAN-only publish (`${BIND_IP}` + `127.0.0.1`), never `0.0.0.0`/VPN. |
 | **Secret persistence** | `${ENV}` references are restored on UI save, so resolved secrets are never written back into `config.local.jsonc`. |
 | **Secret redaction** | Minted dev token never leaves the process; logs reference secrets by env-var name, never value. |
-| **Path-traversal defense** | `LogStore.safeSessionId` rejects `.`/`..` and enforces a containment check; the session route allow-lists the segment. |
-| **Transport for external discovery** | `isSecureExternalUrl` enforces `https://` for external provider URLs. |
+| **Path-traversal defense** | `LogStore.safeSessionId` rejects `.`/`..` and enforces a containment check; the session route allow-lists the segment (incl. dotted ids). |
+| **Transport for external discovery** | `isSecureExternalUrl` enforces `https://` (localhost/loopback dev exception) and `assertSafeExternalOrigin` rejects literal private/link-local/loopback/metadata hosts at config validation, route time, and discovery (localhost/127.0.0.1/::1 allowed for dev; DNS-rebinding out of scope). Upstream redirects are refused (never followed). |
 | **Trust-boundary parsing** | Untrusted JSON (inbound bodies + upstream responses) goes through `parseJsonObject` / `parseUpstreamJson`, never a bare `JSON.parse(...) as T`. |
-| **Resource bounds** | Upstream fetches have per-attempt timeouts + client-abort propagation; log capture cancels on disconnect + a wall-clock cap; ZIP export enforces entry/size limits; capture enforces a byte cap. |
+| **Resource bounds** | Upstream fetches have per-attempt time-to-headers timeouts + idle/body caps + client-abort propagation (retry/backoff sleeps abortable); log capture cancels on disconnect/end + capture timeout; ZIP export enforces entry/size limits; capture/writer enforce byte/queue budgets; inbound request-shape `limits` and bounded body reads. |
 
 ---
 
@@ -104,16 +104,20 @@ Rotate the inbound key (`bun run cli setup --rotate`) if exposure is suspected.
 *If operators are not trusted*, mask secrets (last-4) in the GET response —
 deliberately not done today.
 
-### 2. Authenticated config-write == blind SSRF-with-credential
+### 2. Authenticated config-write can send a provider credential to a chosen public HTTPS host
 
 An authenticated operator can set an external provider's `modelsUrl`/`baseUrl` to
 an arbitrary host; discovery then fetches it **with a Bearer credential**, and
-message handlers fetch derived paths. `isSecureExternalUrl` blocks plain-HTTP
-(so `http://localhost`→metadata probes fail), but internal/link-local **HTTPS**
-hosts (e.g. `https://169.254.169.254`, RFC-1918) remain reachable. Inherent to a
-*configurable* proxy and admin-gated. *If operators are untrusted*, add an
-origin allow/deny list for discovery + message fetches — deliberately not done
-today; the LAN bind limits reachability.
+message handlers fetch derived paths. `isSecureExternalUrl` enforces `https://`
+(local dev loopback exception), and `assertSafeExternalOrigin` blocks literal
+private/link-local/loopback/metadata hosts (RFC-1918, `169.254.169.254`, IPv6
+link-local/ULA, IPv4-mapped IPv6) at config validation, route time, and
+discovery; `localhost`/`127.0.0.1`/`::1` literals remain allowed for local dev.
+DNS-based rebinding to an internal address is out of scope for the config-time
+check. Pointing at a public host with the credential remains inherent to a
+*configurable* proxy and admin-gated. *If operators are untrusted*, add an egress
+allow/deny list + resolved-IP checks for discovery + message fetches —
+deliberately not done today; the LAN bind limits reachability.
 
 ---
 
@@ -121,9 +125,10 @@ today; the LAN bind limits reachability.
 
 - **Multi-tenant isolation.** The proxy is single-operator; there is no
   per-user authorization within the inbound-key tier.
-- **Rate limiting / quota enforcement.** Not implemented; the LAN bind + trusted
-  operator model is the mitigation. A public deployment would need a gateway in
-  front.
+- **Rate limiting / quota enforcement.** Not implemented at the inbound edge
+  (credential-pool 429 cooldowns protect upstream quotas, not the proxy); the LAN
+  bind + trusted operator model is the mitigation. A public deployment would need
+  a gateway in front.
 - **Gateway-side response caching.** Intentionally omitted (leakage risk, low
   hit rate for coding); provider-native prompt caching is forwarded verbatim.
 - **Secrets management / rotation automation.** Secrets live in `.env`/config;

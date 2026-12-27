@@ -18,8 +18,10 @@ relies on the **Bun** runtime and Node-compatible built-ins:
 | `Bun.serve` | `server.ts` | HTTP server. |
 | `Bun.env` | `server.ts`, `config.ts`, `token-provider.ts` | Environment access. |
 | `bun:test` | `tests/*` | Test runner. |
-| `node:crypto` (`createHash`) | `logging/log-store.ts` | sha256 hashing for system-prompt dedup. |
-| `node:fs/promises`, `node:path` | `logging/log-store.ts` | Log persistence. |
+| `node:crypto` (`createHash`, `createHmac`, `randomBytes`) | `logging/prompt-surface.ts`, `session-affinity.ts` | sha256 prompt-surface hashing; keyed-HMAC experiment-arm buckets + per-process salt. |
+| `node:fs/promises`, `node:path` | `logging/log-store.ts`, `writer.ts`, `index-db.ts` | Log persistence, atomic writes. |
+| `bun:sqlite` | `logging/index-db.ts` | Turn index + prompt-version tables + analytics SQL. |
+| `Worker` threads | `logging/writer.ts` / `writer-worker.ts` | Off-main-thread body compression + index commits (inline fallback). |
 | `crypto.randomUUID` | `server.ts` | Anonymous session ids. |
 | Web streams (`ReadableStream`, `TextEncoder/Decoder`) | `stream/*`, `logging/capture.ts` | SSE emission, eventstream decode, tee. |
 
@@ -32,9 +34,9 @@ CRC32 + DOS datetime) — no archiver library.
 
 | Package | Version | Purpose |
 |---|---|---|
-| `@biomejs/biome` | 1.9.4 | Lint + format. |
-| `typescript` | 5.7.2 | `tsc --noEmit` type checking. |
-| `@types/bun` | 1.1.14 | Bun type definitions. |
+| `@biomejs/biome` | 2.5.14 | Lint + format (`src`, `tests`, `scripts`). |
+| `typescript` | 7.0.2 | `tsc --noEmit` type checking (`src`, `tests`, `scripts`). |
+| `@types/bun` | 1.4.2 | Bun type definitions. |
 
 ### Test infrastructure
 
@@ -44,10 +46,11 @@ libraries:
 
 | Path | Role |
 |---|---|
-| `scripts/capture-fixtures.ts` | One-off, run manually with live creds (`bun run test:capture`). Drives the real handlers against live Bedrock while wrapping `globalThis.fetch` to record raw pre-translation upstream bodies into `tests/fixtures/`. |
+| `scripts/capture-fixtures.ts` | One-off, run manually with live creds (`bun run test:capture`). Drives the real handlers against live Bedrock while wrapping `globalThis.fetch` to record raw pre-translation upstream bodies into `tests/fixtures/` (Converse/Mantle/native Anthropic + reasoning). Deterministic model selection; `CAPTURE_META_ONLY=1` captures Meta fixtures; `CAPTURE_ZAI_ERRORS_ONLY=1` captures minimal z.ai error bodies. |
+| `scripts/coverage-gate.ts` | Merge-gate coverage script (`bun run test:coverage`): runs the hermetic suite with lcov, enforces 100% line/function coverage per `src/` file, and fails on stale allowlist masks. |
 | `tests/helpers/fetch-mock.ts` | Hermetic-lane `globalThis.fetch` mock that replays `tests/fixtures/*` (`.json`/`.sse`/`.b64`) and records outgoing requests for assertions. Stubs **only** the network edge. |
-| `tests/helpers/live.ts` | Live-lane gating: `describeLive` (skips unless `RUN_LIVE=1` + AWS creds), `awsCreds()`, `providerKeyPresent()`. |
-| `tests/fixtures/*` | Real upstream responses captured once from live endpoints; replayed by the hermetic lane. Model output only (no secrets), safe to commit. |
+| `tests/helpers/live.ts` | Live-lane gating: `describeLive` (skips when `RUN_LIVE` unset; FAILS loudly if `RUN_LIVE=1` lacks AWS creds), `awsCreds()`, `providerKeyPresent()`, `providerLiveEnabled()` (per-provider key gate; skips individually if that key is absent). |
+| `tests/fixtures/*` | Real upstream responses captured once from live endpoints; replayed by the hermetic lane. Includes Meta passthrough/error fixtures, reasoning fixtures, and z.ai error bodies. Model output/error bodies only (no secrets), safe to commit. |
 
 ---
 
@@ -67,11 +70,12 @@ graph TB
         GEM["Gemini (openai, bearer)"]
         ALI["Alibaba / Qwen (anthropic, x-api-key, host-templated EU)"]
         EUR["EUrouter (openai, bearer)"]
+        META["Meta Model API (anthropic, x-api-key)"]
         MIS["Mistral (openai, bearer)"]
         MOON["Moonshot / Kimi (anthropic, bearer)"]
     end
     PROXY --> CTRL & RT & MT
-    PROXY -.optional.-> DS & ZAI & GEM & ALI & EUR & MIS & MOON
+    PROXY -.optional.-> DS & ZAI & GEM & ALI & EUR & META & MIS & MOON
 ```
 
 ### Bedrock
@@ -96,6 +100,7 @@ in the root `AGENTS.md` ("Custom Instructions" → "Verified facts").
 | Gemini | openai | bearer | Discovery strips `models/` id prefix. |
 | Alibaba / Qwen | anthropic | x-api-key | Host-templated (EU Frankfurt); discovery uses bearer. |
 | EUrouter | openai | bearer | EU data-residency router (not openrouter.ai). |
+| Meta (Model API) | anthropic | x-api-key | `api.meta.ai` Anthropic-compatible passthrough; `count_tokens`; opt-in `output_config`/`mapThinkingDisabledToLow`/`sanitizeUnsupportedServerTools`; models are `muse-*`. |
 | Mistral | openai | bearer | OpenAI-compatible. |
 | Moonshot / Kimi | anthropic | bearer | No `count_tokens`; returns `thinking` blocks. |
 
@@ -110,7 +115,7 @@ in the root `AGENTS.md` ("Custom Instructions" → "Verified facts").
 | Dependency | Used by |
 |---|---|
 | Docker + Docker Compose | `Dockerfile`, `docker-compose.yml`, `src/cli/` (`--docker` mode) |
-| `oven/bun` (Alpine) base image | `Dockerfile` |
+| `oven/bun` (Alpine) base image | `Dockerfile` — `oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b` (multi-arch index digest) |
 | Bun (host) | `bootstrap.sh`/`.ps1` install it if missing; `--local` mode runs the proxy as a bare Bun process |
 
 The container publishes its port only on `${BIND_IP}` (LAN) + `127.0.0.1`,
@@ -127,7 +132,11 @@ never `0.0.0.0` (see [`architecture.md`](architecture.md#security-boundaries)).
   upstream responses captured from live endpoints (`tests/fixtures/`, via
   `scripts/capture-fixtures.ts`); all translation/routing/streaming code under
   test is the real implementation, never fabricated logic or hand-invented
-  payloads. The live lane (`RUN_LIVE=1 bun test`) hits real endpoints with
-  credentials from the environment and is the source of truth.
+  payloads. Provider-specific error bodies replayed through the fetch mock are
+  captured fixtures (`zai-error-*.json`); documented provider wordings that
+  cannot be triggered on demand are used only as marked classifier inputs. The
+  live lane (`RUN_LIVE=1 bun test`) hits real endpoints with credentials from
+  the environment and is the source of truth; `RUN_LIVE=1` without AWS creds
+  fails loudly instead of skipping.
 - **Never commit secrets** — `.env`, `config.local.jsonc`, and AWS credentials
   are git-ignored; referenced by env-var name only.

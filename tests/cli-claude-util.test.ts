@@ -4,8 +4,8 @@
  *
  * - src/cli/claude.ts: claudeSettingsPath (pure path), backupClaudeSettings
  *   (timestamped copy in a temp dir, 0o600 perms, no-op when the source is
- *   absent). writeClaudeSettings is NOT exercised here: it targets the real
- *   ~/.claude/settings.json and would clobber the developer's file.
+ *   absent). writeClaudeSettings takes an injectable settings path and is
+ *   exercised against temp files in tests/cli-coverage.test.ts.
  * - src/cli/util.ts: currentPlatform/isWindows (OS bucketing) + the colored
  *   logging helpers (NO_COLOR / non-TTY => plain text).
  */

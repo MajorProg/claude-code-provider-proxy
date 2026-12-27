@@ -34,6 +34,15 @@ import { readFixtureBase64, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const enc = new TextEncoder();
 
+/** Poll (bounded) until `pred()` holds (avoids fixed-sleep timing flakiness). */
+async function waitFor(pred: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!pred()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
 // Minimal RouteTarget stub — only `path` + `invocationId` are read by the relay
 // helpers (assertUpstreamOk / parseUpstreamJson).
 const route = { path: "https://x/model/m/converse", invocationId: "m-1" } as unknown as RouteTarget;
@@ -261,7 +270,7 @@ describe("converse-events.ts — client-cancel + upstream-error teardown", () =>
     const rd = sse.getReader();
     await rd.read(); // pull the first event so the pump is live
     await rd.cancel(new Error("client gone"));
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => upstreamCancelled);
     // onCancel fired and reached the upstream reader.
     expect(upstreamCancelled).toBe(true);
   });
@@ -297,7 +306,7 @@ describe("openai-sse.ts — client-cancel + upstream-error teardown", () => {
     const rd = sse.getReader();
     await rd.read();
     await rd.cancel(new Error("client gone"));
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => upstreamCancelled);
     expect(upstreamCancelled).toBe(true);
   });
 
@@ -472,7 +481,7 @@ describe("openai-sse.ts — direct parser + content flattening", () => {
     const rd = sse.getReader();
     await rd.read();
     await rd.cancel(new Error("client gone"));
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => upstreamCancelled);
     expect(upstreamCancelled).toBe(true);
   });
 });
@@ -493,7 +502,7 @@ describe("converse-events.ts — client cancel with a resolving upstream cancel"
     const rd = sse.getReader();
     await rd.read();
     await rd.cancel(new Error("client gone"));
-    await new Promise((r) => setTimeout(r, 10));
+    await waitFor(() => upstreamCancelled);
     expect(upstreamCancelled).toBe(true);
   });
 });

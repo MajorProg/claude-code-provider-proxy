@@ -2,22 +2,48 @@
  * One-off fixture capture (RUN MANUALLY, needs live creds in .env).
  *
  *   set -a; . ./.env; set +a; bun run scripts/capture-fixtures.ts
+ *   CAPTURE_META_ONLY=1 set -a; . ./.env; set +a; bun run scripts/capture-fixtures.ts
  *
  * Drives the REAL translation handlers against live Bedrock, but wraps
  * globalThis.fetch to record the raw *upstream* responses (before translation)
  * to tests/fixtures/. Those fixtures are then replayed by the hermetic
  * *-fixture.test.ts suites via a fetch mock — real data, zero ongoing cost.
  *
- * Captured (upstream = what Bedrock returned, pre-translation):
+ * Model selection is DETERMINISTIC: candidates are sorted by
+ * (regionKey, nativeModelId); the Mantle fixtures prefer the checked-in
+ * fixture model (moonshotai.kimi-k2-thinking) unless CAPTURE_MANTLE_MODEL /
+ * CAPTURE_REASONING_MODEL overrides it, and every fallback picks from the
+ * sorted list rather than discovery order.
+ *
+ * Captured (upstream = what the provider returned, pre-translation):
+ *   Bedrock Converse (Path C):
  *   - converse-text.json         Converse non-streaming JSON body
  *   - converse-tool.json         Converse non-streaming JSON body (tool use)
  *   - converse-stream.b64        Converse streaming binary eventstream (base64)
+ *   Bedrock Mantle OpenAI (Path M):
  *   - openai-text.json           Mantle OpenAI non-streaming JSON body
  *   - openai-tool.json           Mantle OpenAI non-streaming JSON body (tool use)
  *   - openai-stream.sse          Mantle OpenAI streaming SSE text
+ *   - openai-reasoning-text.json Mantle reasoning model non-streaming JSON body
+ *   - openai-reasoning-stream.sse Mantle reasoning model streaming SSE (reasoning deltas)
+ *   Native Anthropic passthrough (Path P, Claude on Bedrock Mantle):
  *   - anthropic-text.json        Native Anthropic (passthrough) JSON body
  *   - anthropic-stream.sse       Native Anthropic (passthrough) streaming SSE text
  *   - anthropic-count.json       count_tokens JSON body
+ *   Meta Model API (external passthrough, META_API_KEY; CAPTURE_META_ONLY=1
+ *   captures only these):
+ *   - meta-messages.json         200 with output_config.effort "max"
+ *   - meta-error-effort-400.json 400 for an invalid effort value
+ *   - meta-error-thinking-disabled-400.json 400 for thinking:{type:"disabled"}
+ *   z.ai error bodies (ZAI_API_KEY; CAPTURE_ZAI_ERRORS_ONLY=1 captures only
+ *   these — minimal non-generating requests):
+ *   - zai-error-401.json         401 from an intentionally invalid key
+ *   - zai-error-400-unknown-model.json 400 code-1211 for an unknown model
+ *   - zai-error-400-bad-body.json 400 (no code) for a malformed messages field
+ *   NOTE: z.ai 1261 (context too long), 1210 (conversion bug), 1310 (quota
+ *   reset stamp) and 1313 (Fair-Usage) cannot be triggered on demand without
+ *   a >context request or exhausting the account quota, so their documented
+ *   wordings remain inline classifier inputs in tests/failover*.test.ts.
  *
  * Fixtures are model OUTPUT (no secrets) — safe to commit.
  */
@@ -71,8 +97,8 @@ async function capture(
   run: () => Promise<unknown>,
   opts: { allowError?: boolean } = {},
 ) {
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const res = await realFetch(input as string, init);
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const res = await realFetch(input, init);
     if ((!res.ok && opts.allowError !== true) || !res.body) return res;
     const [a, b] = res.body.tee();
     // Drain branch `b` to a fixture; hand branch `a` back to the caller.
@@ -184,11 +210,60 @@ async function captureMeta() {
   );
 }
 
+/**
+ * z.ai error fixtures — minimal requests that fail WITHOUT generating tokens:
+ *   401  intentionally invalid Authorization key (token-expired/incorrect body)
+ *   400  code 1211 unknown model (valid key)
+ *   400  malformed `messages` field (valid key, no error code)
+ * Documented 1261/1210/1310/1313 bodies cannot be captured on demand; see the
+ * header note.
+ */
+async function captureZaiErrors() {
+  const zaiKey = process.env.ZAI_API_KEY;
+  if (!zaiKey) throw new Error("need ZAI_API_KEY in env");
+  const base = "https://api.z.ai/api/anthropic";
+  const post = async (auth: string, payload: unknown) => {
+    const res = await realFetch(`${base}/v1/messages`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        authorization: `Bearer ${auth}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    return { status: res.status, text: await res.text() };
+  };
+  const write = (name: string, text: string) => {
+    writeFileSync(join(FIX, `${name}.json`), text);
+    console.log(`captured ${name} (${text.length} bytes)`);
+  };
+  const baseReq = {
+    model: "glm-5.3",
+    max_tokens: 8,
+    messages: [{ role: "user", content: "hi" }],
+  };
+  const e401 = await post("sk-invalid-key-for-fixture", baseReq);
+  if (e401.status !== 401) throw new Error(`expected 401 from invalid key, got ${e401.status}`);
+  write("zai-error-401", e401.text);
+  const unknown = await post(zaiKey, { ...baseReq, model: "definitely-not-a-real-model-xyz" });
+  if (unknown.status !== 400) throw new Error(`expected 400 unknown model, got ${unknown.status}`);
+  write("zai-error-400-unknown-model", unknown.text);
+  const bad = await post(zaiKey, { ...baseReq, messages: "not-an-array" });
+  if (bad.status !== 400) throw new Error(`expected 400 bad body, got ${bad.status}`);
+  write("zai-error-400-bad-body", bad.text);
+}
+
 async function main() {
   if (process.env.CAPTURE_META_ONLY === "1") {
     await captureMeta();
     await new Promise((r) => setTimeout(r, 500));
     console.log("done (meta). Fixtures in tests/fixtures/");
+    return;
+  }
+  if (process.env.CAPTURE_ZAI_ERRORS_ONLY === "1") {
+    await captureZaiErrors();
+    console.log("done (zai errors). Fixtures in tests/fixtures/");
     return;
   }
   const accessKeyId = process.env.AWS_ACCESS_KEY_ID;
@@ -205,24 +280,55 @@ async function main() {
   const catalog: Catalog = mgr.current();
   mgr.stop();
 
-  const nova = catalog.models.find(
+  // Deterministic selection: sort once by (regionKey, nativeModelId) so the
+  // picked model never depends on discovery order. The checked-in Mantle
+  // fixtures came from moonshotai.kimi-k2-thinking (see tests/fixtures/
+  // openai-*.json); prefer that exact id (overridable via env), then fall back
+  // to the sorted candidate list.
+  type Model = (typeof catalog.models)[number];
+  const sorted: Model[] = [...catalog.models].sort((a, b) =>
+    `${a.regionKey}\0${a.nativeModelId}`.localeCompare(`${b.regionKey}\0${b.nativeModelId}`),
+  );
+  const pick = (predicate: (m: Model) => boolean, preferredId?: string): Model | undefined => {
+    if (preferredId !== undefined) {
+      const exact = sorted.find((m) => predicate(m) && m.nativeModelId === preferredId);
+      if (exact !== undefined) return exact;
+    }
+    return sorted.find(predicate);
+  };
+  const DEFAULT_MANTLE_MODEL = "moonshotai.kimi-k2-thinking";
+  const desiredMantleId = process.env.CAPTURE_MANTLE_MODEL ?? DEFAULT_MANTLE_MODEL;
+  const desiredReasoningId = process.env.CAPTURE_REASONING_MODEL ?? desiredMantleId;
+
+  const nova = pick(
     (m) => m.backend === "converse" && /nova-(lite|micro|pro)/.test(m.nativeModelId),
+    process.env.CAPTURE_NOVA_MODEL,
   );
-  const mantleModel = catalog.models.find(
-    (m) => m.backend === "mantle" && /qwen|glm|gpt-oss|deepseek|kimi/i.test(m.nativeModelId),
+  const mantleModel = pick(
+    (m) =>
+      m.backend === "mantle" && /qwen|glm|gpt-oss|deepseek|kimi|moonshot/i.test(m.nativeModelId),
+    desiredMantleId,
   );
-  const claude = catalog.models.find((m) => m.backend === "mantle" && m.isAnthropic);
-  if (!nova || !mantleModel || !claude) {
+  const reasoningModel = pick(
+    (m) => m.backend === "mantle" && /thinking/i.test(m.nativeModelId),
+    desiredReasoningId,
+  );
+  const claude = pick(
+    (m) => m.backend === "mantle" && m.isAnthropic,
+    process.env.CAPTURE_CLAUDE_MODEL,
+  );
+  if (!nova || !mantleModel || !reasoningModel || !claude) {
     throw new Error(
-      `missing models: nova=${nova?.nativeModelId} mantle=${mantleModel?.nativeModelId} claude=${claude?.nativeModelId}`,
+      `missing models: nova=${nova?.nativeModelId} mantle=${mantleModel?.nativeModelId} ` +
+        `reasoning=${reasoningModel?.nativeModelId} claude=${claude?.nativeModelId}`,
     );
   }
 
   // Catalog models carry no canonicalId; build one as bedrock.<backend>.<regionKey>.<nativeModelId>.
-  const cid = (m: (typeof catalog.models)[number]) =>
-    `bedrock.${m.backend}.${m.regionKey}.${m.nativeModelId}`;
+  const cid = (m: Model) => `bedrock.${m.backend}.${m.regionKey}.${m.nativeModelId}`;
   const novaRoute = route(CONFIG, catalog, parseCanonicalId(cid(nova)));
   const mantleRoute = route(CONFIG, catalog, parseCanonicalId(cid(mantleModel)));
+  const reasoningRoute = route(CONFIG, catalog, parseCanonicalId(cid(reasoningModel)));
   const claudeRoute = route(CONFIG, catalog, parseCanonicalId(cid(claude)));
 
   const textReq = {
@@ -261,6 +367,28 @@ async function main() {
   await capture("openai-tool", "json", () => handleMantleMessages(mantleRoute, bearer, toolReq));
   await capture("openai-stream", "sse", async () => {
     const res = await handleMantleMessages(mantleRoute, bearer, { ...textReq, stream: true });
+    await new Response(res.body).text();
+  });
+
+  // --- Mantle OpenAI reasoning (R1/R2 fixtures: thinking blocks) ---
+  // Prompt matches the checked-in reasoning fixtures' captured reasoning text
+  // ("The user asks for 17*23 and wants a brief reasoning before the final
+  // number."); the reasoning model emits `delta.reasoning` deltas.
+  const reasoningReq = {
+    model: "x",
+    max_tokens: 1024,
+    messages: [
+      { role: "user", content: "What is 17*23? Show brief reasoning before the final number." },
+    ],
+  };
+  await capture("openai-reasoning-text", "json", () =>
+    handleMantleMessages(reasoningRoute, bearer, reasoningReq),
+  );
+  await capture("openai-reasoning-stream", "sse", async () => {
+    const res = await handleMantleMessages(reasoningRoute, bearer, {
+      ...reasoningReq,
+      stream: true,
+    });
     await new Response(res.body).text();
   });
 

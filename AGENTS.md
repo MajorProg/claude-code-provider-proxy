@@ -29,6 +29,8 @@ src/
   config.ts            Config load + ${ENV} interpolation + validate + serialize
   errors.ts            ProxyError taxonomy (rendered as Anthropic error bodies)
   router.ts            Canonical id -> RouteTarget (selects translation path)
+  failover.ts          Pre-stream failover engine, credential cooldowns/quota state
+  session-affinity.ts  Sticky-session LRU + keyed-HMAC experiment arms
   model/
     canonical-id.ts    parseCanonicalId / formatCanonicalId / isAnthropic
     catalog.ts         Runtime discovery, Catalog, CatalogManager, resolveInvocationId
@@ -38,26 +40,42 @@ src/
     converse.ts        Path C — Anthropic <-> Bedrock Converse
     mantle.ts          Path M — Anthropic <-> OpenAI Chat Completions
     relay.ts           Shared trust-boundary + relay helpers; irToAnthropicResponse
+    normalize.ts       IR-path normalizer (system hoisting/demotion, tool pairing, schemas)
+    mcp-blocks.ts      MCP-connector block normalization for non-Anthropic targets
+    context-optimizer.ts  Opt-in tokenOptimization pruning (keepRecent + tool-result clip)
   stream/
     anthropic-sse.ts   AnthropicSseEmitter (+ synthetic ping keep-alive)
+    keepalive-tee.ts   Passthrough SSE tee with event-boundary-safe ping injection
     converse-events.ts Bedrock binary eventstream decoder -> Anthropic SSE
     openai-sse.ts      OpenAI SSE line parser -> Anthropic SSE
   auth/
     inbound.ts         Validate Claude Code's inbound key (constant-time)
+    bedrock-mode.ts    Optional-Bedrock decision (absent/placeholder/dev-without-AWS)
     bedrock-token.ts   Mint short-lived dev Bedrock token (SigV4 via aws4fetch)
     token-provider.ts  Long-term (region-agnostic) vs dev (per-region, cached) token
   http/
     upstream.ts        Outbound fetch + header builders + retry (postJson)
-    registry-page.ts / config-page.ts / log-viewer-page.ts / chat-page.ts
-    shell.ts / zip.ts  Shared HTML shell; dependency-free ZIP for log exports
+    registry-page.ts / config-page.ts / providers-page.ts / log-viewer-page.ts /
+    chat-page.ts       Built-in HTML pages
+    shell.ts / zip.ts  Shared HTML shell (CSP + SRI-pinned CDN assets); ZIP exports
   logging/
-    log-store.ts       LogStore, TurnRecord, SystemPromptMeta (config-gated)
-    capture.ts         Turn capture via transparent stream tee
+    log-store.ts       LogStore facade (config-gated); prompt library + turn index
+    log-types.ts       TurnRecord, SystemPromptMeta, WriterConfig/Job types
+    index-db.ts        SQLite turn index (WAL/statements); spool replay
+    writer.ts / writer-worker.ts  Inline + worker-thread turn writer, retention
+    capture.ts         Turn capture via transparent stream tee / SSE accumulator
+    prompt-surface.ts  Deduped system prompt + tool schema + injected envelope hash
+    metrics.ts         In-memory Prometheus counters (/metrics)
+    request-context.ts AsyncLocalStorage request-id correlation
+    serving-alert.ts   servingChangePing BEL/account-change alert
     logger.ts          Leveled structured logger + request-id correlation
   cli/                 Cross-platform Bun control CLI (setup/up/down/restart/
-                       status/logs/config-claude/doctor) — local & Docker modes
+                       status/logs/config-claude/ping/doctor) — local & Docker
 tests/                 bun:test suites: hermetic (merge gate) + live, + helpers/
-scripts/               capture-fixtures.ts — record real upstream fixtures (live)
+  helpers/             fetch-mock.ts (captured-fixture replay), live.ts (lane gates)
+scripts/
+  capture-fixtures.ts  Record real upstream fixtures (live; Meta/z.ai error modes)
+  coverage-gate.ts     Hermetic suite + 100% line/function coverage gate
 docs/                  Generated code summary (index.md is the AI entry point)
 bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
 ```
@@ -85,7 +103,8 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
 
 - **Bun control CLI** (`src/cli/`, `bun run cli <cmd>`) is the single operator
   surface — `setup`/`up`/`down`/`restart`/`status`/`logs`/`config-claude`/
-  `doctor`, in `--local` (bare Bun process) or `--docker` (compose) mode.
+  `ping [sound]`/`doctor`, in `--local` (bare Bun process) or `--docker`
+  (compose) mode.
   `bootstrap.sh` / `bootstrap.ps1` are tiny shims that only install Bun then hand
   off to the CLI (there are no other shell scripts). `setup` auto-generates the
   shared `PROXY_INBOUND_KEY` and auto-derives `BIND_IP`; the Claude Code model
@@ -107,15 +126,21 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `/` stripped) — set the flag/env form when Claude Code talks to a remote
   proxy (e.g. a NAS) so re-running `config-claude` doesn't reset it to localhost.
 - **Biome** (`biome.json`): 100-char line width — long lines fail lint. `format`
-  targets `src/` **and** `tests/`; `lint` targets `src/` only.
+  targets `src/`, `tests/`, **and** `scripts/`; `lint` targets `src/` and
+  `scripts/`. CI runs `bun run format:check` (same three targets, check-only).
 - **tsconfig**: `allowImportingTsExtensions` + `verbatimModuleSyntax` require
   explicit `.ts` import extensions and `import type` for type-only imports.
   Strict flags include `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`.
+  `include` covers `src`, `tests`, **and** `scripts`.
 - **Docker/compose**: the port is published only on `${BIND_IP}` (LAN) +
   `127.0.0.1`, never `0.0.0.0`. Compose requires `BIND_IP` and
   `PROXY_INBOUND_KEY` (both `:?`-gated); `BEDROCK_API_KEY` is optional
   (`:-`-gated, empty disables Bedrock). In `--local` mode `BIND_IP` becomes the
-  server `HOST` bind.
+  server `HOST` bind. The base image is digest-pinned
+  (`oven/bun:1.4.5-alpine@sha256:…`), `config.example.jsonc` ships in the image
+  for the missing-config bootstrap, and both the Dockerfile `HEALTHCHECK` and
+  compose healthcheck assert a 2xx `HEAD /api/hello` (204) rather than merely
+  any HTTP response.
 - **Config**: `config.local.jsonc` (JSONC) with `${ENV}` interpolation — bare
   `${VAR}` unset/empty resolves EMPTY with a load warning (missing info
   degrades: provider/region goes inactive, never a boot crash; warning names
@@ -146,17 +171,29 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `exact()`/`prefix()` matchers), so auth + CSRF policy is data-driven per route,
   not scattered through the handler. `POST /api/config` and `POST /api/chat`
   additionally require the `x-ccpp-csrf` header + same-origin `Origin`; HTML
-  pages carry a CSP + `nosniff` + `no-referrer`.
+  pages carry a CSP + `nosniff` + `no-referrer`, and the Tailwind/Alpine CDN
+  scripts are pinned to exact versions with SHA-384 SRI (`crossorigin`,
+  `shell.ts`). The CSP still allows `'unsafe-inline'`/`'unsafe-eval'` for the
+  inline page scripts and Tailwind Play CDN (accepted residual, compensated by
+  audited escaping of untrusted values).
 - **Trust-boundary/relay helpers**: `paths/relay.ts` centralizes untrusted-JSON
   parsing (`parseJsonObject`/`parseUpstreamJson`), the upstream-error relay
   (`assertUpstreamOk`), header relaying, and the shared `irToAnthropicResponse`
   serializer used by both Path C and Path M — prefer these over ad-hoc
   `JSON.parse(...) as T` at any boundary.
-- **Two-lane tests + fixtures**: the hermetic merge gate (`bun run test:unit`)
-  mocks only `globalThis.fetch` and replays real captured upstream responses in
-  `tests/fixtures/`; regenerate them with `bun run test:capture`
-  (`scripts/capture-fixtures.ts`, needs live creds). The live lane is
-  `RUN_LIVE=1 bun test` (`test:live`).
+- **Two-lane tests + fixtures + coverage gate**: the hermetic merge gate
+  (`bun run test:coverage` — runs the hermetic suite plus
+  `scripts/coverage-gate.ts`, which enforces 100% LINE and FUNCTION coverage
+  for every `src/` file with exact line-scoped allowlist exceptions and a
+  stale-mask self-check) mocks only `globalThis.fetch` and replays real
+  captured upstream responses in `tests/fixtures/`; regenerate them with
+  `bun run test:capture` (`scripts/capture-fixtures.ts`, needs live creds;
+  `CAPTURE_META_ONLY=1` / `CAPTURE_ZAI_ERRORS_ONLY=1` for narrow modes). The
+  live lane is `RUN_LIVE=1 bun test` (`test:live`); with `RUN_LIVE=1` but AWS
+  creds missing, Bedrock live suites FAIL loudly instead of skipping
+  (`tests/helpers/live.ts`), while provider-key suites still skip individually
+  when their own key is absent. CI's unit job runs `bun run test:coverage`, so
+  a coverage regression blocks merge.
 - **Token telemetry + metrics + analytics**: per-turn extended telemetry
   (`thinking_tokens` from `usage.output_tokens_details`, inbound
   `output_config.effort`/`ccpp_reasoning_effort` + `thinking.type`, emitted
@@ -191,13 +228,25 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
    lanes are supported:
    - **Live lane** (`RUN_LIVE=1 bun test`) hits real provider endpoints using
      env credentials. This is the ultimate source of truth and MUST stay green.
-   - **Hermetic lane** (`bun run test:unit`, the merge gate) mocks ONLY the
-     outbound HTTP boundary (`globalThis.fetch`) and replays **real upstream
-     responses captured once from live endpoints** (`tests/fixtures/`, produced
-     by `scripts/capture-fixtures.ts`). This gives full behavioral coverage with
-     no ongoing provider cost. The mock is limited to the network edge; all code
-     under test is the real implementation, and fixtures are authentic captured
-     data (never fabricated). Re-capture fixtures when provider contracts change.
+   - **Hermetic lane** (`bun run test:unit`; the merge gate is
+     `bun run test:coverage`, which also enforces 100%/100% line+function
+     coverage) mocks ONLY the outbound HTTP boundary (`globalThis.fetch`) and
+     replays **real upstream responses captured once from live endpoints**
+     (`tests/fixtures/`, produced by `scripts/capture-fixtures.ts`). This
+     gives full behavioral coverage with no ongoing provider cost. The mock is
+     limited to the network edge; all code under test is the real
+     implementation, and fixtures are authentic captured data (never
+     fabricated). Re-capture fixtures when provider contracts change.
+     Provider-specific error payloads replayed through the fetch mock MUST be
+     captured fixtures (e.g. `tests/fixtures/zai-error-*.json`). When a
+     provider condition genuinely cannot be triggered on demand without
+     exhausting an account or sending an oversized billed request (e.g. z.ai
+     quota/Fair-Usage 1310/1313, conversion-bug 1210, context-length 1261), a
+     pure classifier test may use the documented wording from the
+     verified-provider-facts table — clearly marked as a documented wording,
+     never presented as a captured payload. Minimal status-only error objects
+     (e.g. `{ status: 429 }`) are likewise fine for status-classification
+     tests.
 2. **Zero errors, zero warnings.** `bun run typecheck` and `bun run lint` MUST
    both exit 0 before any task is considered done.
 3. **No hardcoded model catalogs.** Model/region specifics are discovered at
@@ -209,21 +258,28 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
 ### Toolchain & definition of done
 
 - Runtime: **Bun** (see `package.json` / lockfile). TypeScript is strict.
-- `bun run typecheck` — `tsc --noEmit`, strict + `noUncheckedIndexedAccess` +
-  `exactOptionalPropertyTypes` + `verbatimModuleSyntax`.
-- `bun run lint` — Biome. `bun run format` — Biome auto-format (**run before
-  lint**; long lines >100 fail lint).
+- `bun run typecheck` — `tsc --noEmit` over `src`/`tests`/`scripts`, strict +
+  `noUncheckedIndexedAccess` + `exactOptionalPropertyTypes` +
+  `verbatimModuleSyntax`.
+- `bun run lint` — Biome over `src` + `scripts`. `bun run format` — Biome
+  auto-format over `src`/`tests`/`scripts` (**run before lint**; long lines
+  >100 fail lint). `bun run format:check` is the check-only CI form.
 - `bun test` — runs unit and live tests. Live tests need
   `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` (+ `AWS_SESSION_TOKEN`), and the
-  relevant external-provider API keys for provider-specific suites.
+  relevant external-provider API keys for provider-specific suites; with
+  `RUN_LIVE=1` and missing AWS creds the Bedrock live suites fail loudly.
+- `bun run test:coverage` — runs the full hermetic suite with lcov and the
+  100% line/function coverage gate (`scripts/coverage-gate.ts`), including the
+  allowlist staleness self-check. This is the CI merge gate.
 
 Definition of done for any task:
 
 ```
-bun run format && bun run typecheck && bun run lint && bun test
+bun run format && bun run typecheck && bun run lint && bun run test:coverage
 ```
 
 All must pass with zero errors/warnings, and any new behavior must have tests.
+(`test:coverage` runs `bun test` itself, so it replaces a separate `bun test`.)
 
 ### Conventions & known gotchas
 
@@ -235,8 +291,9 @@ All must pass with zero errors/warnings, and any new behavior must have tests.
   (`interface HeaderReader { get(name): string | null }`). See `src/auth/inbound.ts`.
 - **Biome `useTemplate`:** forbids string concatenation — use a single template
   literal.
-- **`bun run format` targets `src/` and `tests/`; `bun run lint` targets `src/`
-  only.** Keep `tests/` clean regardless.
+- **`bun run format` targets `src/`, `tests/`, and `scripts/`; `bun run lint`
+  targets `src/` and `scripts/`.** Keep `tests/` clean regardless (biome check
+  in CI covers all three).
 - **Timers:** the `setInterval` used for catalog refresh is `unref()`'d so it
   never keeps the process alive on its own (see `CatalogManager`).
 
@@ -310,9 +367,14 @@ when wiring or debugging a provider.
   `postJson`: a rate limit is the upstream's decision about the
   credential/account, so the body is never re-sent on the same key; the message
   path disables in-place 5xx retries too (a 5xx after the model generated would
-  be a second billed generation), so a message body is never replayed on ANY
-  status — only pre-response connection errors retry (count_tokens, which does
-  not generate, still retries 5xx). A provider whose pool keys all belong to one
+  be a second billed generation). `postJson`'s `retryConnectionErrors` defaults
+  to `retryTransientStatus`, so the message path (which sets
+  `retryTransientStatus: false`) never replays a message body — neither on any
+  status nor on a pre-header connection error/timeout (the upstream may have
+  billed the generation). `count_tokens`, which does not generate, leaves the
+  default and may retry transient statuses/connection errors; it also passes
+  `retryRateLimit: false` so 429s go to the failover engine. A provider whose
+  pool keys all belong to one
   account may
   set `accountScoped: true` — then a 429 proving an ACCOUNT-level block (a
   parsed reset stamp or the Fair-Usage 1313 signature) benches the whole pool
@@ -339,9 +401,13 @@ when wiring or debugging a provider.
   switch loses the prompt-cache prefix, so pinning preserves it. Recorded
   on success only; pure reorder, full failover behind it (count_tokens
   never records). **Experiment arms** (`experiments`: tier → candidate →
-  positive weight): the arm for `(tier, sessionId)` is a deterministic
-  FNV-1a bucket over the tier's weights, ordered first; sticky then pins
-  the session to its arm naturally. Unknown tiers/candidates/invalid
+  positive weight): the arm for `(tier, sessionId)` is a keyed HMAC-SHA256
+  bucket (`experimentArmBucket`, first 4 bytes big-endian) over the tier's
+  weights, ordered first; sticky then pins the session to its arm naturally.
+  The HMAC key is a per-process random 32-byte salt unless the operator sets
+  `CCPP_EXPERIMENT_ARM_SALT` (shared by every proxy instance for stable arms
+  across restarts/instances); a client-chosen session id cannot deliberately
+  pick/reverse-map an arm without the salt. Unknown tiers/candidates/invalid
   weights drop at load with a warning (structural type errors fail fast).
   **Context-window guard**: a provider may set `contextWindows`
   (`[{pattern, tokens}]`, external only) — candidates whose matching window
@@ -464,17 +530,23 @@ trusted operator. Both are called out here so they are not mistaken for defects:
    *not* trusted, mask secrets in the GET response (last-4) instead of returning
    resolved values — this is deliberately not done today.
 
-2. **Authenticated config-write == blind SSRF-with-credential.** An authenticated
-   operator can `POST /api/config` setting an external provider's `modelsUrl` /
-   `baseUrl` to an arbitrary host; runtime discovery then fetches that URL **with
-   a Bearer credential attached**, and message-path handlers fetch derived paths.
-   `isSecureExternalUrl` enforces `https://` (which blocks plain-HTTP
-   `localhost`→metadata probes), but internal/link-local **HTTPS** hosts (e.g.
-   `https://169.254.169.254`, RFC-1918 ranges) remain reachable. This is inherent
-   to a *configurable* proxy and is admin-gated. If operators are untrusted, add
-   an origin allow/deny list for discovery + message fetches (block link-local /
-   RFC-1918 / metadata IPs) — deliberately not done today, as the operator is
-   trusted and the LAN bind limits reachability.
+2. **Authenticated config-write can send a provider credential to an
+   operator-chosen PUBLIC HTTPS host.** An authenticated operator can
+   `POST /api/config` setting an external provider's `modelsUrl` / `baseUrl` to
+   an arbitrary host; runtime discovery then fetches that URL **with a Bearer
+   credential attached**, and message-path handlers fetch derived paths.
+   `isSecureExternalUrl` enforces `https://` (with an explicit localhost/loopback
+   dev exception), and `assertSafeExternalOrigin` rejects literal
+   private/link-local/loopback/metadata hosts (RFC-1918, `169.254.169.254`,
+   `fe80::`/`fc00::`, IPv4-mapped IPv6) at config validation and again at
+   route/discovery time; `localhost`/`127.0.0.0/8`/`::1` literals are permitted
+   for local dev, and DNS-based rebinding to an internal address is out of scope
+   for the config-time check. Internal IP literals are therefore blocked today
+   (Wave-1 SEC-9), but a public host is still trusted operator config — inherent
+   to a *configurable* proxy and admin-gated. If operators are untrusted, add an
+   egress allow/deny list (and DNS-resolution checks) for discovery + message
+   fetches — deliberately not done today, as the operator is trusted and the LAN
+   bind limits reachability.
 
 3. **Trust-preserving system-hoisting (SEC-5).** The IR-path normalizer
    (`normalize.ts`, Paths C/M only — Path P relays verbatim) hoists a

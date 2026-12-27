@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
 
 # Bun runtime image for the claude-code-provider-proxy.
-# Pinned to an explicit version (not :latest) for reproducible builds. For a
-# fully immutable base, additionally pin the digest, e.g.
-#   FROM oven/bun:1.4.3-alpine@sha256:<digest> AS base
-# (resolve the current digest with: docker buildx imagetools inspect oven/bun:1.4.3-alpine)
-FROM oven/bun:1.4.5-alpine AS base
+# Pinned to an explicit version + digest (docker-content-digest of the
+# multi-arch index for oven/bun:1.4.5-alpine, resolved from Docker Hub's
+# registry API on 2026-12-27) for reproducible builds. To refresh:
+#   docker buildx imagetools inspect oven/bun:<version>-alpine
+FROM oven/bun:1.4.5-alpine@sha256:da816670775f4c2b4e990b6b1847cf5540dcdc721a42033dd331ce7a88ba6a3b AS base
 WORKDIR /app
 
 # Install dependencies first (better layer caching).
@@ -23,13 +23,20 @@ ENV NODE_ENV=production
 # non-root UID the host injects read the app without needing a matching owner.
 COPY --from=deps /app/node_modules ./node_modules
 COPY package.json tsconfig.json ./
+COPY config.example.jsonc ./
 COPY src ./src
 RUN chmod -R a+rX /app
 
 # Config is mounted at runtime (see docker-compose.yml); not baked into the image.
+# config.example.jsonc IS shipped as the bootstrap fallback for a missing config
+# (loadConfigResilient: real file -> copy example -> example in memory).
 
 EXPOSE 8787
 USER bun
+
+# Fail health when the proxy is not serving a 2xx probe (HEAD /api/hello -> 204).
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD ["bun", "-e", "const r = await fetch('http://127.0.0.1:8787/api/hello', { method: 'HEAD' }); process.exit(r.ok ? 0 : 1)"]
 
 # The proxy reads CONFIG_PATH (default ./config.local.jsonc) and PORT/HOST.
 CMD ["bun", "run", "src/server.ts"]

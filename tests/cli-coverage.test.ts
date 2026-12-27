@@ -261,8 +261,8 @@ describe("util: spawnDetached", () => {
     try {
       const pid = spawnDetached(BOGUS_BIN, [], { cwd: dir, logFd, env: {} });
       expect(pid).toBeUndefined();
-      // The ENOENT arrives asynchronously; give the 'error' listener a tick.
-      await new Promise((r) => setTimeout(r, 200));
+      // The ENOENT arrives asynchronously; poll for the listener to report it.
+      await waitFor(() => errs.join("").includes(`Failed to spawn ${BOGUS_BIN}`));
     } finally {
       restoreErr();
     }

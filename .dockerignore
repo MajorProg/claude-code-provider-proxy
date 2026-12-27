@@ -1,11 +1,33 @@
-node_modules
-dist
+# Version control / local tooling
 .git
 .gitignore
+.github
+.claude
+.ktools
+.DS_Store
+
+# Dependencies/build output
+node_modules
+dist
+coverage
+*.log
+
+# Local runtime state — NEVER ship/upload (logs tree + NAS mount can be hundreds of MB)
+logs
+.nas
+tmp
+.tmp
+*.tmp
+
+# Tests/docs are not needed at runtime
 tests
 docs
 *.md
+
+# Secrets / local config — the runtime mounts config.local.jsonc from the host;
+# config.example.jsonc IS kept so the image can bootstrap a missing config.
 .env
 .env.*
+config.local.json
 config.local.jsonc
-.DS_Store
+config.local.jsonc.*

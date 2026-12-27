@@ -143,8 +143,8 @@ config is persisted**, so a build/validation failure never writes a broken
 config that would brick the next boot. On success the single runtime reference
 is swapped atomically, then exactly the replaced `CatalogManager` and `LogStore`
 are stopped (symmetric lifecycle). If `saveConfig` fails after the build, the
-just-built runtime's `CatalogManager` is stopped and the running runtime is left
-untouched.
+just-built runtime's `CatalogManager` and `LogStore` are stopped and the
+running runtime is left untouched.
 
 ```mermaid
 sequenceDiagram
@@ -159,7 +159,7 @@ sequenceDiagram
     SR->>V: validateConfig(raw)  %% throws → running runtime untouched
     SR->>BR: buildRuntime(next)  %% build + discover BEFORE persist; throws → untouched
     SR->>S: saveConfig (restore ${ENV} for secrets)
-    Note over SR,S: save fails → stop just-built catalog, keep running runtime
+    Note over SR,S: save fails → stop just-built catalog + log store, keep running runtime
     SR->>RT: atomic single-reference swap (runtime = newRuntime)
     SR->>RT: previous.catalogManager.stop(); previous.logStore.stop()
     SR-->>UI: { ok: true }
@@ -183,13 +183,14 @@ flowchart TD
     W --> N["never blocks/alters client response"]
 ```
 
-The detached streaming log-branch pump is bounded two ways so it can never
-outlive the useful request: the log-branch reader is cancelled when the inbound
-`req.signal` aborts (client disconnect) **and** by a wall-clock timeout
-(`LOG_BRANCH_TIMEOUT_MS`, hung/slow upstream). Without these, a disconnected
-client would leave the tee'd log branch pulling the upstream to completion —
-holding the socket open and burning tokens/cost. A separate `MAX_CAPTURE_CHARS`
-cap bounds accumulator memory (content past the cap is marked truncated).
+The detached streaming log-branch pump is bounded so it can never outlive the
+useful request: the log-branch reader is cancelled when the inbound `req.signal`
+aborts (client disconnect), when the client branch ends, **and** by a capture
+timeout (`logging.captureTimeoutMs`, default 120s, hung/slow upstream). Without
+these, a disconnected client would leave the tee'd log branch pulling the
+upstream to completion — holding the socket open and burning tokens/cost. A
+separate capture accumulator bound + `CaptureBudget` byte caps bound memory
+(content past the cap is marked truncated/shed).
 
 ```mermaid
 sequenceDiagram
@@ -214,14 +215,15 @@ sequenceDiagram
 flowchart LR
     CRED{"config credential == dev/empty?"} -->|no| LONG["return long-term key (all regions)"]
     CRED -->|yes| ENV{"AWS_* env present?"}
-    ENV -->|no| ERR["ConfigError"]
+    ENV -->|no| DIS["Bedrock disabled (tokenProvider = null)"]
     ENV -->|yes| MINT["generateShortLivedBedrockToken (per region)"]
     MINT --> SIG["aws4fetch SigV4-presign CallWithBearerToken"]
     SIG --> TOK["base64 + prefix 'bedrock-api-key-'"]
 ```
 
 Short-lived tokens are region-scoped, so one is minted per region; a long-term
-key is region-agnostic.
+key is region-agnostic. A `dev` credential without AWS env creds disables
+Bedrock (external providers only) — never a boot crash.
 
 ---
 
@@ -245,47 +247,63 @@ flowchart TD
     MODE -->|docker| DC["docker compose up -d --build (publish on BIND_IP + 127.0.0.1)"]
     CLI --> DOWN["down / stop → kill pid | compose down"]
     CLI --> DOC["doctor → deps, .env/config, BIND_IP checks"]
+    CLI --> PING["ping [sound] → host-side /status.json watcher (servingAccount change)"]
 ```
 
 - `setup` is idempotent and never overwrites an existing real auth token unless
-  `--rotate` is passed.
-- Docker mode **requires** a `BIND_IP`; local mode binds the server directly to
-  the derived LAN IP (falling back to `127.0.0.1`).
-- Client model ids (`ANTHROPIC_MODEL`/`ANTHROPIC_SMALL_FAST_MODEL`) are read
-  from `.env`, keeping model ids out of `src/`.
+  `--rotate` is passed; placeholder tokens are rejected/generated.
+- Docker mode **requires** a `BIND_IP` (validated safe LAN/loopback; unsafe
+  values refuse); local mode binds the server directly to the derived LAN IP
+  (falling back to `127.0.0.1`).
+- Client model ids (the full `ANTHROPIC_*` family incl. `ANTHROPIC_MODEL`,
+  `ANTHROPIC_DEFAULT_*_MODEL`, `CLAUDE_CODE_SUBAGENT_MODEL`,
+  `ANTHROPIC_CUSTOM_MODEL_OPTION`; legacy `ANTHROPIC_SMALL_FAST_MODEL` only as
+  fallback) are read from `.env`, keeping model ids out of `src/`.
+- `--base-url` flag > `CLAUDE_BASE_URL` in `.env` > `http://127.0.0.1:<PORT>`
+  selects the Claude Code base URL written by `config-claude`/`setup`.
 
 ---
 
 ## 12. Testing lanes
 
-Two lanes exercise the **real** translation/routing/streaming code; the mock is
-confined to the outbound HTTP boundary (`globalThis.fetch`), and the fixtures it
-replays are authentic captured upstream responses (never fabricated).
+Two lanes exercise the **real** translation/routing/streaming/failover code;
+the mock is confined to the outbound HTTP boundary (`globalThis.fetch`), and the
+fixtures it replays are authentic captured upstream responses (never
+fabricated).
 
-- **Hermetic lane (merge gate)** — `bun run test:unit` (`bun test`). Live suites
-  register themselves via `describeLive` (`tests/helpers/live.ts`) and become
+- **Hermetic lane** — `bun run test:unit` (`bun test`); the **merge gate** is
+  `bun run test:coverage`, which runs the same suite under
+  `scripts/coverage-gate.ts` and enforces 100% line/function coverage for every
+  `src/` file (plus an allowlist-staleness self-check). Live suites register
+  themselves via `describeLive` (`tests/helpers/live.ts`) and become
   `describe.skip` unless `RUN_LIVE=1`, so this lane touches no network. The
   fixture suites install the `globalThis.fetch` mock from
   `tests/helpers/fetch-mock.ts` and replay `tests/fixtures/*` (`.json` bodies,
   `.sse` text streams, base64 `.b64` binary eventstreams) through the real
   handlers — deterministic, zero provider cost.
 - **Live lane (source of truth)** — `bun run test:live` (`RUN_LIVE=1 bun test`).
-  `describeLive` runs only when `RUN_LIVE=1` **and** AWS creds are present;
-  `awsCreds()` reads them in `beforeAll`, and `providerKeyPresent()` lets
-  external-provider suites skip individually when a provider key is absent. This
-  lane hits real endpoints and is the ultimate source of truth.
+  `describeLive` requires AWS creds when `RUN_LIVE=1` and registers a failing
+  test (fails loudly) if they are missing; `awsCreds()` reads them in
+  `beforeAll`. `providerLiveEnabled()`/`providerKeyPresent()` gate
+  external-provider suites on that provider's own key (skipping individually
+  when absent). This lane hits real endpoints and is the ultimate source of
+  truth.
 
 ```mermaid
 flowchart LR
     CAP["bun run test:capture<br/>(scripts/capture-fixtures.ts)"] -->|records raw upstream| FIX["tests/fixtures/*.json|.sse|.b64"]
-    FIX --> HERM["Hermetic: bun run test:unit"]
+    FIX --> HERM["Hermetic: bun run test:unit / test:coverage"]
+    HERM --> GATE["coverage-gate.ts: 100% lines+funcs + stale-allowlist self-check"]
     HERM --> FM["fetch-mock.ts replays fixtures via globalThis.fetch"]
-    FM --> REAL["real handlers (Path P/C/M) run"]
+    FM --> REAL["real handlers (Path P/C/M + failover) run"]
     LIVE["Live: RUN_LIVE=1 bun test"] --> ENDP["real provider endpoints (creds from env)"]
     ENDP -.re-capture on contract change.-> CAP
 ```
 
 The capture step (`bun run test:capture` → `scripts/capture-fixtures.ts`) is run
-manually with live creds; it drives the real handlers against live Bedrock while
-wrapping `globalThis.fetch` to record the raw pre-translation upstream bodies
-into `tests/fixtures/`. Re-run it when a provider's upstream contract changes.
+manually with live creds; it drives the real handlers against live Bedrock with
+deterministic model selection while wrapping `globalThis.fetch` to record the
+raw pre-translation upstream bodies into `tests/fixtures/`. `CAPTURE_META_ONLY=1`
+captures the Meta passthrough/error fixtures; `CAPTURE_ZAI_ERRORS_ONLY=1`
+captures minimal z.ai error bodies. Re-run it when a provider's upstream
+contract changes.

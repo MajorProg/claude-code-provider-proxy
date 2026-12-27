@@ -221,11 +221,13 @@
     // }
   },
 
-  // Optional request/response logging (disabled by default). When enabled,
-  // captures deduped system prompts and per-turn session files (with token
-  // usage), viewable at /logs. The logs directory should be git-ignored.
+  // Optional request/response logging (disabled by default — the shipped
+  // example keeps enabled:false to match the code default when this block is
+  // omitted). When enabled, captures deduped system prompts and per-turn
+  // session files (with token usage), viewable at /logs. The logs directory
+  // should be git-ignored.
   "logging": {
-    "enabled": true,
+    "enabled": false,
     "dir": "./logs",
     "systemDir": "system",
     "sessionDir": "sessions",
@@ -260,9 +262,10 @@
     "zstdLevel": 3
   },
 
-  // Built-in chat test page at /chat (enabled by default for a local pod). The
-  // browser calls the server-side /api/chat endpoint — NO credential is ever
-  // placed in the HTML. Localhost-only.
+  // Built-in chat test page at /chat. The shipped example enables it for a
+  // local pod; the code default when this block is omitted is OFF. The browser
+  // calls the server-side /api/chat endpoint — NO credential is ever placed in
+  // the HTML. Localhost-only.
   "chatPage": { "enabled": true },
 
   // Optional inbound request-shape caps (SEC-4). Rejected with 400 before any
@@ -351,8 +354,10 @@
   // },
 
   // Audible terminal alert when the serving ACCOUNT changes (failover to the
-  // next key, cooldown expiry reinstating a key, a tier shifting providers):
-  // emits a BEL + "SERVING ACCOUNT CHANGED" log line — `docker compose logs -f`
-  // / `bun run cli logs` pings on a terminal with audible bell enabled.
-  "servingChangePing": true
+  // next key, cooldown expiry reinstating a key, a tier shifting providers).
+  // Default OFF (false when omitted); the shipped example keeps it false.
+  // When enabled: emits a BEL + "SERVING ACCOUNT CHANGED" log line — `docker
+  // compose logs -f` / `bun run cli logs` pings on a terminal with audible
+  // bell enabled; pair with the host-side `bun run cli ping [sound]` watcher.
+  "servingChangePing": false
 }

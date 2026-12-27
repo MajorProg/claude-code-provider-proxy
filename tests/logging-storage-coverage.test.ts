@@ -334,6 +334,7 @@ describe("capture: a rejected capture task is swallowed (never an unhandled cras
       messages: [{ role: "user", content: "hi" }],
       requestedAt: new Date().toISOString(),
     };
+    let timeoutRead = false;
     const store = {
       isEnabled: () => true,
       capturesTurns: () => true,
@@ -343,6 +344,7 @@ describe("capture: a rejected capture task is swallowed (never an unhandled cras
       // accessor stands in for any future edit that throws before the guarded
       // block, proving runDetached's terminal .catch swallows the rejection.
       get captureTimeoutMs(): number {
+        timeoutRead = true;
         throw new Error("boom before the guarded block");
       },
       recordSystemPrompt: async () => {
@@ -359,9 +361,16 @@ describe("capture: a rejected capture task is swallowed (never an unhandled cras
 
     // The client branch is still relayed byte-for-byte.
     expect(await out.text()).toContain("event: message_start");
-    // Give the (rejected) detached task a moment to settle, then assert it was
+    // Poll until the detached task actually reached the throwing accessor, then
+    // let its rejection handler settle — no fixed sleep. Assert it was
     // swallowed: no turn was recorded and — crucially — nothing was thrown.
-    await new Promise((r) => setTimeout(r, 50));
+    const deadline = Date.now() + 2_000;
+    while (!timeoutRead && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 1));
+    }
+    expect(timeoutRead).toBe(true);
+    await Promise.resolve();
+    await Promise.resolve();
     expect(systemPromptCalls).toBe(0);
   });
 });

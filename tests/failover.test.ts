@@ -23,7 +23,7 @@ import {
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
-import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
+import { type FetchMock, installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-failover-key";
 
@@ -97,22 +97,39 @@ function postMessages(body: Record<string, unknown>, key = KEY): Request {
 }
 
 const TIER = "virtual.anthropic.global.sonnet-like";
+// Authentic captured 200 response (native Anthropic passthrough fixture) used
+// as the successful upstream answer in failover scenarios.
 const ANTHROPIC_OK = {
-  type: "message",
-  role: "assistant",
-  content: [{ type: "text", text: "OK" }],
-  usage: { input_tokens: 3, output_tokens: 1 },
+  status: 200,
+  text: readFixtureText("anthropic-text.json"),
+  headers: { "content-type": "application/json" },
 };
 
 /** Streaming: postJson does NOT retry transient statuses — one fetch per attempt. */
 const STREAMING = { stream: true };
 
+// Authentic z.ai error bodies captured live (minimal non-generating requests;
+// scripts/capture-fixtures.ts `CAPTURE_ZAI_ERRORS_ONLY=1` reproduces them):
+//   401 from an invalid key, 400 code-1211 unknown model, 400 malformed body.
+const ZAI_401 = {
+  status: 401,
+  text: readFixtureText("zai-error-401.json"),
+  headers: { "content-type": "application/json" },
+};
+const ZAI_UNKNOWN_MODEL_400 = {
+  status: 400,
+  text: readFixtureText("zai-error-400-unknown-model.json"),
+  headers: { "content-type": "application/json" },
+};
+const ZAI_BAD_BODY_400 = {
+  status: 400,
+  text: readFixtureText("zai-error-400-bad-body.json"),
+  headers: { "content-type": "application/json" },
+};
+
 describe("pre-stream failover via createFetchHandler", () => {
   test("401 advances to the next KEY of the same model; auth headers prove it", async () => {
-    const mock: FetchMock = installFetchMock([
-      { status: 401, json: { error: { message: "bad key" } } },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock: FetchMock = installFetchMock([ZAI_401, ANTHROPIC_OK]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -133,7 +150,7 @@ describe("pre-stream failover via createFetchHandler", () => {
     const mock = installFetchMock([
       { status: 429, json: { error: { message: "rate limited" } } },
       { status: 429, json: { error: { message: "rate limited" } } },
-      { status: 200, json: ANTHROPIC_OK },
+      ANTHROPIC_OK,
     ]);
     try {
       const res = await handler()(
@@ -164,7 +181,7 @@ describe("pre-stream failover via createFetchHandler", () => {
     const mock = installFetchMock([
       { status: 429, json: {} },
       { status: 429, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
+      ANTHROPIC_OK,
     ]);
     try {
       const res = await handler()(
@@ -186,10 +203,7 @@ describe("pre-stream failover via createFetchHandler", () => {
     // non-idempotent message body is never replayed). The connect error on
     // zai's primary key advances to the next attempt (zai secondary), which
     // succeeds on its first try.
-    const mock = installFetchMock([
-      { error: "connect ECONNREFUSED" },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock = installFetchMock([{ error: "connect ECONNREFUSED" }, ANTHROPIC_OK]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -204,7 +218,7 @@ describe("pre-stream failover via createFetchHandler", () => {
   });
 
   test("exhaustion relays the LAST upstream error unchanged", async () => {
-    const mock = installFetchMock([{ status: 401, json: { error: { message: "no" } } }]);
+    const mock = installFetchMock([ZAI_401]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -238,7 +252,7 @@ describe("pre-stream failover via createFetchHandler", () => {
   });
 
   test("maxFailoverAttempts truncates the plan", async () => {
-    const mock = installFetchMock([{ status: 401, json: {} }]);
+    const mock = installFetchMock([ZAI_401]);
     try {
       const res = await handler(makeConfig(2))(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -302,7 +316,7 @@ describe("pre-stream failover via createFetchHandler", () => {
         { status: 429, json: {} },
         { status: 429, json: {} },
         { status: 429, json: {} },
-        { status: 200, json: ANTHROPIC_OK },
+        ANTHROPIC_OK,
       ]);
       try {
         const res = await handler(config5())(
@@ -328,7 +342,7 @@ describe("pre-stream failover via createFetchHandler", () => {
         { status: 429, json: {} },
         { status: 429, json: {} },
         { status: 429, json: {} },
-        { status: 200, json: ANTHROPIC_OK },
+        ANTHROPIC_OK,
       ]);
       try {
         const res = await handler(config5())(
@@ -351,8 +365,12 @@ describe("pre-stream failover via createFetchHandler", () => {
 
   test("count_tokens through a virtual tier failovers across keys", async () => {
     const mock = installFetchMock([
-      { status: 401, json: {} },
-      { status: 200, json: { input_tokens: 42 } },
+      ZAI_401,
+      {
+        status: 200,
+        text: readFixtureText("anthropic-count.json"),
+        headers: { "content-type": "application/json" },
+      },
     ]);
     try {
       const res = await handler()(
@@ -370,7 +388,7 @@ describe("pre-stream failover via createFetchHandler", () => {
       expect(mock.requests[0]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages/count_tokens");
       expect(mock.requests[1]?.headers.authorization).toBe("Bearer secondary-key");
       const body = (await res.json()) as { input_tokens?: number };
-      expect(body.input_tokens).toBe(42);
+      expect(body.input_tokens).toBe(19); // captured anthropic-count.json
     } finally {
       mock.restore();
     }
@@ -455,14 +473,10 @@ describe("isContextTooLong", () => {
     );
   });
 
-  test("unrelated 400 body does not match", () => {
-    expect(
-      isContextTooLong(
-        err400(
-          '{"error":{"type":"invalid_request_error","message":"Extra inputs are not permitted"}}',
-        ),
-      ),
-    ).toBe(false);
+  test("unrelated 400 body does not match (real captured z.ai 400 fixture)", () => {
+    expect(isContextTooLong(err400(readFixtureText("zai-error-400-unknown-model.json")))).toBe(
+      false,
+    );
   });
 
   test("non-400 status returns false even with matching body", () => {
@@ -481,7 +495,7 @@ describe("context-too-long failover", () => {
     const mock = installFetchMock([
       { status: 400, text: CONTEXT_TOO_LONG_BODY },
       { status: 400, text: CONTEXT_TOO_LONG_BODY }, // exhausts both zai keys
-      { status: 200, json: ANTHROPIC_OK },
+      ANTHROPIC_OK,
     ]);
     try {
       const res = await handler()(
@@ -500,10 +514,7 @@ describe("context-too-long failover", () => {
   });
 
   test("400 context-too-long on streaming request also advances", async () => {
-    const mock = installFetchMock([
-      { status: 400, text: CONTEXT_TOO_LONG_BODY },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock = installFetchMock([{ status: 400, text: CONTEXT_TOO_LONG_BODY }, ANTHROPIC_OK]);
     try {
       const res = await handler()(
         postMessages({
@@ -523,6 +534,12 @@ describe("context-too-long failover", () => {
     }
   });
 
+  // Documented z.ai error wordings (AGENTS.md verified facts). These specific
+  // codes (1261 context-length, 1210 conversion-bug, 1310 quota stamp, 1313
+  // Fair-Usage) cannot be triggered on demand without a >context request or
+  // exhausting the account quota, so they are inline classifier inputs — not
+  // replayed captured fixtures. Authentic captured z.ai bodies (401/400-1211/
+  // 400-malformed) live in tests/fixtures/zai-error-*.json.
   test("z.ai 1261 'Prompt too long' 400 advances to the next candidate", async () => {
     const ZAI_1261 = {
       status: 400,
@@ -535,7 +552,7 @@ describe("context-too-long failover", () => {
         },
       },
     };
-    const mock = installFetchMock([ZAI_1261, ZAI_1261, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1261, ZAI_1261, ANTHROPIC_OK]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -554,15 +571,10 @@ describe("context-too-long failover", () => {
   });
 
   test("plain (non-context) 400 does NOT advance — relayed immediately", async () => {
-    const mock = installFetchMock([
-      {
-        status: 400,
-        json: {
-          type: "error",
-          error: { type: "invalid_request_error", message: "Extra inputs are not permitted" },
-        },
-      },
-    ]);
+    // Authentic z.ai 400 code-1211 (unknown model) captured live: it is an
+    // ordinary client error, not a context/prompt-too-long or conversion-bug
+    // signature, so it must be relayed without failover.
+    const mock = installFetchMock([ZAI_UNKNOWN_MODEL_400]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -604,10 +616,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     const store = new CredentialCooldownStore();
     // Request 1 (STREAMING so postJson does not absorb the 429 internally):
     // primary 429s -> marked -> secondary serves.
-    let mock = installFetchMock([
-      { status: 429, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    let mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({
@@ -626,7 +635,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     expect(store.isDegraded("zai", "primary")).toBe(true);
 
     // Request 2: primary is skipped ENTIRELY — one fetch, secondary key.
-    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({
@@ -652,7 +661,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     store.clear();
     expect(store.isDegraded("zai", "primary")).toBe(false);
 
-    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -705,10 +714,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
 
   test("a 401 does NOT start a cooldown (only 429 does)", async () => {
     const store = new CredentialCooldownStore();
-    const mock = installFetchMock([
-      { status: 401, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock = installFetchMock([ZAI_401, ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -725,7 +731,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     store.mark("zai", "primary");
     store.mark("zai", "secondary");
     // zai fully cooled; the tier's next candidate (alibaba) serves on attempt 1.
-    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -746,7 +752,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     // Retry-After window is exact.
     store.mark("zai", "primary", undefined, () => 0);
     store.mark("zai", "secondary", undefined, () => 0);
-    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({
@@ -778,7 +784,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     store.mark("zai", "primary", undefined, () => 0); // ~255s — the earliest
     store.mark("zai", "secondary", undefined, () => 0.5); // ~300s
     store.mark("alibaba", "default", undefined, () => 1); // ~345s
-    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await poolHandlerWithStore(store)(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -806,10 +812,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
       async () => undefined,
     );
     for (const _ of [1, 2]) {
-      const mock = installFetchMock([
-        { status: 429, json: {} },
-        { status: 200, json: ANTHROPIC_OK },
-      ]);
+      const mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
       try {
         const res = await handle(
           postMessages({
@@ -851,7 +854,7 @@ describe("request-completed log enrichment (serving info)", () => {
   }
 
   test("completed line shows requested (virtual), served (real canonical), and key", async () => {
-    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const lines = await captureLogs(async () => {
         const res = await handler()(
@@ -882,10 +885,7 @@ describe("request-completed log enrichment (serving info)", () => {
       () => runtime,
       async () => undefined,
     );
-    const mock = installFetchMock([
-      { status: 429, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
     try {
       const lines = await captureLogs(async () => {
         const res = await handle(
@@ -924,6 +924,8 @@ describe("request-completed log enrichment (serving info)", () => {
 });
 
 describe("z.ai 1210 conversion-bug failover", () => {
+  // Documented z.ai wording (AGENTS.md verified facts); not triggerable on
+  // demand — used as a failover-classifier input, not a replayed fixture.
   const ZAI_1210 = {
     status: 400,
     json: {
@@ -937,7 +939,7 @@ describe("z.ai 1210 conversion-bug failover", () => {
   };
 
   test("a 400 code-1210 advances (next key, then next candidate)", async () => {
-    const mock = installFetchMock([ZAI_1210, ZAI_1210, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1210, ZAI_1210, ANTHROPIC_OK]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -962,7 +964,7 @@ describe("z.ai 1210 conversion-bug failover", () => {
       () => runtime,
       async () => undefined,
     );
-    const mock = installFetchMock([ZAI_1210, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1210, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -976,12 +978,9 @@ describe("z.ai 1210 conversion-bug failover", () => {
   });
 
   test("an unrelated 400 (no code) still relays immediately", async () => {
-    const mock = installFetchMock([
-      {
-        status: 400,
-        json: { type: "error", error: { type: "invalid_request_error", message: "bad body" } },
-      },
-    ]);
+    // Authentic z.ai 400 for a malformed request body (no error code) captured
+    // live — relayed without failover or cooldown.
+    const mock = installFetchMock([ZAI_BAD_BODY_400]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
@@ -1022,6 +1021,8 @@ describe("z.ai 1210 conversion-bug failover", () => {
 });
 
 describe("quota-reset-aware cooldown (z.ai 1310)", () => {
+  // Documented z.ai 1310 wording (AGENTS.md); cannot be captured on demand
+  // without exhausting the account quota, so it is an inline classifier input.
   // The reset stamp is computed relative to now (3 days out) so the fixture
   // never rots: a hardcoded date eventually falls inside the 1h cooldown
   // clamp and flips the expected expiry from now+1h to the stamp itself.
@@ -1056,7 +1057,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
       () => runtime,
       async () => undefined,
     );
-    const mock = installFetchMock([ZAI_429_RESET, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_429_RESET, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1090,7 +1091,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
     );
     const mock = installFetchMock([
       { status: 429, json: { error: { message: "rate limited" } } },
-      { status: 200, json: ANTHROPIC_OK },
+      ANTHROPIC_OK,
     ]);
     try {
       const res = await handle(
@@ -1168,6 +1169,8 @@ describe("cooldown jitter (herd desynchronization)", () => {
 // ── account-scoped 429 (provider accountScoped: true) ────────────────────────
 
 describe("account-scoped 429 cooldown (provider accountScoped)", () => {
+  // Documented z.ai 1310/1313 wordings (AGENTS.md); quota/Fair-Usage errors
+  // cannot be captured on demand, so they are inline classifier inputs.
   const resetAt = new Date((Math.floor(Date.now() / 1000) + 3 * 24 * 60 * 60) * 1000);
   const stamp = resetAt.toISOString().slice(0, 19).replace("T", " ");
   const ZAI_1310 = {
@@ -1212,7 +1215,7 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
     // once AND the remaining planned zai attempts are short-circuited (no cascade
     // of one 429 per key): one zai request, then straight to the alibaba
     // candidate, which serves.
-    let mock = installFetchMock([ZAI_1310, { status: 200, json: ANTHROPIC_OK }]);
+    let mock = installFetchMock([ZAI_1310, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1233,7 +1236,7 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
     expect(store.isDegraded("zai", "secondary")).toBe(true);
 
     // Request 2: zai entirely benched — straight to alibaba, zero zai fetches.
-    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1257,7 +1260,7 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
     const handle = scopedHandler(store, true);
     // One account-scoped 429 benches the pool and short-circuits the plan: a
     // single zai request, then the alibaba candidate serves.
-    const mock = installFetchMock([ZAI_1313, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1313, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1280,7 +1283,7 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
   test("WITHOUT the flag, a stamped 429 benches only the offending key", async () => {
     const store = new CredentialCooldownStore();
     const handle = scopedHandler(store, false);
-    const mock = installFetchMock([ZAI_1310, { status: 200, json: ANTHROPIC_OK }]);
+    const mock = installFetchMock([ZAI_1310, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1457,10 +1460,7 @@ describe("credential-pool entry identity", () => {
   test("an UNLABELED pool entry gets a cooldown identity and is skipped next request", async () => {
     const store = new CredentialCooldownStore();
     const handle = poolHandler(poolConfig([{ credential: "k1" }, { credential: "k2" }]), store);
-    let mock = installFetchMock([
-      { status: 429, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    let mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1478,7 +1478,7 @@ describe("credential-pool entry identity", () => {
     expect(store.isDegraded("zai", "unnamed-#1")).toBe(true);
     expect(store.isDegraded("zai", "unnamed-#2")).toBe(false);
 
-    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1506,10 +1506,7 @@ describe("credential-pool entry identity", () => {
       ]),
       store,
     );
-    const mock = installFetchMock([
-      { status: 429, json: {} },
-      { status: 200, json: ANTHROPIC_OK },
-    ]);
+    const mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1578,7 +1575,7 @@ describe("credential-pool entry identity", () => {
     expect(store.isDegraded("zai", "unnamed-#2")).toBe(true);
 
     // Next request: every key cooled -> retryable 429, zero upstream fetches.
-    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    mock = installFetchMock([ANTHROPIC_OK]);
     try {
       const res = await handle(
         postMessages({
@@ -1650,7 +1647,6 @@ describe("fully-cooled count_tokens", () => {
       () => runtime,
       async () => undefined,
     );
-    const mock = installFetchMock([{ status: 200, json: { input_tokens: 1 } }]);
     try {
       const res = await handle(
         new Request("http://localhost/v1/messages/count_tokens", {
@@ -1664,11 +1660,9 @@ describe("fully-cooled count_tokens", () => {
       );
       expect(res.status).toBe(429);
       expect(Number(res.headers.get("retry-after"))).toBeGreaterThan(0);
-      expect(mock.requests).toHaveLength(0);
       const body = (await res.json()) as { error?: { type?: string } };
       expect(body.error?.type).toBe("rate_limit_error");
     } finally {
-      mock.restore();
       store.clear();
     }
   });

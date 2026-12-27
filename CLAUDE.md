@@ -14,15 +14,16 @@ notes below are a quick-reference supplement, not a replacement.
 ```bash
 bun install
 bun run dev              # watch-mode server, http://127.0.0.1:8787
-bun run typecheck        # tsc --noEmit, strict
-bun run format           # biome --write, targets src/ AND tests/ (run before lint)
-bun run lint             # biome check, targets src/ ONLY
-bun run test:unit        # hermetic lane (== `bun test`, the merge/CI gate, no network)
+bun run typecheck        # tsc --noEmit, strict (src + tests + scripts)
+bun run format           # biome --write, targets src/, tests/, scripts/ (run before lint)
+bun run lint             # biome check, targets src/ + scripts/
+bun run test:unit        # hermetic lane (== `bun test`, no network)
+bun run test:coverage    # hermetic suite + 100% line/function coverage gate (merge/CI gate)
 bun run test:live        # live lane, RUN_LIVE=1, needs real provider creds
 bun run test:capture     # scripts/capture-fixtures.ts — re-record tests/fixtures/ (needs live creds)
 ```
 
-Definition of done for any change: `bun run format && bun run typecheck && bun run lint && bun test` — all zero errors/warnings.
+Definition of done for any change: `bun run format && bun run typecheck && bun run lint && bun run test:coverage` — all zero errors/warnings (`test:coverage` runs `bun test` plus the coverage gate).
 
 Run a single test file: `bun test tests/converse.test.ts` (append `RUN_LIVE=1` for
 suites gated on live credentials, e.g. `RUN_LIVE=1 bun test tests/alibaba.test.ts`).

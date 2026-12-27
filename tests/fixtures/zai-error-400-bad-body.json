@@ -1,0 +1,8 @@
+{
+  "type": "error",
+  "error": {
+    "type": "invalid_request_error",
+    "message": "[400][Invalid request body: body.messages: Input should be a valid list][20261227214035951c787d7c574435]"
+  },
+  "request_id": "20261227214035951c787d7c574435"
+}

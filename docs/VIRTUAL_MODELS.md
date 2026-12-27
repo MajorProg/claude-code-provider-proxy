@@ -113,17 +113,27 @@ request re-walks the list from the top — EXCEPT a session's preferred
 candidate (below) is moved to the front, and keys currently in cooldown are
 skipped: a 429
 marks the (provider, key-label) pair degraded — until the quota-reset time
-when the 429 body names one (z.ai 1310 `"Your limit will reset at <UTC
-stamp>"` — parsed via `parseQuotaResetAt`, clamped to 1h so a recharged
+when the 429 body names one (z.ai 1308/1310/1316-1321 `"limit will reset at
+<UTC stamp>"` — parsed via `parseQuotaResetAt`, clamped to 1h so a recharged
 account or renewed plan is re-probed within the hour and returns to the front
-automatically), else for 5 minutes (`CredentialCooldownStore`
+automatically), else for 5 minutes **±45s per-key jitter** so a benched herd
+reinstates staggered rather than as a synchronized burst (`CredentialCooldownStore`
 in src/failover.ts, unref'd TTL timers, shared across hot-reloads) — and
 `buildAttempts` skips degraded entries. A key whose
-whole provider-pool is cooled is skipped as a candidate; a direct-model
-request against a fully-cooled provider gets an actionable 404 ("all keys in
-429 cooldown; retry shortly"). The cooldown TTL is the reinstate mechanism —
-a recovered key returns to primary automatically. 401/403 never start a
-cooldown (those are mis-configured keys, not quota).
+whole provider-pool is cooled is skipped as a candidate; when EVERY usable key
+of every routable candidate is cooled, the request answers **429
+`rate_limit_error` + `Retry-After`** (the real remaining window to the earliest
+reinstatement) — never a 404 — on both the messages and count_tokens paths.
+Each 429 also records a **quota mark** (parsed reset stamp + arrival time,
+`quotaSnapshot()`) that outlives the clamped cooldown so the `/providers` page
+can show the provider-side reset date even after a key reinstates. Live
+cooldowns + quota marks persist across restarts via
+`<logging.dir>/cooldown-state.json` (labels + epoch ms only, atomic tmp+rename,
+loaded best-effort at boot). A provider with `accountScoped: true` benches its
+whole pool at once on an account-level 429 (parsed reset stamp or Fair-Usage
+1313 signature) instead of cascading one 429 per key. The cooldown TTL is the
+reinstate mechanism — a recovered key returns to primary automatically.
+401/403 never start a cooldown (those are mis-configured keys, not quota).
 
 ### Session-sticky affinity + experiment arms (implemented)
 
@@ -143,14 +153,22 @@ applied) always remains behind the preferred candidate.
   no longer routable, or fully cooled is ignored. `count_tokens` neither
   reads a pin for recording nor records one.
 - **Experiment arms** (`experiments` config: tier → candidate id → positive
-  integer weight). A session's arm is `fnv1a32(tier + sessionId)` bucketed
-  over the tier's total positive weight (`selectExperimentArm`): the same
-  session always lands on the same arm, different sessions split in weight
+  integer weight). A session's arm is a **keyed HMAC-SHA256** bucket
+  (`experimentArmBucket`: first 4 bytes of
+  `HMAC-SHA256(salt, "tier\0sessionId")`, big-endian) taken modulo the tier's
+  total positive weight (`selectExperimentArm`): the same session always lands
+  on the same arm for a given salt, different sessions split in weight
   proportion, and the arm candidate is ordered first with normal failover
-  behind it. With sticky on, the first successful serve pins the session to
-  its arm's candidate naturally. Unknown tiers/candidates and
-  negative/non-integer weights are dropped at load with a warning
-  (`droppedExperimentWarnings`); structural type errors fail fast.
+  behind it. Keying prevents a client-chosen `x-claude-code-session-id` from
+  deliberately picking (or reverse-mapping) an arm without the secret. The
+  HMAC key is a per-process random 32-byte salt unless the operator sets
+  `CCPP_EXPERIMENT_ARM_SALT` (a high-entropy value shared by every proxy
+  instance); without it arms are stable per process, and across restarts a
+  session may be reshuffled (acceptable for the in-memory sticky store).
+  With sticky on, the first successful serve pins the session to its arm's
+  candidate naturally. Unknown tiers/candidates and negative/non-integer
+  weights are dropped at load with a warning (`droppedExperimentWarnings`);
+  structural type errors fail fast.
 
 ### Context-window guard (implemented)
 
@@ -170,22 +188,29 @@ generation the upstream would reject.
 
 - **Triggers:** upstream `401 / 403 / 429` or connection-level failure
   (ECONNREFUSED, DNS, TLS, timeout on *connect*). NOT 5xx (avoids re-sending —
-  and double-charging — long generations). One narrow 400 exception: a body
-  matching known "context/input too long" wording (`isContextTooLong` —
-  provider phrasings like "range of input length should be [1, N]",
-  "context_length_exceeded", "prompt is too long") IS failover-eligible: the
-  next tier candidate may have a larger context window and succeed. So is a
-  400 matching a KNOWN provider conversion-bug signature (z.ai `1210`
-  "Invalid API parameter" — a server-side bug in their Anthropic-route
-  converter that rejects occasional valid shapes): the identical request
-  succeeds on the next candidate, so the bug is never surfaced.
+  and double-charging — long generations). Message-path `postJson` calls set
+  `retryTransientStatus: false` and `retryRateLimit: false`; `retryConnectionErrors`
+  defaults to `retryTransientStatus`, so the handler never replays a message
+  body on any status or pre-header connection error — the failover engine owns
+  advancement. (`count_tokens`, which does not generate, keeps transient
+  status/connection retries in place, while still passing `retryRateLimit: false`.)
+  One narrow 400 exception: a body matching known "context/input too long"
+  wording (`isContextTooLong` — provider phrasings like "range of input length
+  should be [1, N]", "context_length_exceeded", "prompt is too long") IS
+  failover-eligible: the next tier candidate may have a larger context window
+  and succeed. So is a 400 matching a KNOWN provider conversion-bug signature
+  (z.ai `1210` "Invalid API parameter" — a server-side bug in their
+  Anthropic-route converter that rejects occasional valid shapes): the
+  identical request succeeds on the next candidate, so the bug is never
+  surfaced.
 - **Only before first byte reaches the client.** Once SSE streaming has begun,
   errors relay to the client as today; no mid-stream model or key switching.
   The existing `assertUpstreamOk` throw (paths/relay.ts) is the natural hook:
   a failure there means nothing was streamed yet.
 - **Order of advancement:** next key (same model) → next candidate model → next
-  provider, strictly in config order. Total attempts capped (default 4,
-  config knob `maxFailoverAttempts`).
+  provider, strictly in config order. Total attempts capped by
+  `maxFailoverAttempts` (default **8**, valid range 1..16 — keep it ≥ the
+  largest tier plan: a 5-key pool plus remaining candidates).
 - Exhaustion surfaces the LAST upstream error to the client, unchanged in shape
   from today's relayed errors; the attempt chain (candidate + key label per
   attempt) is logged.
@@ -198,9 +223,10 @@ therefore doesn't blank the catalog.)
 
 ## Observability
 
-- **Audible account-switch alert** (`servingChangePing: true`, default off).
-  The proxy itself runs headless in Docker and cannot reach the host's
-  speakers, so the sound comes from a HOST-side watcher:
+- **Audible account-switch alert** (`servingChangePing`, default **off**; the
+  shipped `config.example.jsonc` also keeps it false). The proxy itself runs
+  headless in Docker and cannot reach the host's speakers, so the sound comes
+  from a HOST-side watcher:
   - `/status.json` exposes `servingAccount` ("zai/secondary", labels only —
     null while nothing served / feature off);
   - `bun run cli ping [sound.aiff]` (run on the host, any terminal) polls it
@@ -210,9 +236,11 @@ therefore doesn't blank the catalog.)
     paplay/ffplay/play. Works for both run modes (targets the published
     port).
   The proxy ALSO writes a BEL byte + `SERVING ACCOUNT CHANGED from=… to=…`
-  warn line, so a `logs -f` terminal with audible bell pings as well. The
-  signal is the key (account), not the model — model alternation is normal
-  traffic, not an event.
+  warn line (src/logging/serving-alert.ts), so a `logs -f` terminal with
+  audible bell pings as well. The signal is the key (account), not the model —
+  model alternation is normal traffic, not an event. The `/providers` page
+  (backed by `GET /api/providers/status`) shows per-key cooldowns and quota
+  reset dates.
 
 - Every `request completed` log line carries the serving truth: the canonical
   id the client asked for (`requested=`, the virtual tier when applicable),
@@ -291,15 +319,17 @@ Notes baked into the CLI template:
    (provider & region), normalize single `credential` to a pool.
 2. `src/router.ts` — reserved `virtual` provider; tier expansion +
    availability filter; RouteTarget carries the candidate's credential pool.
-3. `src/paths/relay.ts` + `src/paths/*` — pre-stream failover loop
-   (401/403/429/connect, ≤ `maxFailoverAttempts`), key-label logging.
+3. `src/failover.ts` + `src/session-affinity.ts` — pre-stream failover loop
+   (401/403/429/connect/context-400, ≤ `maxFailoverAttempts`), credential
+   cooldowns/quota state, sticky-session LRU and keyed-HMAC experiment arms.
 4. `src/model/catalog.ts` — pool-aware discovery.
-5. `src/server.ts` + `src/http/registry-page.ts` + `src/http/config-page.ts` —
-   status/UI surfaces, `/v1/models` alias entries.
+5. `src/server.ts` + `src/http/registry-page.ts` + `src/http/config-page.ts` +
+   `src/http/providers-page.ts` — status/UI surfaces, `/v1/models` alias
+   entries, `/providers` + `/api/providers/status`.
 6. `src/cli/` — full env-var family in `config-claude`/`setup` (+ deprecation
-   warning for `ANTHROPIC_SMALL_FAST_MODEL`).
+   warning for `ANTHROPIC_SMALL_FAST_MODEL`) and the host-side `ping` watcher.
 7. Tests + `AGENTS.md` (Custom Instructions: pools, virtual ids, failover
-   semantics) + regenerate `docs/`.
+   semantics) + `docs/`.
 
 Prerequisite config work (not code): add the `alibaba` Singapore block to
 `config.local.jsonc` (fork-verified form, `ap-southeast-1` workspace +
