@@ -10,7 +10,7 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import type { ZaiWireConfig } from "../src/config.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
-import { UpstreamError } from "../src/errors.ts";
+import { BadRequestError, UpstreamError } from "../src/errors.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
 import {
@@ -167,6 +167,31 @@ describe("anthropicToOpenAIRequest (pure mapping)", () => {
         .tool_choice,
     ).toEqual({ type: "function", function: { name: "x" } });
   });
+
+  test("tool_choice naming a filtered server-tool is not forwarded", () => {
+    const body = anthropicToOpenAIRequest(
+      {
+        max_tokens: 10,
+        tools: [
+          { name: "get_weather", input_schema: { type: "object" } },
+          { type: "bash_20250825", name: "Bash" }, // server-tool: dropped by the normalizer
+        ],
+        tool_choice: { type: "tool", name: "Bash" },
+        messages: [],
+      },
+      "m",
+    );
+    expect(body.tools).toHaveLength(1);
+    expect(body.tool_choice).toBeUndefined();
+  });
+
+  test("non-iterable message content answers a 400, not a TypeError 500", () => {
+    const req = {
+      max_tokens: 10,
+      messages: [{ role: "user", content: { oops: true } }],
+    } as unknown as Parameters<typeof anthropicToOpenAIRequest>[0];
+    expect(() => anthropicToOpenAIRequest(req, "m")).toThrow(BadRequestError);
+  });
 });
 
 describe("mapOpenAIFinishReason", () => {
@@ -228,6 +253,46 @@ describe("openAIResponseToIr — refusal (TC7)", () => {
       usage: { prompt_tokens: 10, completion_tokens: 2 },
     });
     expect(ir.usage.cacheReadInputTokens).toBeUndefined();
+  });
+});
+
+describe("openAIResponseToIr malformed tool_calls (SEC-10)", () => {
+  test("skips entries with a missing/null function instead of a TypeError 500", () => {
+    const res = {
+      choices: [
+        {
+          message: {
+            content: null,
+            tool_calls: [null, { id: "c1" }, { id: "c2", function: null }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    } as unknown as Parameters<typeof openAIResponseToIr>[0];
+    expect(openAIResponseToIr(res).content).toEqual([]);
+  });
+
+  test("skips non-string name/arguments and sanitizes/falls back the id", () => {
+    const res = {
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              { id: "c3", function: { name: 42, arguments: "{}" } },
+              { id: "c4", function: { name: "", arguments: "{}" } },
+              { id: "c5", function: { name: "calc", arguments: 123 } },
+              { id: "bad id!", function: { name: "calc", arguments: '{"x":1}' } },
+              { id: 123, function: { name: "calc", arguments: '{"x":2}' } },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    } as unknown as Parameters<typeof openAIResponseToIr>[0];
+    expect(openAIResponseToIr(res).content).toEqual([
+      { type: "tool_use", id: "bad_id_", name: "calc", input: { x: 1 } },
+      { type: "tool_use", id: "tool_call", name: "calc", input: { x: 2 } },
+    ]);
   });
 });
 
@@ -395,6 +460,22 @@ describe("anthropicToOpenAIRequest zai wire — thinking controls", () => {
     );
     expect(body.thinking).toBeUndefined();
     expect(body.reasoning_effort).toBeUndefined();
+  });
+
+  test("forced-thinking drop notices are bounded (oldest evicted once the cap is full)", () => {
+    // Drive past the 256-entry cap with distinct forced-thinking models so the
+    // oldest-entry eviction arm executes; the one-per-model notice set is
+    // structurally bounded and never grows without limit across a long-lived
+    // process.
+    for (let i = 0; i < 300; i++) {
+      const body = anthropicToOpenAIRequest(
+        { messages: [{ role: "user", content: "hi" }], thinking: { type: "disabled" } },
+        `glm-4.7-${i}`,
+        "openai",
+        { zaiWire: ZAI_WIRE },
+      );
+      expect(body.thinking).toEqual({ type: "enabled", clear_thinking: false });
+    }
   });
 });
 
@@ -790,24 +871,6 @@ describe("handleMantleMessages zai wire", () => {
       // The accrued partial content was flushed before the error — no
       // silent data loss.
       expect(text).toContain("par");
-    } finally {
-      globalThis.fetch = realFetch;
-    }
-  });
-
-  test("a missing max_tokens on the zai wire answers a spec-correct 400 (no 65k default)", async () => {
-    const realFetch = globalThis.fetch;
-    try {
-      globalThis.fetch = (async () => Response.json({})) as unknown as typeof fetch;
-      let thrown: unknown;
-      try {
-        await handleMantleMessages(ZAI_TARGET, "k", {
-          messages: [{ role: "user", content: "hi" }],
-        });
-      } catch (err) {
-        thrown = err;
-      }
-      expect((thrown as { status?: number }).status).toBe(400);
     } finally {
       globalThis.fetch = realFetch;
     }

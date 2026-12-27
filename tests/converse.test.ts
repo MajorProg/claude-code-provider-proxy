@@ -10,6 +10,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
+import { BadRequestError } from "../src/errors.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
 import {
@@ -223,6 +224,66 @@ describe("converseResponseToIr reasoningContent (C1)", () => {
       ["BLUE"],
     );
     expect(ir.stopSequence).toBeUndefined();
+  });
+});
+
+describe("converseResponseToIr malformed upstream blocks (SEC-7)", () => {
+  test("skips null / primitive content blocks without a TypeError", () => {
+    const res = {
+      output: { message: { content: [null, "text", 42, { text: "ok" }] } },
+    } as unknown as Parameters<typeof converseResponseToIr>[0];
+    const ir = converseResponseToIr(res);
+    expect(ir.content).toEqual([{ type: "text", text: "ok" }]);
+  });
+
+  test("skips malformed toolUse / reasoningContent sub-objects", () => {
+    const res = {
+      output: {
+        message: {
+          content: [{ toolUse: null }, { reasoningContent: null }, { text: "survivor" }],
+        },
+      },
+    } as unknown as Parameters<typeof converseResponseToIr>[0];
+    const ir = converseResponseToIr(res);
+    expect(ir.content).toEqual([{ type: "text", text: "survivor" }]);
+  });
+});
+
+describe("anthropicToConverseRequest tool_choice guards", () => {
+  test("tool_choice none omits toolChoice (Converse has no none; degrades to auto)", () => {
+    const body = anthropicToConverseRequest({
+      model: "x",
+      max_tokens: 50,
+      tools: [{ name: "get_weather", input_schema: { type: "object" } }],
+      tool_choice: { type: "none" },
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(body.toolConfig?.tools).toHaveLength(1);
+    expect(body.toolConfig?.toolChoice).toBeUndefined();
+  });
+
+  test("tool_choice naming a filtered server-tool is not forwarded", () => {
+    const body = anthropicToConverseRequest({
+      model: "x",
+      max_tokens: 50,
+      tools: [
+        { name: "get_weather", input_schema: { type: "object" } },
+        { type: "bash_20250825", name: "Bash" }, // server-tool: dropped by the normalizer
+      ],
+      tool_choice: { type: "tool", name: "Bash" },
+      messages: [{ role: "user", content: "hi" }],
+    });
+    expect(body.toolConfig?.tools).toHaveLength(1);
+    expect(body.toolConfig?.toolChoice).toBeUndefined();
+  });
+
+  test("non-iterable message content answers a 400, not a TypeError 500", () => {
+    const req = {
+      model: "x",
+      max_tokens: 50,
+      messages: [{ role: "user", content: 42 }],
+    } as unknown as Parameters<typeof anthropicToConverseRequest>[0];
+    expect(() => anthropicToConverseRequest(req)).toThrow(BadRequestError);
   });
 });
 
