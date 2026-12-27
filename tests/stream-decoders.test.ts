@@ -568,7 +568,7 @@ describe("postJson redirect SSRF guard (A3)", () => {
         status: 302,
         headers: { location: "http://169.254.169.254/latest/meta-data/" },
       });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     await expect(postJson("https://api.example.test/v1/messages", {}, "{}")).rejects.toBeInstanceOf(
       UpstreamRedirectError,
@@ -584,7 +584,7 @@ describe("postJson redirect SSRF guard (A3)", () => {
       new Response("", {
         status: 301,
         headers: { location: "https://10.0.0.5/internal" },
-      })) as typeof fetch;
+      })) as unknown as typeof fetch;
     await expect(postJson("https://api.example.test/x", {}, "{}")).rejects.toThrow(
       /redirects are not followed/,
     );
@@ -618,7 +618,7 @@ describe("non-streaming message body is not replayed on a 5xx (A2)", () => {
         JSON.stringify({ type: "error", error: { type: "api_error", message: "bad gateway" } }),
         { status: 502, headers: { "content-type": "application/json" } },
       );
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     await expect(
       handlePassthroughMessages(target, inbound, "tok", {
@@ -639,7 +639,7 @@ describe("non-streaming message body is not replayed on a 5xx (A2)", () => {
         status: 200,
         headers: { "content-type": "application/json" },
       });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
 
     const res = await handlePassthroughMessages(target, inbound, "tok", {
       model: "irrelevant",

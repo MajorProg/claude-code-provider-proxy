@@ -30,7 +30,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/api", {}, "{}");
     expect(res.status).toBe(200);
     expect(calls).toBe(1);
@@ -41,7 +41,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return calls < 2 ? jsonResponse(503) : jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/api", {}, "{}", { maxRetries: 2 });
     expect(res.status).toBe(200);
     expect(calls).toBe(2);
@@ -52,7 +52,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return jsonResponse(503);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/stream", {}, "{}", {
       maxRetries: 2,
       retryTransientStatus: false,
@@ -68,7 +68,7 @@ describe("postJson", () => {
       calls++;
       if (calls < 2) throw new Error("ECONNRESET");
       return jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/stream", {}, "{}", {
       maxRetries: 2,
       retryTransientStatus: false,
@@ -92,7 +92,7 @@ describe("postJson", () => {
           once: true,
         });
       });
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     await expect(
       postJson("https://x.test/slow", {}, "{}", { maxRetries: 0, timeoutMs: 30 }),
     ).rejects.toThrow(/after 1 attempts/);
@@ -103,7 +103,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const ac = new AbortController();
     ac.abort(new Error("client gone"));
     await expect(postJson("https://x.test/api", {}, "{}", { signal: ac.signal })).rejects.toThrow(
@@ -126,7 +126,7 @@ describe("postJson", () => {
       calls++;
       // Retry-After: 0 => retry immediately (no wall-clock delay), still retried.
       return calls < 2 ? jsonResponse(429, { "retry-after": "0" }) : jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/api", {}, "{}", { maxRetries: 2 });
     expect(res.status).toBe(200);
     expect(calls).toBe(2);
@@ -139,7 +139,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return jsonResponse(429);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/api", {}, "{}", {
       maxRetries: 2,
       retryRateLimit: false,
@@ -155,7 +155,7 @@ describe("postJson", () => {
     globalThis.fetch = (async () => {
       calls++;
       return calls < 2 ? jsonResponse(503) : jsonResponse(200);
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     const res = await postJson("https://x.test/api", {}, "{}", {
       maxRetries: 2,
       retryRateLimit: false,
