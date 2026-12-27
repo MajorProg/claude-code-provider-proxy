@@ -72,6 +72,8 @@ export class AnthropicSseEmitter {
   /** Invoked when the client cancels the readable (disconnect); lets the pump
    *  abort the upstream reader so we stop paying for tokens/sockets. */
   private onCancel: (() => void) | undefined;
+  /** Resolvers waiting for the consumer to drain queued bytes (waitForDrain). */
+  private drainWaiters: Array<() => void> = [];
 
   constructor(
     pingIntervalMs: number = DEFAULT_PING_INTERVAL_MS,
@@ -83,10 +85,37 @@ export class AnthropicSseEmitter {
       start: (controller) => {
         this.controller = controller;
       },
+      pull: () => {
+        // The consumer drained the queue (or is waiting for more): wake any
+        // producer paused in waitForDrain().
+        this.resolveDrainWaiters();
+      },
       cancel: () => {
         this.cleanup();
         this.onCancel?.();
       },
+    });
+  }
+
+  private resolveDrainWaiters(): void {
+    const waiters = this.drainWaiters;
+    this.drainWaiters = [];
+    for (const resolve of waiters) resolve();
+  }
+
+  /**
+   * Backpressure hook for streaming pumps: resolves immediately when the
+   * consumer has queue capacity (or the stream is closed), otherwise when the
+   * consumer drains enough to trigger pull() again. Pumps await this between
+   * upstream events so a slow client pauses upstream reads instead of letting
+   * the internal queue grow without bound.
+   */
+  waitForDrain(): Promise<void> {
+    if (this.closed) return Promise.resolve();
+    const desired = this.controller.desiredSize;
+    if (desired === null || desired > 0) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.drainWaiters.push(resolve);
     });
   }
 
@@ -221,6 +250,9 @@ export class AnthropicSseEmitter {
     this.usageTimer = undefined;
     const wasClosed = this.closed;
     this.closed = true;
+    // Unblock any producer waiting on consumer backpressure so it can observe
+    // the closed/aborted state instead of hanging forever.
+    this.resolveDrainWaiters();
     if (closeController && !wasClosed) {
       try {
         this.controller.close();

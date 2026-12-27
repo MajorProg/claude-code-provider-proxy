@@ -203,39 +203,6 @@ const ALLOWLIST: readonly AllowEntry[] = [
       "reproduction: adding only `constructor() {}` moves the file from 51/52 to 52/52 with " +
       "no other change. Any REAL uncovered function here raises the count and fails the gate.",
   },
-  {
-    file: "src/stream/keepalive-tee.ts",
-    lines: "67",
-    reason:
-      "The idle-ping timer's catch around controller.enqueue. JavaScript is single-threaded " +
-      "and the desiredSize<=0 backpressure check inside the same try runs immediately before " +
-      "enqueue on the real ReadableStream controller, while cancel() sets closed=true before " +
-      "the timer can fire — so the guard is only reachable if the consumer disappears between " +
-      "the synchronous check and enqueue, which cannot happen in-process. Kept as a " +
-      "defense-in-depth teardown for a hostile/errored controller.",
-  },
-  {
-    file: "src/stream/converse-events.ts",
-    funcs: 1,
-    reason:
-      "The IMPLICIT constructor of class EventStreamDecoder (declared at line 39 with a field " +
-      "and methods but no explicit constructor). Bun counts an implicit class constructor as " +
-      "a function it can never mark covered, so this is a tooling blind spot, not untested " +
-      "code — there is no function body in the source to exercise. Verified by minimal " +
-      "reproduction: adding only `constructor() {}` moves the file from 10/11 to 11/11 with " +
-      "no other change. Any REAL uncovered function here raises the count and fails the gate.",
-  },
-  {
-    file: "src/stream/openai-sse.ts",
-    funcs: 1,
-    reason:
-      "The IMPLICIT constructor of class SseLineParser (declared at line 84 with fields and " +
-      "methods but no explicit constructor). Bun counts an implicit class constructor as a " +
-      "function it can never mark covered, so this is a tooling blind spot, not untested " +
-      "code — there is no function body in the source to exercise. Verified by minimal " +
-      "reproduction: adding only `constructor() {}` moves the file from 17/18 to 18/18 with " +
-      "no other change. Any REAL uncovered function here raises the count and fails the gate.",
-  },
 ];
 
 /** Expand a compact line spec ("108,111,114" / "1655-1751,1758-1761") to a set. */

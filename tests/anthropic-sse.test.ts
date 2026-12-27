@@ -13,6 +13,15 @@ async function drain(emitter: AnthropicSseEmitter): Promise<string> {
   return await new Response(emitter.readable).text();
 }
 
+/** Poll until a condition holds (avoids fixed-sleep timing flakiness). */
+async function waitFor(predicate: () => boolean, timeoutMs = 2_000): Promise<void> {
+  const start = Date.now();
+  while (!predicate()) {
+    if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out");
+    await new Promise((r) => setTimeout(r, 1));
+  }
+}
+
 describe("AnthropicSseEmitter", () => {
   test("emits a well-formed text turn: start -> block -> delta -> stop -> finish", async () => {
     // Disable pings (interval 0 is treated as default; use a huge interval).
@@ -121,7 +130,7 @@ describe("AnthropicSseEmitter", () => {
     const idx = e.startTextBlock();
     e.appendText(idx, "some output text");
     e.updateUsage(4, 7); // decoder reports best-effort progress
-    await new Promise((r) => setTimeout(r, 40)); // let the usage timer tick
+    await waitFor(() => /"delta":\{"stop_reason":null,"stop_sequence":null\}/.test(sse));
     e.finish("end_turn", { outputTokens: 9, inputTokens: 7 });
     await consume;
 
@@ -229,8 +238,8 @@ describe("AnthropicSseEmitter", () => {
     })();
     e.start("m", 0);
     e.startTextBlock();
-    // Idle for several ping intervals -> the single timer should emit ping(s).
-    await new Promise((r) => setTimeout(r, 40));
+    // Wait until the single timer has emitted an idle-gap ping.
+    await waitFor(() => sse.split("event: ping").length - 1 >= 2);
     e.finish("end_turn", { outputTokens: 0 });
     await consume;
     // The immediate SR2 ping + at least one idle-gap ping from the single timer.
@@ -240,16 +249,73 @@ describe("AnthropicSseEmitter", () => {
 
   test("keeps the stream valid across a silent gap (ping timer active)", async () => {
     // Tiny ping interval so the keep-alive timer ticks during the idle gap.
-    // (Whether a ping frame lands depends on consumer backpressure; we assert
-    // the stream stays well-formed and completes rather than a specific ping.)
     const e = new AnthropicSseEmitter(5);
+    const reader = e.readable.getReader();
+    const dec = new TextDecoder();
+    let sse = "";
+    const consume = (async () => {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) sse += dec.decode(value, { stream: true });
+      }
+    })();
     e.start("m", 0);
     e.startTextBlock();
-    await new Promise((r) => setTimeout(r, 30));
+    await waitFor(() => sse.split("event: ping").length - 1 >= 2);
     e.appendText(0, "hi");
     e.finish("end_turn", { outputTokens: 0 });
-    const sse = await drain(e);
+    await consume;
     expect(sse).toContain("event: message_start");
     expect(sse).toContain("event: message_stop");
+  });
+
+  test("waitForDrain resolves immediately when there is capacity or the stream is closed", async () => {
+    const e = new AnthropicSseEmitter(1_000_000, 1_000_000);
+    await expect(e.waitForDrain()).resolves.toBeUndefined();
+    e.start("m", 0);
+    e.finish("end_turn", { outputTokens: 0 });
+    await expect(e.waitForDrain()).resolves.toBeUndefined();
+  });
+
+  test("waitForDrain pauses under backpressure and resumes when the consumer drains", async () => {
+    const e = new AnthropicSseEmitter(1_000_000, 1_000_000);
+    e.start("m", 0);
+    const idx = e.startTextBlock();
+    e.appendText(idx, "hello");
+    let drained = false;
+    const wait = e.waitForDrain().then(() => {
+      drained = true;
+    });
+    await Promise.resolve();
+    // No consumer has read yet -> the queue is full -> drain wait stays pending.
+    expect(drained).toBe(false);
+    const consumer = drain(e);
+    await waitFor(() => drained);
+    e.finish("end_turn", { outputTokens: 1 });
+    const text = await consumer;
+    await wait;
+    expect(text).toContain("hello");
+  });
+
+  test("ping timer skips ticks while the consumer applies backpressure", async () => {
+    const e = new AnthropicSseEmitter(5, 1_000_000);
+    e.start("m", 0);
+    e.startTextBlock();
+    // No reader yet: desiredSize <= 0, so the idle ping timer ticks are skipped.
+    await new Promise((r) => setTimeout(r, 20));
+    e.finish("end_turn", { outputTokens: 0 });
+    const sse = await drain(e);
+    // Only the immediate SR2 ping landed; no timer ping queued under backpressure.
+    expect(sse.split("event: ping").length - 1).toBe(1);
+  });
+
+  test("waitForDrain resolves when the stream is cancelled while waiting", async () => {
+    const e = new AnthropicSseEmitter(1_000_000, 1_000_000);
+    e.start("m", 0);
+    e.startTextBlock();
+    const wait = e.waitForDrain();
+    await e.readable.cancel();
+    await expect(wait).resolves.toBeUndefined();
   });
 });

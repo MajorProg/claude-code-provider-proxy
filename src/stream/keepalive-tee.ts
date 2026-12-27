@@ -13,21 +13,74 @@
  *
  * This tee wraps the upstream body and:
  *   - passes ALL upstream bytes through UNCHANGED (verbatim passthrough intact);
- *   - on an idle timer that RESETS on every upstream chunk, injects a STANDARD
- *     Anthropic `event: ping\ndata: {"type":"ping"}\n\n` frame after `idleMs` of
- *     silence (the standard frame — clients can crash on unknown SSE event
- *     types, claude-code #59022);
+ *   - tracks SSE framing and injects a STANDARD Anthropic
+ *     `event: ping\ndata: {"type":"ping"}\n\n` frame ONLY at a safe event
+ *     boundary (a blank-line event terminator, or the very start of the stream),
+ *     never mid-line or mid-event (which would corrupt the in-flight JSON frame);
+ *   - is pull-driven: it reads at most one upstream chunk per consumer pull and
+ *     pauses while the consumer applies backpressure, so the queue stays
+ *     bounded;
  *   - stops cleanly when the upstream ends, errors, or the client cancels.
  *
- * It never parses or reorders the stream — it only interleaves ping frames into
- * the idle gaps, which are valid to insert between any two SSE events.
+ * It never parses, reorders, or modifies the stream — it only interleaves ping
+ * frames into the idle gaps between complete SSE events, which are valid to
+ * insert between any two events.
  */
-import { DEFAULT_STREAM_IDLE_MS, readWithIdleTimeout } from "../http/upstream.ts";
+import {
+  DEFAULT_STREAM_IDLE_MS,
+  readWithIdleTimeout,
+  type StreamReadResult,
+} from "../http/upstream.ts";
 
 /** Default idle gap (ms) before a synthetic ping is injected on Path P. */
 export const DEFAULT_PASSTHROUGH_PING_IDLE_MS = 5_000;
 
 const PING_FRAME = new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\n\n');
+
+/** Incremental SSE framing tracker (only the boundary state we need). */
+interface SseFramingState {
+  /** True when the last relayed byte ended a complete event (blank line) or at stream start. */
+  atBoundary: boolean;
+  /** True once a non-empty line has been seen since the last blank line. */
+  eventInProgress: boolean;
+  /** Length of the line currently being relayed (resets on a line terminator). */
+  lineLen: number;
+  /** Previous byte was CR, so an immediately following LF is part of CRLF. */
+  lastWasCR: boolean;
+}
+
+/**
+ * Advance the SSE framing state over a relayed chunk. Handles LF, CR, and CRLF
+ * line terminators; a blank line (zero-length line) after at least one line
+ * closes the current event and puts the stream at a safe ping boundary.
+ */
+function trackSseFraming(state: SseFramingState, bytes: Uint8Array): void {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i] as number;
+    if (b === 0x0a && state.lastWasCR) {
+      // LF half of a CRLF pair — the CR already terminated the line.
+      state.lastWasCR = false;
+      continue;
+    }
+    state.lastWasCR = b === 0x0d;
+    if (b === 0x0a || b === 0x0d) {
+      if (state.lineLen === 0) {
+        // Blank line: terminates the current event (if any).
+        if (state.eventInProgress) {
+          state.eventInProgress = false;
+          state.atBoundary = true;
+        }
+      } else {
+        state.eventInProgress = true;
+        state.atBoundary = false;
+      }
+      state.lineLen = 0;
+    } else {
+      state.lineLen++;
+      state.atBoundary = false;
+    }
+  }
+}
 
 /**
  * Wrap an upstream SSE byte stream with a keep-alive idle-tee (P1).
@@ -37,7 +90,7 @@ const PING_FRAME = new TextEncoder().encode('event: ping\ndata: {"type":"ping"}\
  * @param streamIdleMs  Max gap (ms) between upstream chunks before the stream is
  *                      failed (PC1 stall bound). Default {@link DEFAULT_STREAM_IDLE_MS}.
  * @returns A ReadableStream that relays `upstream` byte-for-byte and injects
- *          standard ping frames during idle gaps.
+ *          standard ping frames at safe event boundaries during idle gaps.
  */
 export function keepAliveTee(
   upstream: ReadableStream<Uint8Array>,
@@ -45,61 +98,94 @@ export function keepAliveTee(
   streamIdleMs: number = DEFAULT_STREAM_IDLE_MS,
 ): ReadableStream<Uint8Array> {
   const reader = upstream.getReader();
-  let pingTimer: ReturnType<typeof setInterval> | undefined;
   let closed = false;
+  let lastEnqueueAt = Date.now();
+  /** A single in-flight upstream read, reused across ping races (bounded queue). */
+  let pendingRead: Promise<StreamReadResult<Uint8Array | undefined>> | undefined;
+  const framing: SseFramingState = {
+    atBoundary: true,
+    eventInProgress: false,
+    lineLen: 0,
+    lastWasCR: false,
+  };
 
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      // A single long-lived interval (SR1-style — no per-chunk timer churn).
-      // It only fires a ping when the gap since the last enqueue exceeds idleMs.
-      let lastEnqueueAt = Date.now();
-      const enqueue = (bytes: Uint8Array): void => {
-        controller.enqueue(bytes);
-        lastEnqueueAt = Date.now();
-      };
-      pingTimer = setInterval(() => {
-        if (closed) return;
-        if (Date.now() - lastEnqueueAt < idleMs) return;
-        try {
-          // Only inject when the consumer isn't applying backpressure.
-          if (typeof controller.desiredSize === "number" && controller.desiredSize <= 0) return;
-          enqueue(PING_FRAME);
-        } catch {
-          // Consumer gone — teardown happens via cancel().
-        }
-      }, idleMs);
-      if (pingTimer && typeof pingTimer === "object" && "unref" in pingTimer) {
-        (pingTimer as { unref: () => void }).unref();
-      }
+  const stop = (): void => {
+    closed = true;
+  };
 
-      const pump = async (): Promise<void> => {
+  return new ReadableStream<Uint8Array>(
+    {
+      // Pull-driven: highWaterMark 0 means pull() runs only while a consumer
+      // read is pending — no prefetch and no unbounded internal queue, so a slow
+      // consumer pauses upstream reads immediately.
+      async pull(controller) {
         try {
           for (;;) {
-            // PC1 stall bound: bound the gap BETWEEN upstream chunks with the
-            // same readWithIdleTimeout the translated paths (C/M) use. Without
-            // it, a silently stalled upstream hangs Path P forever — and the
-            // tee's own pings keep Claude Code's idle watchdog from firing
-            // either, so nothing would ever break the deadlock. On idle,
-            // readWithIdleTimeout cancels the reader and throws, failing the
-            // client stream cleanly via the catch below.
-            const { done, value } = await readWithIdleTimeout(reader, streamIdleMs);
-            if (done) break;
-            if (value) enqueue(value); // verbatim passthrough
+            if (closed) return;
+            if (pendingRead === undefined) pendingRead = readWithIdleTimeout(reader, streamIdleMs);
+
+            // A ping is only safe at a complete-event boundary. Mid-event we just
+            // wait for the upstream (the stall bound on pendingRead still applies).
+            const pingAllowed = framing.atBoundary && idleMs > 0;
+            let outcome: StreamReadResult<Uint8Array | undefined> | "ping";
+            if (!pingAllowed) {
+              outcome = await pendingRead;
+            } else {
+              const remaining = Math.max(0, idleMs - (Date.now() - lastEnqueueAt));
+              let pingTimer: ReturnType<typeof setTimeout> | undefined;
+              const pingPromise = new Promise<"ping">((resolve) => {
+                pingTimer = setTimeout(() => resolve("ping"), remaining);
+                if (pingTimer && typeof pingTimer === "object" && "unref" in pingTimer) {
+                  (pingTimer as { unref: () => void }).unref();
+                }
+              });
+              try {
+                const winner = await Promise.race([
+                  pendingRead.then((result) => ({ kind: "read" as const, result })),
+                  pingPromise.then(() => ({ kind: "ping" as const })),
+                ]);
+                outcome = winner.kind === "ping" ? "ping" : winner.result;
+              } finally {
+                // Always clear the ping timer, including when the upstream read
+                // rejects (idle-timeout / stream error) and wins the race.
+                if (pingTimer) clearTimeout(pingTimer);
+              }
+            }
+
+            if (closed) return;
+            if (outcome === "ping") {
+              controller.enqueue(PING_FRAME);
+              lastEnqueueAt = Date.now();
+              return;
+            }
+            pendingRead = undefined;
+            if (outcome.done) {
+              stop();
+              controller.close();
+              return;
+            }
+            if (outcome.value) {
+              // Advance framing BEFORE enqueue so a timer/pull race can never see
+              // mid-event bytes at a boundary.
+              trackSseFraming(framing, outcome.value);
+              controller.enqueue(outcome.value);
+              lastEnqueueAt = Date.now();
+              return;
+            }
           }
-          controller.close();
         } catch (err) {
-          controller.error(err);
-        } finally {
-          closed = true;
-          if (pingTimer) clearInterval(pingTimer);
+          pendingRead = undefined;
+          if (!closed) {
+            stop();
+            controller.error(err);
+          }
         }
-      };
-      void pump();
+      },
+      cancel(reason) {
+        stop();
+        void reader.cancel(reason).catch(() => {});
+      },
     },
-    cancel(reason) {
-      closed = true;
-      if (pingTimer) clearInterval(pingTimer);
-      void reader.cancel(reason).catch(() => {});
-    },
-  });
+    { highWaterMark: 0 },
+  );
 }
