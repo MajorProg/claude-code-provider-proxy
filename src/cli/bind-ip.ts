@@ -29,12 +29,19 @@ const VIRTUAL_NAME_PATTERNS = [
   "tap", // TAP adapters
   "ppp", // point-to-point / dial VPNs
   "bridge", // macOS/Docker bridges
+  "br-", // Linux bridge interfaces (docker0 bridges, br-xxxx)
+  "virbr", // libvirt virtual bridges
   "vnic", // virtualization NICs
   "vmenet", // macOS VM networking
-  "vboxnet", // VirtualBox
+  "vboxnet", // VirtualBox host-only
+  "vbox", // VirtualBox adapters ("VirtualBox Host-Only Network")
+  "virtualbox",
   "vmnet", // VMware
   "docker", // docker0
   "veth", // container veth pairs
+  "podman", // Podman bridges
+  "cni", // Kubernetes CNI (cni0/flannel.1)
+  "flannel", // Flannel overlay
   "wg", // WireGuard
   "zt", // ZeroTier
   "tailscale", // Tailscale
@@ -46,13 +53,29 @@ function isVirtualName(name: string): boolean {
   return VIRTUAL_NAME_PATTERNS.some((p) => lower.includes(p));
 }
 
+/**
+ * Strict dotted-quad parser: exactly four decimal octets, each matching
+ * `0|[1-9]\d{0,2}` (no leading zeros, hex, exponents, signs, spaces, or empty
+ * segments — `Number()` coercion would accept several of those).
+ */
+function parseStrictIPv4(ip: string): [number, number, number, number] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const octets: number[] = [];
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const n = Number(part);
+    if (n > 255) return null;
+    octets.push(n);
+  }
+  return octets as [number, number, number, number];
+}
+
 /** True if `ip` is an RFC-1918 private IPv4 address. */
 export function isPrivateIPv4(ip: string): boolean {
-  const parts = ip.split(".").map((p) => Number(p));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return false;
-  }
-  const [a, b] = parts as [number, number, number, number];
+  const parsed = parseStrictIPv4(ip);
+  if (parsed === null) return false;
+  const [a, b] = parsed;
   if (a === 10) return true; // 10.0.0.0/8
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
   if (a === 192 && b === 168) return true; // 192.168.0.0/16

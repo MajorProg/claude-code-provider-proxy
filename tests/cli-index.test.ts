@@ -13,11 +13,13 @@ import { join } from "node:path";
 import {
   claudeModels,
   configDiagnostics,
+  isProxyCommandLine,
   localPaths,
   normalizeClaudeBaseUrl,
   parseArgs,
   pidAlive,
   portValue,
+  processCommandLineFor,
   readPid,
   resolveBindIp,
   resolveClaudeBaseUrl,
@@ -139,9 +141,30 @@ describe("normalizeClaudeBaseUrl / resolveClaudeBaseUrl", () => {
       "https://",
       "http://a b:8787",
       "not a url",
+      "http://host:99999",
     ]) {
       expect(normalizeClaudeBaseUrl(bad)).toBeNull();
     }
+  });
+
+  test("strips trailing slashes from the pathname only, preserving query and fragment", () => {
+    expect(normalizeClaudeBaseUrl("http://nas.example:8787/proxy/?a=b#frag")).toBe(
+      "http://nas.example:8787/proxy?a=b#frag",
+    );
+    expect(normalizeClaudeBaseUrl("http://nas.example:8787/?q=http://x/")).toBe(
+      "http://nas.example:8787?q=http://x/",
+    );
+    expect(normalizeClaudeBaseUrl("https://nas.example:8787/path/?x=1#y/")).toBe(
+      "https://nas.example:8787/path?x=1#y/",
+    );
+    expect(normalizeClaudeBaseUrl("http://nas.example:8787/a//b///?z=1")).toBe(
+      "http://nas.example:8787/a//b?z=1",
+    );
+  });
+
+  test("rejects embedded credentials in the base URL", () => {
+    expect(normalizeClaudeBaseUrl("http://user:pass@nas.example:8787")).toBeNull();
+    expect(normalizeClaudeBaseUrl("http://user@nas.example:8787")).toBeNull();
   });
 
   test("precedence: flag > .env CLAUDE_BASE_URL > http://127.0.0.1:<PORT> default", () => {
@@ -177,6 +200,69 @@ describe("portValue", () => {
     expect(portValue(env)).toBe("8787");
     // Missing file -> default too.
     expect(portValue(join(dir, "nope.env"))).toBe("8787");
+  });
+
+  test("rejects non-integer / out-of-range / injected PORT values and falls back", () => {
+    const env = join(dir, ".env");
+    for (const bad of [
+      "0",
+      "65536",
+      "abc",
+      "8787@evil.com",
+      "-1",
+      "80.5",
+      "1e4",
+      "999999999999999999999",
+    ]) {
+      writeFileSync(env, `PORT=${bad}\n`);
+      expect(portValue(env)).toBe("8787");
+    }
+    // Whitespace and leading zeros are normalized to the canonical integer.
+    writeFileSync(env, 'PORT=" 9999 "\n');
+    expect(portValue(env)).toBe("9999");
+    writeFileSync(env, "PORT=0080\n");
+    expect(portValue(env)).toBe("80");
+  });
+
+  test("resolveClaudeBaseUrl fallback port is validated (no host injection)", () => {
+    const env = join(dir, ".env");
+    writeFileSync(env, "PORT=8787@evil.com\n");
+    expect(resolveClaudeBaseUrl(undefined, env)).toBe("http://127.0.0.1:8787");
+  });
+});
+
+describe("process identity helpers", () => {
+  test("isProxyCommandLine recognizes the spawned server command line", () => {
+    expect(isProxyCommandLine("bun run /srv/app/src/server.ts")).toBe(true);
+    expect(isProxyCommandLine("bun src\\server.ts")).toBe(true);
+    expect(isProxyCommandLine("node unrelated.js")).toBe(false);
+    expect(isProxyCommandLine(null)).toBe(false);
+  });
+
+  test("processCommandLineFor uses ps on POSIX and powershell on Windows", () => {
+    const seen: { cmd: string; args: string[] }[] = [];
+    const fake = (cmd: string, args: string[]) => {
+      seen.push({ cmd, args });
+      return "bun run /srv/app/src/server.ts";
+    };
+    expect(processCommandLineFor(123, "linux", fake)).toBe("bun run /srv/app/src/server.ts");
+    expect(seen[0]?.cmd).toBe("ps");
+    expect(seen[0]?.args).toEqual(["-p", "123", "-o", "command="]);
+
+    expect(processCommandLineFor(456, "win32", fake)).toBe("bun run /srv/app/src/server.ts");
+    expect(seen[1]?.cmd).toBe("powershell");
+    expect(seen[1]?.args.join(" ")).toContain("Win32_Process");
+    expect(seen[1]?.args.join(" ")).toContain("ProcessId=456");
+  });
+
+  test("processCommandLineFor returns null on empty output or a throwing probe", () => {
+    expect(processCommandLineFor(1, "linux", () => null)).toBeNull();
+    expect(processCommandLineFor(1, "linux", () => "")).toBeNull();
+    expect(
+      processCommandLineFor(1, "linux", () => {
+        throw new Error("ps failed");
+      }),
+    ).toBeNull();
   });
 });
 

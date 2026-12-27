@@ -26,6 +26,7 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  constants as fsConstants,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -66,6 +67,19 @@ export const CLAUDE_EXTRA_ENV_VARS = [
 ] as const;
 export type ClaudeExtraEnvVar = (typeof CLAUDE_EXTRA_ENV_VARS)[number];
 export type ClaudeExtraEnv = Readonly<Partial<Record<ClaudeExtraEnvVar, string>>>;
+
+/**
+ * Managed env keys written ONLY when their `.env` source is set. Deleted from
+ * the previous env block before the conditional re-add so clearing them in
+ * `.env` also clears stale settings.json values.
+ */
+export const MANAGED_OPTIONAL_ENV_VARS = [
+  "ANTHROPIC_SMALL_FAST_MODEL",
+  "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME",
+  "ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION",
+] as const;
 
 export interface ClaudeSettingsInput {
   baseUrl: string;
@@ -151,6 +165,9 @@ export function buildClaudeEnv(
   // Managed client switches: .env is the sole source — drop stale values from
   // a prior settings.json so clearing one in .env also removes it here.
   for (const name of CLAUDE_EXTRA_ENV_VARS) delete cleanedPrev[name];
+  // Optional vars that are conditionally re-added below: delete them too so
+  // clearing one in .env removes the stale value instead of leaving it behind.
+  for (const name of MANAGED_OPTIONAL_ENV_VARS) delete cleanedPrev[name];
   return {
     ...cleanedPrev,
     ANTHROPIC_BASE_URL: input.baseUrl,
@@ -204,11 +221,24 @@ function backupStamp(now: Date): string {
 /**
  * Back up an existing settings file to `<file>.backup-<timestamp>`.
  * Returns the backup path, or null if there was nothing to back up.
+ *
+ * Collision-free: COPYFILE_EXCL (exclusive create) makes the copy atomic, and
+ * an existing backup (two runs within the same second, or a back-to-back
+ * rewrite) gets a `-2`, `-3`, … suffix instead of overwriting the earlier one.
  */
 export function backupClaudeSettings(settingsFile: string, now: Date = new Date()): string | null {
   if (!existsSync(settingsFile)) return null;
-  const backup = `${settingsFile}.backup-${backupStamp(now)}`;
-  copyFileSync(settingsFile, backup);
+  const base = `${settingsFile}.backup-${backupStamp(now)}`;
+  let backup = base;
+  for (let n = 1; ; n++) {
+    try {
+      copyFileSync(settingsFile, backup, fsConstants.COPYFILE_EXCL);
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+      backup = `${base}-${n + 1}`;
+    }
+  }
   // The settings file holds ANTHROPIC_AUTH_TOKEN; keep the backup owner-only too.
   try {
     chmodSync(backup, 0o600);
@@ -216,6 +246,11 @@ export function backupClaudeSettings(settingsFile: string, now: Date = new Date(
     // Best-effort (e.g. non-POSIX FS); the copy still succeeded.
   }
   return backup;
+}
+
+/** True for a JSON object (`{}`), excluding null and arrays. */
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /**
@@ -248,14 +283,28 @@ export function writeClaudeSettings(
     const text = readFileSync(file, "utf8").trim();
     if (text.length > 0) {
       try {
-        current = JSON.parse(text) as Record<string, unknown>;
+        const parsed: unknown = JSON.parse(text);
+        if (isPlainObject(parsed)) {
+          current = parsed;
+        } else {
+          warn(
+            "Existing ~/.claude/settings.json is not a JSON object; starting fresh (backup kept).",
+          );
+        }
       } catch {
         warn("Existing ~/.claude/settings.json is not valid JSON; starting fresh (backup kept).");
       }
     }
   }
 
-  const prevEnv = (current.env ?? {}) as Record<string, unknown>;
+  let prevEnv: Record<string, unknown> = {};
+  if (isPlainObject(current.env)) {
+    prevEnv = current.env;
+  } else if (current.env !== undefined) {
+    warn(
+      "Existing ~/.claude/settings.json env is not a JSON object; starting fresh (backup kept).",
+    );
+  }
   current.env = buildClaudeEnv(input, prevEnv);
 
   // Written owner-only (0o600): the file holds ANTHROPIC_AUTH_TOKEN. Atomic

@@ -46,6 +46,25 @@ describe("isPrivateIPv4", () => {
     expect(isPrivateIPv4("")).toBe(false);
     expect(isPrivateIPv4("192.168.0.x")).toBe(false);
   });
+
+  test("rejects Number()-coercion oddities (empty segment, hex, exponent, spaces, leading zeros)", () => {
+    for (const bad of [
+      "10..0.1", // empty segment would coerce to 0
+      "10.0.0.", // trailing empty
+      ".10.0.0.1",
+      "0x0a.0.0.1", // hex
+      "1e2.0.0.1", // exponent
+      " 10.0.0.1",
+      "10.0.0.1 ",
+      "10. 0.0.1",
+      "010.0.0.1", // leading zero
+      "10.0.0.01",
+      "10.0.0.+1",
+      "10.0.0.1\n",
+    ]) {
+      expect(isPrivateIPv4(bad)).toBe(false);
+    }
+  });
 });
 
 describe("listBindCandidates / deriveBindIp", () => {
@@ -56,7 +75,7 @@ describe("listBindCandidates / deriveBindIp", () => {
       expect(c.iface.length).toBeGreaterThan(0);
       // Never a VPN/virtual NIC name fragment.
       expect(
-        /utun|tun|tap|ppp|bridge|vnic|vmenet|vboxnet|vmnet|docker|veth|wg|zt|tailscale/i.test(
+        /utun|tun|tap|ppp|bridge|br-|virbr|vnic|vmenet|vboxnet|vbox|virtualbox|vmnet|docker|veth|podman|cni|flannel|wg|zt|tailscale/i.test(
           c.iface,
         ),
       ).toBe(false);
@@ -100,6 +119,34 @@ describe("verifyBindIp", () => {
     const derived = deriveBindIp();
     if (derived) {
       expect(verifyBindIp(derived)).toEqual({ ok: true });
+    }
+  });
+
+  test("extended virtual-interface filters reject bridges/podman/CNI/VirtualBox", () => {
+    const v4 = (address: string) => ({
+      address,
+      netmask: "255.255.255.0",
+      family: "IPv4" as const,
+      mac: "00:00:00:00:00:00",
+      internal: false,
+      cidr: `${address}/24`,
+    });
+    const names = [
+      "virbr0",
+      "br-1234abcd",
+      "podman0",
+      "cni0",
+      "flannel.1",
+      "vboxnet7",
+      "VirtualBox Host-Only Network",
+      "veth123",
+    ];
+    for (const name of names) {
+      expect(verifyBindIp("192.168.50.1", () => ({ [name]: [v4("192.168.50.1")] }))).toEqual({
+        ok: false,
+        reason: "virtual",
+      });
+      expect(listBindCandidates(() => ({ [name]: [v4("192.168.50.1")] }))).toEqual([]);
     }
   });
 });

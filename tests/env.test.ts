@@ -6,7 +6,7 @@
  * generateAuthToken must produce a 256-bit ccpp_ token.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -14,6 +14,7 @@ import {
   getEnvValue,
   INBOUND_KEY_PLACEHOLDER,
   isInboundKeyUnset,
+  readEnvFile,
   setEnvValue,
 } from "../src/cli/env.ts";
 
@@ -96,5 +97,106 @@ describe("getEnvValue / setEnvValue", () => {
     if (process.platform !== "win32") {
       expect(mode).toBe(0o600);
     }
+  });
+});
+
+describe("dotenv-compatible parsing", () => {
+  test("handles export prefixes, spacing, quotes, escapes, and inline comments", () => {
+    writeFileSync(
+      envPath,
+      [
+        "# full-line comment",
+        "export EXPORTED=value",
+        "SPACED = spaced value # inline comment",
+        'DOUBLE="hello world"',
+        'DOUBLE_ESC="line1\\nline2\\r\\t\\"q\\" \\\\"',
+        'UNKNOWN_ESC="keep\\q"',
+        "SINGLE='a # b'",
+        "SINGLE_UNCLOSED='abc",
+        "URL=https://example.com/path#frag",
+        "COMMENTED=foo # trailing",
+        "HASH_ONLY=#comment",
+        "NO_SPACE_HASH=abc#def",
+        "EMPTY=",
+        'QUOTED_WITH_COMMENT="keep # this" # drop this',
+        "INVALID LINE=ignored",
+        "9BAD=ignored",
+        "",
+      ].join("\n"),
+    );
+    expect(getEnvValue(envPath, "EXPORTED")).toBe("value");
+    expect(getEnvValue(envPath, "SPACED")).toBe("spaced value");
+    expect(getEnvValue(envPath, "DOUBLE")).toBe("hello world");
+    expect(getEnvValue(envPath, "DOUBLE_ESC")).toBe('line1\nline2\r\t"q" \\');
+    expect(getEnvValue(envPath, "UNKNOWN_ESC")).toBe("keep\\q");
+    expect(getEnvValue(envPath, "SINGLE")).toBe("a # b");
+    expect(getEnvValue(envPath, "SINGLE_UNCLOSED")).toBe("'abc");
+    expect(getEnvValue(envPath, "URL")).toBe("https://example.com/path#frag");
+    expect(getEnvValue(envPath, "COMMENTED")).toBe("foo");
+    expect(getEnvValue(envPath, "HASH_ONLY")).toBe("");
+    expect(getEnvValue(envPath, "NO_SPACE_HASH")).toBe("abc#def");
+    expect(getEnvValue(envPath, "EMPTY")).toBe("");
+    expect(getEnvValue(envPath, "QUOTED_WITH_COMMENT")).toBe("keep # this");
+
+    const env = readEnvFile(envPath);
+    expect(env.EXPORTED).toBe("value");
+    expect(env.URL).toBe("https://example.com/path#frag");
+    expect("INVALID LINE" in env).toBe(false);
+    expect("9BAD" in env).toBe(false);
+  });
+
+  test("unclosed quotes and trailing backslashes do not crash", () => {
+    writeFileSync(envPath, 'A="unterminated\nB=single\'\nC="trail\\\\"\n');
+    expect(getEnvValue(envPath, "A")).toBe('"unterminated');
+    expect(getEnvValue(envPath, "B")).toBe("single'");
+    // Trailing backslash inside the closing quote is preserved.
+    expect(getEnvValue(envPath, "C")).toBe("trail\\");
+  });
+});
+
+describe("setEnvValue quoting / validation", () => {
+  test("quotes values with spaces, #, quotes, or backslashes and round-trips them", () => {
+    const values = [
+      "two words",
+      "has # hash",
+      'say "hi"',
+      "it's",
+      "back\\slash",
+      "  padded  ",
+      "plain-url=https://a.b/c:d_e-f",
+      "",
+    ];
+    for (const value of values) {
+      setEnvValue(envPath, "K", value);
+      expect(getEnvValue(envPath, "K")).toBe(value);
+      const line = readFileSync(envPath, "utf8").trim();
+      if (value === "" || /^[^\s#"'\\]+$/.test(value)) {
+        expect(line).toBe(`K=${value}`);
+      } else {
+        expect(line.startsWith('K="')).toBe(true);
+      }
+    }
+  });
+
+  test("rewrites a matching export line preserving the export prefix", () => {
+    writeFileSync(envPath, "export K=old\nOTHER=1\n");
+    setEnvValue(envPath, "K", "new value");
+    const text = readFileSync(envPath, "utf8");
+    expect(text).toBe('export K="new value"\nOTHER=1\n');
+    expect(getEnvValue(envPath, "K")).toBe("new value");
+  });
+
+  test("rejects values containing newlines", () => {
+    expect(() => setEnvValue(envPath, "K", "line1\nline2")).toThrow(/newlines/);
+    expect(() => setEnvValue(envPath, "K", "line1\rline2")).toThrow(/newlines/);
+    expect(existsSync(envPath)).toBe(false);
+  });
+
+  test("does not treat a commented-out assignment as the key to rewrite", () => {
+    writeFileSync(envPath, "# K=commented\nOTHER=1\n");
+    setEnvValue(envPath, "K", "new");
+    const text = readFileSync(envPath, "utf8");
+    expect(text).toContain("# K=commented");
+    expect(getEnvValue(envPath, "K")).toBe("new");
   });
 });

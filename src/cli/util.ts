@@ -71,7 +71,10 @@ export function runInherit(cmd: string, args: string[], cwd?: string): number {
     shell: false,
   });
   if (res.error) return 1;
-  return res.status ?? 1;
+  if (res.status !== null) return res.status;
+  // Terminated by a signal (e.g. Ctrl-C on a follow command) contractually
+  // maps to the shell's 128 + signal code: SIGINT(2) => 130.
+  return res.signal ? 130 : 1;
 }
 
 /** Run a command capturing stdout; returns trimmed stdout or null on failure. */

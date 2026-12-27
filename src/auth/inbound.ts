@@ -17,6 +17,19 @@ import { logger } from "../logging/logger.ts";
 /** Reused across all comparisons — a fresh TextEncoder per call is wasteful. */
 const utf8Encoder = new TextEncoder();
 
+/**
+ * Placeholder shipped in `.env.example` (and the generated config template).
+ * It is documented as "not yet set" and must never be accepted as a real
+ * inbound credential. Exported as the single shared definition so the CLI
+ * (auth-token generation / config-claude) and config validation agree.
+ */
+export const INBOUND_KEY_PLACEHOLDER = "change-me-to-a-strong-random-string";
+
+/** True when `value` is exactly the shipped placeholder (ignoring outer whitespace). */
+export function isPlaceholderInboundKey(value: string | undefined): boolean {
+  return value !== undefined && value.trim() === INBOUND_KEY_PLACEHOLDER;
+}
+
 /** Minimal structural view of headers we depend on (decouples from DOM/undici/Bun Headers types). */
 export interface HeaderReader {
   get(name: string): string | null;
