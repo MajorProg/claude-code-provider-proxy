@@ -164,6 +164,8 @@ export class LogStore {
   private stopRequested = false;
   /** Set once close() has completed; makes teardown idempotent. */
   private closed = false;
+  /** The in-flight teardown, shared so concurrent close() callers await ONE close. */
+  private closePromise: Promise<void> | null = null;
 
   constructor(config: LoggingConfig, opts: LogStoreOptions = {}) {
     this.enabled = config.enabled;
@@ -189,9 +191,14 @@ export class LogStore {
     if (config.enabled) {
       try {
         // Open the READ connection here so every read is independent of the
-        // writer's thread. `spoolPath: ""` disables spooling AND replay on this
-        // connection: the writer owns spool replay, the reader must not race it.
-        reader = new IndexDb(this.writerConfig.indexPath, { spoolPath: "" });
+        // writer's thread. The reader opens with the DEFAULT spool path, which
+        // replays any spooled batches SYNCHRONOUSLY and BEFORE seedSeq below:
+        // sequence seeding must see the replayed rows, or a restarted store
+        // would assign a new turn the same `seq` a spool-replayed turn already
+        // committed (INSERT OR IGNORE would then silently drop the new turn).
+        // The writer's own open afterwards finds the spool empty — replay is
+        // idempotent, so the two connections never race on the same entries.
+        reader = new IndexDb(this.writerConfig.indexPath);
         this.seedSeq(reader);
         writer = createWriter(this.writerConfig, opts.writerMode ?? "worker");
       } catch (err) {
@@ -278,7 +285,20 @@ export class LogStore {
    */
   async recordTurn(turn: TurnRecord): Promise<void> {
     const writer = this.writer;
-    if (!writer || !this.capturesTurns()) return;
+    if (!writer) return;
+    if (!this.capturesTurns()) {
+      // Teardown (stop/close, the hot-reload path): a capture finishing after it
+      // is dropped CLEANLY — never thrown. The server drains in-flight captures
+      // before swapping stores (Wave 2 lifecycle); this log makes such a drop
+      // observable rather than silent. A store with chat-turn capture simply off
+      // stays silent (that is configuration, not a teardown drop).
+      if (this.captureTurns && this.enabled) {
+        logger.debug("log-store dropped a turn after teardown", {
+          session: turn.sessionId,
+        });
+      }
+      return;
+    }
     try {
       // The prompt library is a SEPARATE module: when it is off, the turn is
       // still recorded but carries no prompt-version link (and the writer is
@@ -355,11 +375,20 @@ export class LogStore {
   }
 
   /**
-   * Flush, then release the writer and the read connection. Idempotent.
+   * Flush, then release the writer and the read connection. Idempotent AND
+   * re-entrant: the first caller starts the teardown, every later caller (and
+   * `stop()`, which fires this detached) awaits the SAME in-flight promise, so
+   * a concurrent close can never double-flush or close a half-torn-down store.
    */
-  async close(): Promise<void> {
-    if (this.closed) return;
+  close(): Promise<void> {
+    if (this.closePromise !== null) return this.closePromise;
     this.stopRequested = true;
+    this.closePromise = this.#closeInner();
+    return this.closePromise;
+  }
+
+  /** The actual teardown, shared by every close() caller. */
+  async #closeInner(): Promise<void> {
     try {
       await this.writer?.flush();
       await this.writer?.close();

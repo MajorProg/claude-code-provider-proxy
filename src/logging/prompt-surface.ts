@@ -104,6 +104,25 @@ export function computePromptSurface(input: PromptSurfaceInput): PromptSurface {
 }
 
 /**
+ * Deferred (lazy) prompt-surface computation for callers that must keep the
+ * ~244 KB canonical serialization OFF the request/TTFB path.
+ *
+ * Building the thunk is cheap — no canonicalization runs until the returned
+ * function is first called, and the result is memoized for that thunk. A caller
+ * that currently computes the surface synchronously before returning a response
+ * (server.ts `dispatchMessages` / `dispatchChat`) can instead build the thunk
+ * inline and invoke it inside the detached capture task, removing the
+ * serialization cost from the critical path without changing the fingerprint.
+ */
+export function deferredPromptSurface(input: PromptSurfaceInput): () => PromptSurface {
+  let surface: PromptSurface | undefined;
+  return () => {
+    if (surface === undefined) surface = computePromptSurface(input);
+    return surface;
+  };
+}
+
+/**
  * Cheap hash accessor for the hot path: given a turn that ALREADY carries a
  * computed prompt surface (or an explicit `promptVersion`), return just the hash
  * without rebuilding the canonical payload. Returns null when neither is set.

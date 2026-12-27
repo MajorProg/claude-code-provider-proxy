@@ -16,6 +16,7 @@ import { describe, expect, test } from "bun:test";
 import { type CaptureContext, captureTurn } from "../src/logging/capture.ts";
 import type { LogStore, TurnRecord } from "../src/logging/log-store.ts";
 import type { PromptSurface } from "../src/logging/log-types.ts";
+import { metricsRegistry } from "../src/logging/metrics.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import { readFixtureText, streamOf } from "./helpers/fetch-mock.ts";
 
@@ -183,6 +184,33 @@ describe("captureTurn (non-streaming)", () => {
     expect(out).toBe(resp);
     await flush();
     expect(rec.turns).toHaveLength(0);
+  });
+
+  test("a throwing metrics hook never disturbs capture (best-effort telemetry)", async () => {
+    const { store, rec } = stubStore();
+    const registry = metricsRegistry as unknown as { observeTurn: (obs: unknown) => void };
+    const original = registry.observeTurn;
+    registry.observeTurn = () => {
+      throw new Error("metrics boom");
+    };
+    try {
+      const body = {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: "OK" }],
+        usage: { input_tokens: 1, output_tokens: 1 },
+      };
+      const resp = new Response(JSON.stringify(body), {
+        headers: { "content-type": "application/json" },
+      });
+      const out = captureTurn(store, ctx(), resp);
+      await out.text();
+      await flush();
+      // The turn was still recorded; the metrics failure was swallowed.
+      expect(rec.turns).toHaveLength(1);
+    } finally {
+      registry.observeTurn = original;
+    }
   });
 });
 

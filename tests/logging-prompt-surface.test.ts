@@ -17,6 +17,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   computePromptSurface,
+  deferredPromptSurface,
   INSTRUCTION_ENVELOPE_TAGS,
   promptVersionOf,
 } from "../src/logging/prompt-surface.ts";
@@ -288,5 +289,28 @@ describe("promptVersionOf", () => {
     expect(promptVersionOf({ promptVersion: "explicit", promptSurface: s })).toBe("explicit");
     expect(promptVersionOf({})).toBeNull();
     expect(promptVersionOf({ promptVersion: "" })).toBeNull();
+  });
+});
+
+describe("deferredPromptSurface", () => {
+  test("defers the canonicalization until first call and memoizes the result", () => {
+    const input = {
+      system: "deferred system",
+      tools: [{ name: "T", input_schema: { type: "object" } }],
+      messages: [{ role: "user", content: "<system-reminder>deferred rule</system-reminder>" }],
+    };
+    const deferred = deferredPromptSurface(input);
+    // Two calls return the SAME object (memoized), and it matches the eager one.
+    const first = deferred();
+    const second = deferred();
+    expect(first).toBe(second);
+    expect(first).toEqual(computePromptSurface(input));
+    expect(first.hash).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  test("a deferred surface of hostile input still never throws on first call", () => {
+    const deferred = deferredPromptSurface({ system: { self: null }, tools: 42, messages: [7] });
+    expect(() => deferred()).not.toThrow();
+    expect(deferred().hash).toMatch(/^[0-9a-f]{64}$/);
   });
 });

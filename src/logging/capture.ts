@@ -66,6 +66,17 @@ function runDetached(task: () => Promise<void>, label: string): void {
   });
 }
 
+/**
+ * Swallow a best-effort cancel's rejection. A `ReadableStreamDefaultReader.cancel`
+ * can reject when the branch has ERRORED or when a tee tears down a source whose
+ * own `cancel` throws; the capture must never surface that rejection. One shared
+ * helper (instead of four inline `.catch(() => {})` arrows) keeps the swallow
+ * path a single, exercised function.
+ */
+function swallowRejection(promise: Promise<unknown>): void {
+  void promise.catch(() => {});
+}
+
 /** Context describing the request being captured. */
 export interface CaptureContext {
   readonly sessionId: string;
@@ -524,23 +535,45 @@ function extractToolCallNames(content: readonly unknown[]): string[] {
 }
 
 /**
- * The `messages` (and optional `messagesOmitted`) fields for a turn record.
+ * Reserve for the NON-content envelope of a stored turn record (session/model
+ * ids, timestamps, usage, stop reason, tool names, JSON keys). The writer sheds
+ * a body whose WHOLE encoded record exceeds `maxTurnBytes`, so capture must
+ * leave this headroom when sizing `messages` + `responseContent` together —
+ * otherwise a response that fits on its own is shed whole because the envelope
+ * tipped the combined record over the cap.
+ */
+const TURN_ENVELOPE_BYTES = 1024;
+
+/**
+ * The `messages` (and optional `messagesOmitted`) fields for a turn record,
+ * sized TOGETHER with the already-clipped response so a fitting response is not
+ * shed whole by the writer's whole-record cap.
  *
  * The inbound `messages` array is OMITTED — stored as `[]` with a marker — when
- * the WHOLE request body exceeded the per-turn cap. `inboundBytes` is the
- * whole-body size, a proxy for message size: a request with huge tool schemas
- * and a small conversation trips the same threshold. The rest of the record
- * (usage, stop reason, tool calls, response content) is unaffected, and
- * `bodyState` is deliberately untouched — it describes the RESPONSE capture, a
- * different axis.
+ * either:
+ *   - the WHOLE request body exceeded the per-turn cap (`inboundBytes`, a proxy
+ *     for message size: a request with huge tool schemas and a small
+ *     conversation trips the same threshold); or
+ *   - the conversation + response + envelope would exceed the cap together, in
+ *     which case the CONVERSATION (the less valuable half) is dropped so the
+ *     response survives.
+ *
+ * The rest of the record (usage, stop reason, tool calls, response content) is
+ * unaffected, and `bodyState` is deliberately untouched — it describes the
+ * RESPONSE capture, a different axis.
  */
-function messagesFields(
+function messagesFieldsFor(
   ctx: CaptureContext,
+  responseBytes: number,
   limitBytes: number,
 ): Pick<TurnRecord, "messages" | "messagesOmitted"> {
   const inboundBytes = ctx.inboundBytes;
   if (inboundBytes !== undefined && inboundBytes > limitBytes) {
     return { messages: [], messagesOmitted: { inboundBytes, limitBytes } };
+  }
+  const messagesBytes = utf8Bytes(JSON.stringify(ctx.messages));
+  if (messagesBytes + responseBytes + TURN_ENVELOPE_BYTES > limitBytes) {
+    return { messages: [], messagesOmitted: { inboundBytes: messagesBytes, limitBytes } };
   }
   return { messages: ctx.messages };
 }
@@ -583,10 +616,14 @@ function clipBlocks(
   let bytes = 2; // the enclosing "[]"
   for (let i = 0; i < content.length; i++) {
     const size = sizes[i] ?? 0;
-    if (bytes + size + 1 > maxBytes) break;
+    // The FIRST block adds just its size (the brackets are already counted);
+    // every later block adds a separating comma before it. Over-counting the
+    // first block's comma would drop a block that fits the cap EXACTLY.
+    const add = keptSizes.length === 0 ? size : size + 1;
+    if (bytes + add > maxBytes) break;
     out.push(content[i]);
     keptSizes.push(size);
-    bytes += size + 1; // + separating comma
+    bytes += add;
   }
   return { blocks: out, bytes: arrayBytes(keptSizes) };
 }
@@ -638,15 +675,21 @@ async function captureNonStreaming(
   const toolCalls = extractToolCallNames(content);
   const meter = new BodyCapture(budget);
   let stored: unknown[] = [];
+  let messages: Pick<TurnRecord, "messages" | "messagesOmitted"> = {
+    messages: ctx.messages,
+  };
   try {
     if (!meter.shed) {
       // Size the content ONCE (per-block JSON sums) and reuse it for the clip —
       // the whole body is never serialized just to be sized, and the byte
-      // thresholds are unchanged.
+      // thresholds are unchanged. The response is clipped against the per-turn
+      // cap; whether the conversation can ride along is decided by
+      // messagesFieldsFor against the SAME cap (envelope headroom reserved).
       const plan = planContentCapture(content, meter.maxTurnBytes);
       if (meter.accept(plan.bytes)) {
         stored = plan.stored;
         if (plan.truncated) meter.truncate();
+        messages = messagesFieldsFor(ctx, plan.bytes, meter.maxTurnBytes);
       }
     }
     const respondedAt = new Date().toISOString();
@@ -659,7 +702,7 @@ async function captureNonStreaming(
       translationPath: ctx.translationPath,
       streamed: false,
       systemHash,
-      ...messagesFields(ctx, meter.maxTurnBytes),
+      ...messages,
       ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
       ...(ctx.tools ? { tools: ctx.tools } : {}),
       ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
@@ -689,10 +732,11 @@ async function captureNonStreaming(
 
 /**
  * The streaming log-capture branch is a best-effort FOLLOWER of the client
- * branch (PC8): it is cancelled promptly when the client branch ends (see
- * `captureStreaming`) or on client disconnect. A wall-clock backstop
+ * branch (PC8): it is cancelled promptly when the client branch is cancelled
+ * (see `captureStreaming`) or on client disconnect. An IDLE backstop
  * (`LoggingConfig.captureTimeoutMs`, threaded via `LogStore.captureTimeoutMs`)
- * only caps a hung upstream whose client branch never ends.
+ * only caps a hung upstream that stops producing data while its client branch
+ * never ends.
  */
 
 /**
@@ -717,6 +761,8 @@ export class AnthropicStreamAccumulator {
   private readonly meter: BodyCapture;
   /** Set once the raw (unparsed) buffer overflows; stops all further processing. */
   private overflowed = false;
+  /** UTF-8 byte length of the unparsed {@link buffer} (the cap's unit). */
+  private bufferBytes = 0;
   inputTokens = 0;
   outputTokens = 0;
   /**
@@ -753,15 +799,19 @@ export class AnthropicStreamAccumulator {
     // stop-reason / tool names already captured stand; the body is truncated.
     if (this.overflowed) return;
     this.buffer += chunk;
+    this.bufferBytes += utf8Bytes(chunk);
     // PC10: MAX_CAPTURE counts DECODED content deltas, not the raw unparsed
     // buffer. A stream that never sends a newline (or a single giant data line)
-    // would grow this.buffer without bound, so cap the raw buffer too: on
-    // overflow, stop buffering and mark the body truncated (best-effort —
-    // usage/stop-reason/tool names captured so far stand).
-    if (this.buffer.length > this.meter.maxTurnBytes) {
+    // would grow this.buffer without bound, so cap the raw buffer too — in
+    // UTF-8 BYTES (the cap's unit; a JS string's `.length` is UTF-16 code
+    // units and would under-count multi-byte content). On overflow, stop
+    // buffering and mark the body truncated (best-effort — usage/stop-reason/
+    // tool names captured so far stand).
+    if (this.bufferBytes > this.meter.maxTurnBytes) {
       this.meter.truncate();
       this.overflowed = true;
       this.buffer = "";
+      this.bufferBytes = 0;
       return;
     }
     // Read-cursor scan: advance `start` per line and slice the remainder ONCE
@@ -783,7 +833,10 @@ export class AnthropicStreamAccumulator {
         // ignore non-JSON data lines
       }
     }
-    if (start > 0) this.buffer = this.buffer.slice(start);
+    if (start > 0) {
+      this.buffer = this.buffer.slice(start);
+      this.bufferBytes = utf8Bytes(this.buffer);
+    }
   }
 
   private handleEvent(ev: Record<string, unknown>): void {
@@ -944,9 +997,11 @@ export function captureTurn(
  *
  * The detached log-branch pump is bounded two ways so it can never outlive the
  * useful request: it is cancelled when the inbound `signal` aborts (client
- * disconnect) and by a wall-clock timeout (hung upstream). Without this, a
- * disconnected client would leave the tee'd log branch pulling the upstream to
- * completion — holding the socket open and burning tokens/cost.
+ * disconnect) and by an IDLE timeout (a hung upstream that produces no data for
+ * `captureTimeoutMs`). Without this, a disconnected client would leave the tee'd
+ * log branch pulling the upstream to completion — holding the socket open and
+ * burning tokens/cost. A healthy long stream that keeps delivering data is never
+ * truncated by the idle timeout.
  *
  * The client branch is built the same way regardless of shedding: bounded
  * capture only ever governs the log branch's accumulation, never what the client
@@ -962,10 +1017,14 @@ function captureStreaming(
   if (!response.body) return response;
   const [clientBranch, logBranch] = response.body.tee();
 
-  // PC8: the log branch is a FOLLOWER. When the client branch finishes (the
-  // stream the user actually consumes ends or is cancelled), promptly cancel the
-  // log-branch read so the tee doesn't keep the upstream socket alive for the
-  // slower/idle branch. `clientDone` fires on client-branch close OR cancel.
+  // PC8: the log branch is a FOLLOWER of the client branch. When the CLIENT
+  // DISCONNECTS mid-stream, promptly cancel the log-branch read so the tee
+  // doesn't keep the upstream socket alive for the slower/idle branch. A NORMAL
+  // client-branch completion (end-of-stream) must NOT cancel the log branch:
+  // the tee may still be delivering the final buffered events (message_delta /
+  // usage), and cancelling there would record a complete body that is actually
+  // truncated. `clientDone` therefore fires only on client-branch ERROR or
+  // CANCEL, never on a normal close.
   //
   // `clientCancelled` distinguishes the two: it is set ONLY when the consumer
   // DISCONNECTS mid-stream (the monitored branch's `cancel` callback), never on a
@@ -979,19 +1038,20 @@ function captureStreaming(
       try {
         const { done, value } = await clientReader.read();
         if (done) {
+          // Normal end-of-stream: close the relay but leave the log branch alone
+          // so it drains the tee's remaining buffered events.
           controller.close();
-          clientDone.abort(); // client branch reached end-of-stream
           return;
         }
         controller.enqueue(value);
       } catch (err) {
         controller.error(err);
-        clientDone.abort();
+        clientDone.abort(); // the upstream is gone; stop the log branch too
       }
     },
     cancel(reason) {
       clientCancelled = true; // client disconnected mid-stream
-      void clientReader.cancel(reason).catch(() => {});
+      swallowRejection(clientReader.cancel(reason));
       clientDone.abort();
     },
   });
@@ -1007,19 +1067,30 @@ function captureStreaming(
     // way is recorded `body_state: "truncated"` so its (incomplete) payload is
     // not indistinguishable from a complete one.
     let earlyTerminated = false;
-    // Cancel the log-branch read on client disconnect or after a wall-clock cap
-    // so a slow/hung upstream can't pin the branch (and its socket) open.
-    const timeout = setTimeout(() => {
-      earlyTerminated = true;
-      void reader.cancel(new Error("log capture timed out")).catch(() => {});
-    }, store.captureTimeoutMs);
+    // Idle-reset backstop: a hung upstream whose client branch never ends is
+    // capped by the configured `captureTimeoutMs` of SILENCE, not by total wall
+    // clock. The timer is re-armed after every delivered chunk, so a healthy
+    // long stream (continuous data) is never truncated by the cap — only a
+    // stream that goes idle for the whole window is cut.
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+    const armTimeout = (): void => {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      timeoutId = setTimeout(() => {
+        earlyTerminated = true;
+        swallowRejection(reader.cancel(new Error("log capture timed out")));
+      }, store.captureTimeoutMs);
+    };
+    armTimeout();
     const onAbort = () => {
       earlyTerminated = true;
-      void reader.cancel(new Error("client disconnected")).catch(() => {});
+      swallowRejection(reader.cancel(new Error("client disconnected")));
     };
-    // PC8: follow the client branch — when it ends, stop pumping the log branch.
+    // PC8: follow the client branch — when it is cancelled (or its read errors),
+    // stop pumping the log branch. Fired by `clientDone.abort()`, which the
+    // monitored branch only signals on ERROR or client CANCEL, never on a normal
+    // end-of-stream (see the monitored branch above).
     const onClientDone = () => {
-      void reader.cancel(new Error("client branch ended")).catch(() => {});
+      swallowRejection(reader.cancel(new Error("client branch ended")));
     };
     if (clientDone.signal.aborted) onClientDone();
     else clientDone.signal.addEventListener("abort", onClientDone, { once: true });
@@ -1033,7 +1104,10 @@ function captureStreaming(
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        if (value) acc.push(decoder.decode(value, { stream: true }));
+        if (value) {
+          acc.push(decoder.decode(value, { stream: true }));
+          armTimeout(); // data flowed: the idle window starts over
+        }
       }
       const respondedAt = new Date().toISOString();
       const latencyMs = latencyBetween(ctx.requestedAt, respondedAt);
@@ -1045,6 +1119,15 @@ function captureStreaming(
         acc.bodyState === "full" && (earlyTerminated || clientCancelled)
           ? "truncated"
           : acc.bodyState;
+      const responseBlocks = acc.content();
+      const messages =
+        acc.bodyState === "shed"
+          ? { messages: ctx.messages }
+          : messagesFieldsFor(
+              ctx,
+              arrayBytes(contentBlockSizes(responseBlocks)),
+              budget.maxTurnBytes,
+            );
       const turn: TurnRecord = {
         sessionId: ctx.sessionId,
         canonicalModel: ctx.canonicalModel,
@@ -1053,12 +1136,12 @@ function captureStreaming(
         translationPath: ctx.translationPath,
         streamed: true,
         systemHash,
-        ...messagesFields(ctx, budget.maxTurnBytes),
+        ...messages,
         ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
         ...(ctx.tools ? { tools: ctx.tools } : {}),
         ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
         ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
-        responseContent: acc.content(),
+        responseContent: responseBlocks,
         stopReason: acc.stopReason,
         usage: { inputTokens: acc.inputTokens, outputTokens: acc.outputTokens },
         ...(acc.cacheReadTokens !== null ? { cacheReadTokens: acc.cacheReadTokens } : {}),
@@ -1072,14 +1155,18 @@ function captureStreaming(
       await store.recordTurn(turn);
       observeCapturedTurn(ctx, turn);
     } catch (err) {
-      await reader.cancel(err).catch(() => {});
+      try {
+        await reader.cancel(err);
+      } catch {
+        // the branch was already cancelled/errored — nothing to do
+      }
       logger.warn("log capture failed (streaming)", {
         session: ctx.sessionId,
         message: errorMessage(err),
       });
       return;
     } finally {
-      clearTimeout(timeout);
+      if (timeoutId !== null) clearTimeout(timeoutId);
       if (signal) signal.removeEventListener("abort", onAbort);
       clientDone.signal.removeEventListener("abort", onClientDone);
       acc.dispose();

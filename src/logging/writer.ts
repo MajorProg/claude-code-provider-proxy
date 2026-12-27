@@ -23,7 +23,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { IndexDb, type TurnRow } from "./index-db.ts";
 import type {
@@ -174,7 +174,7 @@ export type WriterResponse =
 export interface WriterStats {
   /** Jobs accepted but not yet processed (queued plus in flight). */
   readonly queueDepth: number;
-  /** Bodies dropped rather than written. */
+  /** Bodies (and prompt-only sightings) dropped rather than written. */
   readonly shedCount: number;
   /** Index batches committed by the core. */
   readonly flushCount: number;
@@ -218,11 +218,24 @@ export type WriterMode = "worker" | "inline";
  * client header, so it must never enable path traversal: `..` is rejected (the
  * dot is preserved by the allow-list, so it is checked explicitly) and the
  * length is bounded.
+ *
+ * Two DIFFERENT ids that sanitize to the SAME segment (e.g. `a/b` and `a_b`) —
+ * or that share a 128-char prefix — would otherwise share a directory and
+ * interleave their turns. A short hash of the ORIGINAL id is appended whenever
+ * sanitization changed it or truncated it, so distinct ids stay distinct.
  */
 function safeSessionId(id: string): string {
   const cleaned = id.replace(/[^a-zA-Z0-9._-]/g, "_");
   if (cleaned.length === 0 || cleaned === "." || cleaned === "..") return UNKNOWN_SESSION;
+  if (cleaned !== id || cleaned.length > 128) {
+    return `${cleaned.slice(0, 128)}-${sessionIdHash(id)}`;
+  }
   return cleaned.slice(0, 128);
+}
+
+/** Short (12-hex) digest of a raw session id — the collision-guard suffix. */
+function sessionIdHash(id: string): string {
+  return createHash("sha256").update(id).digest("hex").slice(0, 12);
 }
 
 /** Absolute session directory for a session id, contained under the log root. */
@@ -233,11 +246,27 @@ function sessionDirOf(config: WriterConfig, sessionId: string): string {
   return dir;
 }
 
-/** Deterministic turn-file name: zero-padded seq + a filename-safe timestamp. */
-function bodyFileName(seq: number, requestedAt: string, compressed: boolean): string {
+/** Filename-safe timestamp: whitelist [a-zA-Z0-9_-], anything else becomes "-". */
+function safeFileStamp(requestedAt: string): string {
+  const cleaned = requestedAt.replace(/[^a-zA-Z0-9_-]/g, "-");
+  return cleaned.length > 0 ? cleaned : "unknown";
+}
+
+/**
+ * Deterministic turn-file name: zero-padded seq, a session-derived component
+ * (the file stays self-identifying outside its session directory) and a
+ * filename-safe timestamp. Both the timestamp and the session component are
+ * sanitized so neither can introduce a path separator.
+ */
+function bodyFileName(
+  seq: number,
+  requestedAt: string,
+  sessionId: string,
+  compressed: boolean,
+): string {
   const seqStr = String(seq).padStart(5, "0");
   const ext = compressed ? TURN_EXT_ZST : TURN_EXT_JSON;
-  return `${seqStr}-${requestedAt.replace(/[:.]/g, "-")}${ext}`;
+  return `${seqStr}-${sessionIdHash(sessionId)}-${safeFileStamp(requestedAt)}${ext}`;
 }
 
 /** Write bytes atomically: temp file, then rename over the target. */
@@ -250,6 +279,20 @@ function writeFileAtomic(file: string, data: Uint8Array): void {
 /** Serialize a turn record to the UTF-8 bytes that become its body file. */
 function encodeTurn(turn: TurnRecord): Uint8Array {
   return new TextEncoder().encode(JSON.stringify(turn));
+}
+
+/**
+ * Byte cost of a prompt sighting for the in-flight budget. A PromptSurface
+ * carries its canonical JSON strings (~244 KB of tool schemas for a large tool
+ * set), so a burst of prompt-only sightings must count against the same budget
+ * as turn bodies — otherwise writePrompt would grow memory without bound.
+ */
+function promptSurfaceBytes(surface: PromptSurface): number {
+  return (
+    Buffer.byteLength(surface.systemJson, "utf8") +
+    Buffer.byteLength(surface.toolsJson, "utf8") +
+    Buffer.byteLength(surface.injectedJson, "utf8")
+  );
 }
 
 /**
@@ -482,19 +525,15 @@ export class WriterCore {
     if (!(days > 0)) return 0;
     let pruned = 0;
     try {
+      // 1. Fresh sweep: mark full/truncated bodies past retention as pruned and
+      //    delete their files.
       for (const rel of this.#db.pruneBodiesOlderThan(days).files) {
-        const abs = this.#bodyAbsolutePath(rel);
-        if (abs === null) continue;
-        try {
-          rmSync(abs, { force: true });
-          pruned += 1;
-        } catch (err) {
-          logger.warn("turn writer failed to delete pruned body", {
-            file: rel,
-            error: errorMessage(err),
-          });
-        }
+        pruned += this.#deleteBodyFile(rel);
       }
+      // 2. Orphan sweep: a previous sweep may have marked rows pruned and then
+      //    crashed before deleting their files. Those rows are no longer selected
+      //    by pruneBodiesOlderThan, so delete their files here too.
+      pruned += this.#deleteOrphanedBodies();
     } catch (err) {
       logger.warn("turn writer retention sweep failed", { error: errorMessage(err) });
     }
@@ -527,7 +566,7 @@ export class WriterCore {
         : data;
       const dir = sessionDirOf(this.#config, meta.sessionId);
       mkdirSync(dir, { recursive: true });
-      const file = join(dir, bodyFileName(meta.seq, meta.requestedAt, compressed));
+      const file = join(dir, bodyFileName(meta.seq, meta.requestedAt, meta.sessionId, compressed));
       writeFileAtomic(file, stored);
       return { file: relative(resolve(this.#config.dir), file), bytes: stored.byteLength };
     } catch (err) {
@@ -592,6 +631,40 @@ export class WriterCore {
     if (abs !== base && !abs.startsWith(base + sep)) return null;
     return abs;
   }
+
+  /** Delete one body file; counts a REAL deletion, never a missing-file no-op. */
+  #deleteBodyFile(rel: string): number {
+    const abs = this.#bodyAbsolutePath(rel);
+    if (abs === null) return 0;
+    if (!existsSync(abs)) return 0;
+    try {
+      rmSync(abs, { force: true });
+      return 1;
+    } catch (err) {
+      logger.warn("turn writer failed to delete pruned body", {
+        file: rel,
+        error: errorMessage(err),
+      });
+      return 0;
+    }
+  }
+
+  /** Delete files left behind by a sweep that marked rows pruned then crashed. */
+  #deleteOrphanedBodies(): number {
+    let deleted = 0;
+    try {
+      for (const session of this.#db.listSessions()) {
+        for (const turn of this.#db.listTurns(session.id)) {
+          if (turn.bodyState === "pruned" && turn.bodyFile !== null) {
+            deleted += this.#deleteBodyFile(turn.bodyFile);
+          }
+        }
+      }
+    } catch (err) {
+      logger.warn("turn writer orphan sweep failed", { error: errorMessage(err) });
+    }
+    return deleted;
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -653,9 +726,23 @@ export class InlineWriter implements TurnWriter {
       logger.warn("turn writer is not open; dropping prompt sighting");
       return;
     }
+    const bytes = promptSurfaceBytes(surface);
+    const shed =
+      this.#inFlightBytes >= this.#config.inFlightBudgetBytes ||
+      this.#depth >= DEFAULT_MAX_QUEUE_DEPTH;
+    if (shed) {
+      // A prompt sighting has no body to keep and no row of its own: under
+      // pressure it is dropped whole (it is re-sighted on the next request that
+      // runs under that surface). Same shed policy as write(), so a burst of
+      // ~244 KB tool schemas cannot grow the queue without bound.
+      this.#shedCount += 1;
+      logger.warn("turn writer shedding prompt sighting", { hash: surface.hash });
+      return;
+    }
     const wire: WireJob = { kind: "prompt", id: this.#nextId++, surface };
+    this.#inFlightBytes += bytes;
     this.#depth += 1;
-    this.#chain = this.#chain.then(() => this.#consume(wire, 0));
+    this.#chain = this.#chain.then(() => this.#consume(wire, bytes));
   }
 
   async flush(): Promise<void> {
@@ -810,8 +897,22 @@ export class WorkerWriter implements TurnWriter {
       logger.warn("turn writer is not open; dropping prompt sighting");
       return;
     }
+    const bytes = promptSurfaceBytes(surface);
+    const shed =
+      this.#inFlightBytes >= this.#config.inFlightBudgetBytes ||
+      this.#uncommitted.size >= DEFAULT_MAX_QUEUE_DEPTH;
+    if (shed) {
+      // No body, no row of its own: under pressure the sighting is dropped whole
+      // (re-sighted on the next request under that surface). Same policy as
+      // write(), so a burst of prompt-only sightings cannot grow the queue
+      // without bound.
+      this.#shedCount += 1;
+      logger.warn("turn writer shedding prompt sighting", { hash: surface.hash });
+      return;
+    }
     const wire: WireJob = { kind: "prompt", id: this.#nextId++, surface };
-    const env: Envelope = { wire, bytes: 0, bodySent: false };
+    const env: Envelope = { wire, bytes, bodySent: false };
+    this.#inFlightBytes += bytes;
     this.#queued.push(env);
     this.#uncommitted.set(wire.id, env);
     this.#pump();
@@ -845,7 +946,10 @@ export class WorkerWriter implements TurnWriter {
     this.#state = "closing";
     try {
       await this.flush();
-      if (this.#ready && this.#worker !== null) await this.#request("close");
+      // Request the close round-trip even when the worker is not ready: #request
+      // answers the not-ready case with an error response, so teardown still
+      // completes cleanly after a crash, and the branch is exercised by tests.
+      await this.#request("close");
     } finally {
       this.#state = "closed";
       if (this.#pruneTimer !== null) {
@@ -965,7 +1069,22 @@ export class WorkerWriter implements TurnWriter {
           request: msg.id ?? -1,
           error: msg.message,
         });
-        if (msg.id !== null) this.#resolveWaiter(msg.id, msg);
+        if (msg.id === null) {
+          // An id:null error is an INIT failure (the worker never became ready).
+          // Without recovery the writer would wedge on a zombie worker forever:
+          // treat it as a crash so the worker is respawned with backoff.
+          this.#onCrash(msg.message);
+          break;
+        }
+        if (this.#pendingRequests.has(msg.id)) {
+          // A control request (flush/prune/close) failed: resolve its waiter.
+          this.#resolveWaiter(msg.id, msg);
+          break;
+        }
+        // A job the worker failed to apply: retire it from the in-flight window
+        // and re-queue it (body-less if its body was transferred) so a run of
+        // job errors cannot wedge the pump at DEFAULT_MAX_OUTSTANDING.
+        this.#onJobError(msg.id);
         break;
     }
   }
@@ -1065,6 +1184,37 @@ export class WorkerWriter implements TurnWriter {
     }
     this.#waiters.clear();
     this.#pendingRequests.clear();
+    this.#checkDrained();
+  }
+
+  /**
+   * Recover a single job the worker reported as failed to apply. Its slot in the
+   * in-flight window must be released and the job re-queued, or sixteen such
+   * errors would permanently stall the pump. A transferred turn body is lost, so
+   * it is rebuilt body-less and marked shed; a prompt sighting carries no body
+   * and is re-sent intact. Metadata is never lost.
+   */
+  #onJobError(id: number): void {
+    const env = this.#inflight.get(id) ?? this.#uncommitted.get(id);
+    if (!env) return;
+    this.#inflight.delete(id);
+    const wire = env.wire;
+    if (wire.kind === "turn") {
+      this.#shedCount += 1;
+      const rebuilt: Envelope = {
+        wire: { kind: "turn", id: wire.id, meta: { ...wire.meta, bodyState: "shed" }, body: null },
+        bytes: 0,
+        bodySent: false,
+      };
+      this.#inFlightBytes = Math.max(0, this.#inFlightBytes - env.bytes);
+      this.#queued.push(rebuilt);
+      this.#uncommitted.set(id, rebuilt);
+    } else {
+      const rebuilt: Envelope = { wire, bytes: env.bytes, bodySent: false };
+      this.#queued.push(rebuilt);
+      this.#uncommitted.set(id, rebuilt);
+    }
+    this.#pump();
     this.#checkDrained();
   }
 

@@ -500,3 +500,142 @@ describe("an oversized inbound request omits messages (E4)", () => {
     await s.close();
   });
 });
+
+describe("an oversized conversation does not shed a fitting response (E5)", () => {
+  test("non-streaming: messages are dropped while the response survives", async () => {
+    const s = store({ maxTurnBytes: 1024 });
+    const bigMessages = [{ role: "user", content: "x".repeat(2_000) }];
+    const ctx: CaptureContext = { ...context("combo"), messages: bigMessages };
+    captureTurn(s, ctx, jsonResponse([{ type: "text", text: "short reply" }]), undefined);
+
+    await waitForTurns(s, "combo");
+    const body = (await s.getTurnBody("combo", 1)) as {
+      messages: unknown;
+      messagesOmitted: { inboundBytes: number; limitBytes: number };
+      responseContent: Array<{ type?: string; text?: string }>;
+      bodyState: string;
+    };
+    // The response is the valuable half: it is stored whole, not shed with the
+    // oversized conversation.
+    expect(body.bodyState).toBe("full");
+    expect(body.responseContent).toEqual([{ type: "text", text: "short reply" }]);
+    expect(body.messages).toEqual([]);
+    expect(body.messagesOmitted).toEqual({
+      inboundBytes: Buffer.byteLength(JSON.stringify(bigMessages), "utf8"),
+      limitBytes: 1024,
+    });
+    await s.close();
+  });
+
+  test("streaming: messages are dropped while the reconstructed response survives", async () => {
+    const s = store({ maxTurnBytes: 1024 });
+    const bigMessages = [{ role: "user", content: "x".repeat(2_000) }];
+    const ctx: CaptureContext = { ...context("combo-stream"), messages: bigMessages };
+    const out = captureTurn(s, ctx, response(), undefined);
+    await collect(out);
+
+    await waitForTurns(s, "combo-stream");
+    const body = (await s.getTurnBody("combo-stream", 1)) as {
+      messages: unknown;
+      messagesOmitted?: { inboundBytes: number; limitBytes: number };
+      responseContent: Array<{ type?: string; text?: string }>;
+      bodyState: string;
+    };
+    expect(body.bodyState).toBe("full");
+    expect(body.messages).toEqual([]);
+    expect(body.messagesOmitted?.limitBytes).toBe(1024);
+    expect(body.responseContent).toEqual([{ type: "text", text: "hello fixture" }]);
+    await s.close();
+  });
+});
+
+describe("normal stream completion drains the tee to the final event", () => {
+  test("the final message_delta/usage survive a normal end (no follower-cancel race)", async () => {
+    const s = store();
+    const out = captureTurn(s, context("drain"), response(), undefined);
+    await collect(out);
+
+    const metas = await waitForTurns(s, "drain");
+    expect(metas[0]?.bodyState).toBe("full");
+    // The fixture's terminal message_delta carries stop_reason + output_tokens.
+    // Under the old follower-cancel race these would be lost while bodyState
+    // still claimed "full".
+    expect(metas[0]?.stopReason).toBe("end_turn");
+    expect(metas[0]?.outputTokens).toBe(7);
+    await s.close();
+  });
+
+  test("a healthy long stream is not truncated by the idle timeout", async () => {
+    // The idle timeout must cap SILENCE, not total wall clock: a stream that
+    // keeps delivering data for longer than captureTimeoutMs must stay "full".
+    const s = store({ captureTimeoutMs: 120 });
+    const enc = new TextEncoder();
+    let i = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        if (i >= 15) {
+          controller.enqueue(
+            enc.encode(
+              sse("message_delta", {
+                delta: { stop_reason: "end_turn" },
+                usage: { output_tokens: 1 },
+              }),
+            ),
+          );
+          controller.close();
+          return;
+        }
+        controller.enqueue(
+          enc.encode(
+            sse("content_block_delta", {
+              index: 0,
+              delta: { type: "text_delta", text: `x${i}` },
+            }),
+          ),
+        );
+        i++;
+        // 10ms between chunks over ~150ms total: continuous data well inside
+        // the 120ms idle window, but longer than the OLD fixed wall-clock cap.
+        await new Promise((r) => setTimeout(r, 10));
+      },
+    });
+    const out = captureTurn(
+      s,
+      context("long"),
+      new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+      undefined,
+    );
+    await collect(out);
+
+    const metas = await waitForTurns(s, "long");
+    expect(metas[0]?.bodyState).toBe("full");
+    expect(metas[0]?.stopReason).toBe("end_turn");
+    await s.close();
+  });
+});
+
+describe("planContentCapture keeps a block that fits the cap byte-for-byte", () => {
+  test("the FIRST block is kept at exactly the cap (off-by-one fix)", () => {
+    const first = { type: "text", text: "first" };
+    const second = { type: "text", text: "second block that cannot fit" };
+    const firstBytes = Buffer.byteLength(JSON.stringify(first), "utf8");
+    // Cap == exactly "[" + first + "]": the first block fits, the second cannot.
+    const cap = firstBytes + 2;
+    const plan = planContentCapture([first, second], cap);
+    expect(plan.truncated).toBe(true);
+    expect(plan.stored).toEqual([first]);
+    expect(plan.bytes).toBe(cap);
+  });
+});
+
+describe("the raw-buffer cap is measured in UTF-8 bytes", () => {
+  test("multi-byte content trips the byte cap even when its UTF-16 length does not", () => {
+    // 30 emoji = 60 UTF-16 code units but 120 UTF-8 bytes; with the "data: "
+    // prefix the buffer stays under a 100-CODE-UNIT threshold while exceeding a
+    // 100-BYTE threshold. The cap must be byte-based.
+    const acc = new AnthropicStreamAccumulator(new CaptureBudget(100, DEFAULT_BUDGET));
+    acc.push(`data: ${"😀".repeat(30)}`);
+    expect(acc.bodyState).toBe("truncated");
+    acc.dispose();
+  });
+});
