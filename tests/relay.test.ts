@@ -9,6 +9,7 @@ import { BadRequestError, PayloadTooLargeError, UpstreamError } from "../src/err
 import type { IRResponse } from "../src/ir/types.ts";
 import {
   assertInboundLimits,
+  assertMessageContentIterable,
   assertUpstreamOk,
   coerceToolInput,
   estimateTokensFromChars,
@@ -17,11 +18,13 @@ import {
   isCustomTool,
   MAX_JSON_DEPTH,
   MAX_TOOL_RESULT_CHARS,
+  MAX_UPSTREAM_BODY_BYTES,
   normalizeImageSource,
   PASSTHROUGH_RELAY_HEADERS,
   parseJsonObject,
   parseUpstreamJson,
   readBodyWithLimit,
+  readUpstreamText,
   relayHeadersFrom,
   sanitizeToolCallId,
   toolResultContentToString,
@@ -76,16 +79,45 @@ describe("assertUpstreamOk", () => {
     }
   });
 
-  test("requireBody: throws when the body is null even on a 2xx", async () => {
+  test("requireBody: throws a 502 (not a 200 error envelope) when the body is null", async () => {
     // A 204 has a null body.
     const res = new Response(null, { status: 204 });
-    await expect(assertUpstreamOk(res, route, { requireBody: true })).rejects.toBeInstanceOf(
-      UpstreamError,
-    );
+    try {
+      await assertUpstreamOk(res, route, { requireBody: true });
+      throw new Error("should have thrown");
+    } catch (err) {
+      expect(err).toBeInstanceOf(UpstreamError);
+      const ue = err as UpstreamError;
+      expect(ue.status).toBe(502);
+      expect(ue.message).toBe("Upstream returned an empty response body");
+    }
     // Without requireBody, a null-body 2xx is fine.
     await expect(
       assertUpstreamOk(new Response(null, { status: 204 }), route),
     ).resolves.toBeUndefined();
+  });
+
+  test("truncates a large upstream error body (bounded read, not unbounded buffering)", async () => {
+    const big = "y".repeat(MAX_UPSTREAM_BODY_BYTES + 64);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(big));
+        c.close();
+      },
+    });
+    const res = new Response(stream, { status: 500 });
+    let thrown: unknown;
+    try {
+      await assertUpstreamOk(res, route);
+      throw new Error("should have thrown");
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(UpstreamError);
+    const ue = thrown as UpstreamError;
+    expect(ue.status).toBe(500);
+    expect(ue.upstreamBody ?? "").toContain("upstream body truncated");
+    expect((ue.upstreamBody ?? "").length).toBeLessThan(big.length);
   });
 });
 
@@ -105,6 +137,37 @@ describe("parseUpstreamJson", () => {
   test("throws a 502 UpstreamError on a non-object JSON body", async () => {
     const res = new Response("[1,2,3]", { status: 200 });
     await expect(parseUpstreamJson(res, route)).rejects.toMatchObject({ status: 502 });
+  });
+
+  test("throws a 502 UpstreamError when the upstream JSON nests deeper than the limit", async () => {
+    // A Response body is single-use, so build a fresh one per assertion.
+    const deepResponse = () => {
+      let deep = "true";
+      for (let i = 0; i < MAX_JSON_DEPTH + 2; i++) deep = `{"a":${deep}}`;
+      return new Response(deep, { status: 200 });
+    };
+    await expect(parseUpstreamJson(deepResponse(), route)).rejects.toMatchObject({ status: 502 });
+    await expect(parseUpstreamJson(deepResponse(), route)).rejects.toThrow(/nests deeper than/);
+  });
+
+  test("throws a 502 UpstreamError when the upstream body exceeds the size cap", async () => {
+    // A Response body is single-use, so build a fresh one per assertion.
+    const oversizedResponse = () => {
+      const chunk = new Uint8Array(64 * 1024).fill(32); // spaces — invalid JSON, cap fires first
+      const stream = new ReadableStream<Uint8Array>({
+        start(c) {
+          for (let i = 0; i < 20; i++) c.enqueue(chunk); // 20 * 64 KiB = 1.25 MiB
+          c.close();
+        },
+      });
+      return new Response(stream, { status: 200 });
+    };
+    await expect(parseUpstreamJson(oversizedResponse(), route)).rejects.toMatchObject({
+      status: 502,
+    });
+    await expect(parseUpstreamJson(oversizedResponse(), route)).rejects.toThrow(
+      /exceeds the .*-byte limit/,
+    );
   });
 });
 
@@ -276,6 +339,19 @@ describe("irToAnthropicResponse", () => {
     expect(out.content).toEqual([{ type: "thinking", thinking: "unsigned reasoning" }]);
     const block = (out.content as Record<string, unknown>[])[0];
     expect(block && "signature" in block).toBe(false);
+  });
+
+  test("assertNever default throws on an unknown IR block type (defensive)", () => {
+    // The switch is exhaustive over IRContentBlock, so the default arm is
+    // unreachable through the type system — exercise it directly so it stays a
+    // loud failure rather than a silent fall-through if the union ever drifts.
+    const ir = {
+      role: "assistant",
+      content: [{ type: "wat" }],
+      stopReason: "end_turn",
+      usage: { inputTokens: 1, outputTokens: 1 },
+    } as unknown as IRResponse;
+    expect(() => irToAnthropicResponse(ir, "m")).toThrow(/Unexpected value did not match any case/);
   });
 });
 
@@ -568,6 +644,70 @@ describe("readBodyWithLimit (SEC-1)", () => {
       text: async () => "unused",
     };
     await expect(readBodyWithLimit(req, 4096)).rejects.toThrow(PayloadTooLargeError);
+  });
+});
+
+describe("readUpstreamText (SEC-3 bounded upstream read)", () => {
+  test("returns the body unchanged when under the limit", async () => {
+    const res = new Response('{"ok":true}', { status: 200 });
+    expect(await readUpstreamText(res, 1024)).toEqual({ text: '{"ok":true}', truncated: false });
+  });
+
+  test("truncates an oversized body with a marker and sets truncated", async () => {
+    const big = "x".repeat(2048);
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(new TextEncoder().encode(big));
+        c.close();
+      },
+    });
+    const { text, truncated } = await readUpstreamText(new Response(stream, { status: 200 }), 1024);
+    expect(truncated).toBe(true);
+    expect(text).toContain("upstream body truncated");
+    expect(text.startsWith("x".repeat(1024))).toBe(true);
+    expect(text.length).toBeLessThan(big.length + 80);
+  });
+
+  test("a null body reads as empty text without truncation", async () => {
+    expect(await readUpstreamText(new Response(null, { status: 204 }), 1024)).toEqual({
+      text: "",
+      truncated: false,
+    });
+  });
+
+  test("survives a stream read error and a releaseLock throw", async () => {
+    // Both are defensive arms: a broken upstream stream must relay what was
+    // already read (never throw), and an already-released reader lock must be
+    // ignored on the way out.
+    const upstream = {
+      body: {
+        getReader: () => ({
+          read: async () => {
+            throw new Error("stream broke mid-body");
+          },
+          releaseLock: () => {
+            throw new Error("already released");
+          },
+        }),
+      },
+      text: async () => "unused",
+    } as unknown as { body?: ReadableStream<Uint8Array> | null; text(): Promise<string> };
+    expect(await readUpstreamText(upstream, 1024)).toEqual({ text: "", truncated: false });
+  });
+});
+
+describe("assertMessageContentIterable (SEC-6)", () => {
+  test("accepts a string and an array of blocks", () => {
+    expect(() => assertMessageContentIterable("hi")).not.toThrow();
+    expect(() => assertMessageContentIterable([{ type: "text", text: "x" }])).not.toThrow();
+    expect(() => assertMessageContentIterable([])).not.toThrow();
+  });
+
+  test("rejects non-string, non-array content as a 400 (never a TypeError 500)", () => {
+    for (const bad of [42, true, null, { type: "text" }]) {
+      expect(() => assertMessageContentIterable(bad)).toThrow(BadRequestError);
+    }
+    expect(() => assertMessageContentIterable(42)).toThrow(/must be a string or an array/);
   });
 });
 

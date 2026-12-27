@@ -140,7 +140,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/paths/converse.ts",
-    lines: "109,110,113",
+    lines: "111,114",
     reason:
       'The type-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "It is unreachable BY CONSTRUCTION — the switch is exhaustive over AnthropicBlock, so " +
@@ -148,7 +148,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/paths/mantle.ts",
-    lines: "439,443",
+    lines: "461,465",
     reason:
       'The content-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "Unreachable BY CONSTRUCTION — validateInboundBlock rejects unknown types with a 400 " +

@@ -17,7 +17,7 @@
  * correlation, and typed stream-error finish_reason classification.
  */
 import type { ZaiWireConfig } from "../config.ts";
-import { assertNever, BadRequestError, UpstreamError } from "../errors.ts";
+import { assertNever, UpstreamError } from "../errors.ts";
 import { buildOpenAIHeaders, postJson } from "../http/upstream.ts";
 import type { IRContentBlock, IRResponse, IRStopReason } from "../ir/types.ts";
 import { logger } from "../logging/logger.ts";
@@ -26,6 +26,7 @@ import type { RouteTarget } from "../router.ts";
 import { openAiStreamToAnthropicSse } from "../stream/openai-sse.ts";
 import { normalizeForIrPaths, normalizeToolSchema, type SchemaDialect } from "./normalize.ts";
 import {
+  assertMessageContentIterable,
   assertUpstreamOk,
   coerceToolInput,
   irToAnthropicResponse,
@@ -233,6 +234,23 @@ export function mapEffortToReasoningEffort(effort: string): "max" | "high" | "lo
 /** Forced-thinking drop notices fire ONCE per model, not per request. */
 const forcedThinkingDropLogged = new Set<string>();
 
+/**
+ * Upper bound on the one-per-model notice set (SEC-3): a long-lived process
+ * routing to unboundedly many model ids must not grow this set without bound.
+ * Insertion order == oldest-first, so evict the oldest entry once full.
+ */
+const FORCED_THINKING_DROP_LOG_MAX = 256;
+
+function noteForcedThinkingDrop(model: string): void {
+  if (forcedThinkingDropLogged.has(model)) return;
+  if (forcedThinkingDropLogged.size >= FORCED_THINKING_DROP_LOG_MAX) {
+    const oldest = forcedThinkingDropLogged.keys().next().value;
+    if (oldest !== undefined) forcedThinkingDropLogged.delete(oldest);
+  }
+  forcedThinkingDropLogged.add(model);
+  logger.warn("zai_forced_thinking_disable_dropped", { model });
+}
+
 /* ------------------------------------------------------------------ *
  * z.ai stream-error finish_reasons
  * ------------------------------------------------------------------ */
@@ -357,6 +375,10 @@ function anthropicMessageToOpenAI(
   msg: AnthropicMessage,
   opts?: MessageTranslateOptions,
 ): OpenAIMessage[] {
+  // Defensive: non-iterable content (a number/object/null) would make the
+  // `for..of` below throw a TypeError 500. The normalizer passes unknown shapes
+  // through, so reject them as a client error (400) here.
+  assertMessageContentIterable(msg.content);
   if (typeof msg.content === "string") {
     return [{ role: msg.role, content: msg.content }];
   }
@@ -505,6 +527,7 @@ function anthropicMessageToOpenAI(
 
 function anthropicToolChoiceToOpenAI(
   tc: AnthropicToolChoice | undefined,
+  toolNames?: ReadonlySet<string>,
 ): OpenAIRequestBody["tool_choice"] | undefined {
   if (!tc) return undefined;
   switch (tc.type) {
@@ -515,6 +538,13 @@ function anthropicToolChoiceToOpenAI(
     case "none":
       return "none";
     case "tool":
+      // A `{type:"tool", name}` choice naming a server-tool that was filtered
+      // out (no input_schema -> dropped by the normalizer) must not be
+      // forwarded: the upstream would reject an unknown tool name with a 400.
+      if (toolNames !== undefined && !toolNames.has(tc.name)) {
+        logger.debug("dropped tool_choice naming a filtered server-tool", { name: tc.name });
+        return undefined;
+      }
       return { type: "function", function: { name: tc.name } };
   }
 }
@@ -561,7 +591,8 @@ export function anthropicToOpenAIRequest(
         parameters: normalizeToolSchema(t.input_schema, dialect),
       },
     }));
-    const tc = anthropicToolChoiceToOpenAI(req.tool_choice);
+    const toolNames = new Set(normalized.tools.map((t) => t.name));
+    const tc = anthropicToolChoiceToOpenAI(req.tool_choice, toolNames);
     if (tc !== undefined) body.tool_choice = tc;
   }
   // z.ai openai-wire thinking/effort controls — gated on the zaiWire config:
@@ -574,10 +605,7 @@ export function anthropicToOpenAIRequest(
       if (isZaiForcedThinkingModel(model, cfg)) {
         // FORCED-thinking families (config forcedThinkingModels): z.ai cannot
         // disable it — drop the request field and say so once per model.
-        if (!forcedThinkingDropLogged.has(model)) {
-          forcedThinkingDropLogged.add(model);
-          logger.warn("zai_forced_thinking_disable_dropped", { model });
-        }
+        noteForcedThinkingDrop(model);
       } else {
         body.thinking = { type: "disabled" };
         forwardedDisabled = true;
@@ -666,15 +694,26 @@ export function openAIResponseToIr(res: OpenAIResponse): IRResponse {
   if (typeof message?.refusal === "string" && message.refusal.length > 0) {
     blocks.push({ type: "text", text: message.refusal });
   }
-  for (const call of message?.tool_calls ?? []) {
-    // G10/SEC-10: tool_use.input MUST be a JSON object for the Anthropic client.
-    // Truncated or malformed arguments degrade to {} (never a raw string or a
-    // non-object), so a downstream consumer never has to defend against it.
+  for (const rawCall of (message?.tool_calls ?? []) as unknown[]) {
+    // G10/SEC-10: an upstream tool_call entry is untrusted — a missing/null
+    // `function` or a non-string name/arguments must be SKIPPED, never let
+    // `call.function.name` throw a TypeError 500.
+    if (typeof rawCall !== "object" || rawCall === null) continue;
+    const call = rawCall as { id?: unknown; function?: unknown };
+    const fn = call.function;
+    if (typeof fn !== "object" || fn === null) continue;
+    const name = (fn as { name?: unknown }).name;
+    const args = (fn as { arguments?: unknown }).arguments;
+    if (typeof name !== "string" || name.length === 0) continue;
+    if (typeof args !== "string") continue;
+    // tool_use.input MUST be a JSON object for the Anthropic client. Truncated
+    // or malformed arguments degrade to {} (never a raw string or a non-object),
+    // so a downstream consumer never has to defend against it.
     blocks.push({
       type: "tool_use",
-      id: call.id,
-      name: call.function.name,
-      input: coerceToolInput(call.function.arguments),
+      id: typeof call.id === "string" ? sanitizeToolCallId(call.id) : sanitizeToolCallId(""),
+      name,
+      input: coerceToolInput(args),
     });
   }
 
@@ -721,14 +760,6 @@ export async function handleMantleMessages(
     route.strictTools ? "openai-strict" : "openai",
     zaiWire !== undefined ? { zaiWire, requestId: callerRequestId } : undefined,
   );
-  if (zaiWire !== undefined && typeof parsed.max_tokens !== "number") {
-    // z.ai defaults a missing max_tokens to a very large output budget
-    // (research: 65,536 tokens) — a quota bomb on an unbounded generation.
-    // The Anthropic wire REQUIRES max_tokens, so this is a spec-correct 400.
-    throw new BadRequestError(
-      "max_tokens is required on this route (a missing field would default to a very large upstream output budget)",
-    );
-  }
   const headers = buildOpenAIHeaders(bearer);
   // PC2: a message body is NEVER replayed on a status code (streaming or not) —
   // a 5xx after the model generated would be a second billed generation. 429s

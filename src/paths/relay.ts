@@ -67,6 +67,19 @@ export function validateInboundBlock(block: unknown, label = "content block"): s
 }
 
 /**
+ * Defensive inbound content-shape check for the IR translators (SEC-6). A
+ * message `content` is either a string or an ARRAY of blocks; a number, object,
+ * boolean, or null would make the translators' `for (const block of content)`
+ * throw a TypeError (500). The normalizer passes unknown shapes through for the
+ * translators to decide, so reject them here as a client error instead.
+ */
+export function assertMessageContentIterable(content: unknown, label = "message content"): void {
+  if (typeof content !== "string" && !Array.isArray(content)) {
+    throw new BadRequestError(`${label} must be a string or an array of content blocks`);
+  }
+}
+
+/**
  * Default inbound body-size limit (bytes). Large enough for very long coding
  * prompts + tool schemas + inlined images, small enough to bound memory/GC on
  * the single Bun process. Overridable via `readBodyWithLimit(req, max)`.
@@ -247,12 +260,22 @@ const POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
  * which measured 2.5–2.8× a plain parse on every request, and the request body
  * is re-sent in full on every turn.
  */
-function assertJsonDepth(value: unknown, label: string, depth = 0): void {
-  if (depth > MAX_JSON_DEPTH) {
-    throw new BadRequestError(`${label} nests deeper than the ${MAX_JSON_DEPTH}-level limit`);
-  }
+/**
+ * Walk a parsed value ONCE, enforcing the depth cap (SEC-3) and stripping
+ * prototype-pollution keys (SEC-2) in the SAME traversal. `onTooDeep` lets the
+ * two call sites throw the right error class: a 400 for an inbound request, a
+ * 502 for an upstream response (a malformed upstream is a bad-gateway relay
+ * failure, not a client mistake).
+ */
+function walkJsonDepth(
+  value: unknown,
+  label: string,
+  depth: number,
+  onTooDeep: (label: string) => never,
+): void {
+  if (depth > MAX_JSON_DEPTH) onTooDeep(label);
   if (Array.isArray(value)) {
-    for (const item of value) assertJsonDepth(item, label, depth + 1);
+    for (const item of value) walkJsonDepth(item, label, depth + 1, onTooDeep);
   } else if (value !== null && typeof value === "object") {
     const obj = value as Record<string, unknown>;
     for (const key of Object.keys(obj)) {
@@ -260,9 +283,26 @@ function assertJsonDepth(value: unknown, label: string, depth = 0): void {
         delete obj[key];
         continue;
       }
-      assertJsonDepth(obj[key], label, depth + 1);
+      walkJsonDepth(obj[key], label, depth + 1, onTooDeep);
     }
   }
+}
+
+function assertJsonDepth(value: unknown, label: string): void {
+  walkJsonDepth(value, label, 0, (l) => {
+    throw new BadRequestError(`${l} nests deeper than the ${MAX_JSON_DEPTH}-level limit`);
+  });
+}
+
+/** Depth cap for an upstream response body (throws 502, not 400). */
+function assertUpstreamJsonDepth(value: unknown, route: RouteTarget): void {
+  walkJsonDepth(value, "Upstream response body", 0, () => {
+    throw new UpstreamError(
+      502,
+      `Upstream response nests deeper than the ${MAX_JSON_DEPTH}-level limit`,
+      { context: { route: route.path, model: route.invocationId } },
+    );
+  });
 }
 
 export function parseJsonObject(raw: string, label = "Request body"): JsonObject {
@@ -457,6 +497,84 @@ export function classifyUpstreamError(status: number, body: string): string | un
 }
 
 /**
+ * Maximum bytes of an UPSTREAM response body we buffer when relaying an error
+ * or parsing a JSON body (SEC-3). Legitimate non-streaming Converse/OpenAI
+ * responses are far smaller (a single assistant turn); a multi-megabyte body is
+ * a misbehaving upstream or a malicious payload. ~1 MiB keeps error relay and
+ * JSON parsing bounded while preserving a useful first slice.
+ */
+export const MAX_UPSTREAM_BODY_BYTES = 1024 * 1024; // 1 MiB
+
+/**
+ * Read an upstream response body with an enforced maximum size, TRUNCATING
+ * rather than throwing (unlike the inbound {@link readBodyWithLimit}, which
+ * rejects with 413): a relayed upstream error must stay informative, so we keep
+ * the first {@link MAX_UPSTREAM_BODY_BYTES} bytes and append an explicit
+ * truncation marker. Callers that need to distinguish (e.g. a JSON parser that
+ * cannot parse a cut-off document) read the `truncated` flag.
+ */
+export async function readUpstreamText(
+  upstream: { body?: ReadableStream<Uint8Array> | null; text(): Promise<string> },
+  maxBytes: number = MAX_UPSTREAM_BODY_BYTES,
+): Promise<{ text: string; truncated: boolean }> {
+  const body = upstream.body;
+  if (!body || typeof (body as ReadableStream).getReader !== "function") {
+    // No stream available (a null body or an already-buffered synthetic
+    // Response): text() is already buffered, so just read it (best-effort).
+    return { text: await upstream.text().catch(() => ""), truncated: false };
+  }
+  const reader = (body as ReadableStream<Uint8Array>).getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  let truncated = false;
+  try {
+    for (;;) {
+      let done = false;
+      let value: Uint8Array | undefined;
+      try {
+        ({ done, value } = await reader.read());
+      } catch {
+        break; // stream errored mid-body — relay what we have
+      }
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - total;
+      if (remaining <= 0) {
+        truncated = true;
+        continue; // keep draining so the connection can be released
+      }
+      if (value.byteLength > remaining) {
+        chunks.push(value.subarray(0, remaining));
+        total += remaining;
+        truncated = true;
+        continue;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // already released
+    }
+  }
+  const buf = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    buf.set(c, off);
+    off += c.byteLength;
+  }
+  const text = new TextDecoder().decode(buf);
+  return {
+    text: truncated
+      ? `${text}\n…[upstream body truncated: exceeds the ${maxBytes}-byte limit]`
+      : text,
+    truncated,
+  };
+}
+
+/**
  * Assert an upstream response is OK (and optionally has a body). On failure,
  * read the upstream body (best-effort) and throw a typed UpstreamError carrying
  * the route/model context for logs. Consolidates the 6 identical
@@ -471,13 +589,21 @@ export async function assertUpstreamOk(
 ): Promise<void> {
   const bodyMissing = options?.requireBody === true && !upstream.body;
   if (upstream.ok && !bodyMissing) return;
-  const errText = await upstream.text().catch(() => "");
-  const upstreamErrorClass = classifyUpstreamError(upstream.status, errText);
-  throw new UpstreamError(upstream.status, `Upstream ${upstream.status}`, {
-    upstreamBody: errText,
-    context: { route: route.path, model: route.invocationId },
-    ...(upstreamErrorClass !== undefined ? { upstreamErrorClass } : {}),
-  });
+  // A 2xx with a missing required body is NOT a success: throwing with the
+  // upstream's 200 status would render an error envelope over HTTP 200. Fail as
+  // a 502 Bad Gateway instead so the client sees a genuine upstream failure.
+  const status = bodyMissing ? 502 : upstream.status;
+  const { text } = await readUpstreamText(upstream, MAX_UPSTREAM_BODY_BYTES);
+  const upstreamErrorClass = classifyUpstreamError(status, text);
+  throw new UpstreamError(
+    status,
+    bodyMissing ? "Upstream returned an empty response body" : `Upstream ${status}`,
+    {
+      upstreamBody: text,
+      context: { route: route.path, model: route.invocationId },
+      ...(upstreamErrorClass !== undefined ? { upstreamErrorClass } : {}),
+    },
+  );
 }
 
 /**
@@ -487,9 +613,17 @@ export async function assertUpstreamOk(
  * silent field-access corruption. Call only after `assertUpstreamOk`.
  */
 export async function parseUpstreamJson<T>(upstream: Response, route: RouteTarget): Promise<T> {
+  const { text, truncated } = await readUpstreamText(upstream, MAX_UPSTREAM_BODY_BYTES);
+  if (truncated) {
+    throw new UpstreamError(
+      502,
+      `Upstream response body exceeds the ${MAX_UPSTREAM_BODY_BYTES}-byte limit`,
+      { context: { route: route.path, model: route.invocationId } },
+    );
+  }
   let parsed: unknown;
   try {
-    parsed = parseJsonSafe(await upstream.text());
+    parsed = parseJsonSafe(text);
   } catch (err) {
     throw new UpstreamError(502, "Upstream returned a non-JSON response", {
       context: { route: route.path, model: route.invocationId },
@@ -501,6 +635,7 @@ export async function parseUpstreamJson<T>(upstream: Response, route: RouteTarge
       context: { route: route.path, model: route.invocationId },
     });
   }
+  assertUpstreamJsonDepth(parsed, route);
   return parsed as T;
 }
 

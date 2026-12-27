@@ -27,6 +27,7 @@ import type { RouteTarget } from "../router.ts";
 import { converseStreamToAnthropicSse } from "../stream/converse-events.ts";
 import { normalizeForIrPaths, normalizeToolSchema } from "./normalize.ts";
 import {
+  assertMessageContentIterable,
   assertUpstreamOk,
   irToAnthropicResponse,
   type JsonObject,
@@ -125,6 +126,10 @@ function isEmptyBlock(block: IRContentBlock): boolean {
 }
 
 function anthropicMessageToIr(msg: AnthropicMessage): IRMessage {
+  // Defensive: non-iterable content (a number/object/null) would make the
+  // `for..of` below throw a TypeError 500. The normalizer passes unknown shapes
+  // through, so reject them as a client error (400) here.
+  assertMessageContentIterable(msg.content);
   if (typeof msg.content === "string") {
     return { role: msg.role, content: [{ type: "text", text: msg.content }] };
   }
@@ -149,9 +154,21 @@ function anthropicMessageToIr(msg: AnthropicMessage): IRMessage {
   return { role: msg.role, content };
 }
 
-function anthropicToolChoiceToIr(tc: AnthropicToolChoice | undefined): IRToolChoice | undefined {
+function anthropicToolChoiceToIr(
+  tc: AnthropicToolChoice | undefined,
+  toolNames?: ReadonlySet<string>,
+): IRToolChoice | undefined {
   if (!tc) return undefined;
-  if (tc.type === "tool") return { type: "tool", name: tc.name };
+  if (tc.type === "tool") {
+    // A `{type:"tool", name}` choice naming a server-tool that was filtered out
+    // (no input_schema -> dropped by the normalizer) must not be forwarded: the
+    // upstream would reject an unknown tool name with a 400.
+    if (toolNames !== undefined && !toolNames.has(tc.name)) {
+      logger.debug("dropped tool_choice naming a filtered server-tool", { name: tc.name });
+      return undefined;
+    }
+    return { type: "tool", name: tc.name };
+  }
   return { type: tc.type };
 }
 
@@ -231,7 +248,10 @@ function irToolChoiceToConverse(tc: IRToolChoice): Record<string, unknown> | und
     case "tool":
       return { tool: { name: tc.name } };
     case "none":
-      // Converse has no explicit "none"; omit toolChoice to let the model decide.
+      // Converse has no explicit "none"; omitting toolChoice lets the model
+      // decide (auto). Log the fidelity loss (debug) so the degradation is
+      // visible rather than silently treating "none" as "auto".
+      logger.debug("converse tool_choice none degrades to auto (no Converse equivalent)");
       return undefined;
   }
 }
@@ -290,7 +310,8 @@ export function anthropicToConverseRequest(req: AnthropicRequest): ConverseReque
         inputSchema: { json: normalizeToolSchema(t.input_schema, "converse") },
       },
     }));
-    const toolChoiceIr = anthropicToolChoiceToIr(req.tool_choice);
+    const toolNames = new Set(normalized.tools.map((t) => t.name));
+    const toolChoiceIr = anthropicToolChoiceToIr(req.tool_choice, toolNames);
     const toolChoice = toolChoiceIr ? irToolChoiceToConverse(toolChoiceIr) : undefined;
     body.toolConfig = { tools, ...(toolChoice ? { toolChoice } : {}) };
   }
@@ -348,7 +369,13 @@ export function converseResponseToIr(
   requestStopSequences?: readonly string[],
 ): IRResponse {
   const blocks: IRContentBlock[] = [];
-  for (const b of res.output?.message?.content ?? []) {
+  for (const raw of (res.output?.message?.content ?? []) as unknown[]) {
+    // SEC-7: a malformed Converse content block (null / a primitive) must be
+    // skipped — `"text" in null` would otherwise throw a TypeError 500. The
+    // response shape is upstream-controlled, so a bad block is a relay decision
+    // (skip), not a proxy crash.
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const b = raw as ConverseResponseBlock;
     if ("text" in b) {
       blocks.push({ type: "text", text: b.text });
     } else if ("reasoningContent" in b) {
@@ -357,7 +384,10 @@ export function converseResponseToIr(
       // signature so it round-trips to the Anthropic client verbatim (the
       // signature is what lets the client resubmit the thinking block on a
       // follow-up turn). An empty/absent reasoning text is skipped.
-      const rt = b.reasoningContent.reasoningText;
+      const rc = b.reasoningContent as {
+        reasoningText?: { text?: string; signature?: string };
+      } | null;
+      const rt = rc && typeof rc === "object" ? rc.reasoningText : undefined;
       const text = rt?.text ?? "";
       if (text.length > 0) {
         blocks.push({
@@ -367,11 +397,13 @@ export function converseResponseToIr(
         });
       }
     } else if ("toolUse" in b) {
+      const tu = b.toolUse as { toolUseId: string; name: string; input: unknown } | null;
+      if (typeof tu !== "object" || tu === null) continue;
       blocks.push({
         type: "tool_use",
-        id: b.toolUse.toolUseId,
-        name: b.toolUse.name,
-        input: b.toolUse.input,
+        id: tu.toolUseId,
+        name: tu.name,
+        input: tu.input,
       });
     }
   }
