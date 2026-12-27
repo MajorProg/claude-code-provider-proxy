@@ -21,7 +21,9 @@
  *   doctor           diagnose environment (deps, BIND_IP, config)
  *   help             show usage
  *
- * Flags: --local | --docker | --rotate (regenerate the proxy auth token).
+ * Flags: --local | --docker | --rotate (regenerate the proxy auth token) |
+ *        --base-url <url> (Claude Code base URL for setup/config-claude;
+ *        precedence: flag > .env CLAUDE_BASE_URL > http://127.0.0.1:<PORT>).
  */
 import {
   closeSync,
@@ -81,6 +83,12 @@ interface Args {
   rotate: boolean;
   /** Optional second positional (e.g. a sound file for `ping`). */
   arg: string | undefined;
+  /**
+   * Raw `--base-url` value for setup/config-claude (unvalidated here;
+   * {@link resolveClaudeBaseUrl} validates it). `undefined` when the flag was
+   * not given; `""` when given without a value (so resolution dies clearly).
+   */
+  baseUrl: string | undefined;
 }
 
 /**
@@ -189,15 +197,26 @@ export function parseArgs(argv: string[]): Args {
   let command = "help";
   let mode: Mode | undefined;
   let rotate = false;
+  let baseUrl: string | undefined;
   const positionals: string[] = [];
-  for (const a of argv) {
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i] as string;
     if (a === "--local") mode = "local";
     else if (a === "--docker") mode = "docker";
     else if (a === "--rotate") rotate = true;
+    else if (a === "--base-url") {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        baseUrl = next;
+        i++;
+      } else {
+        baseUrl = "";
+      }
+    } else if (a.startsWith("--base-url=")) baseUrl = a.slice("--base-url=".length);
     else if (!a.startsWith("-")) positionals.push(a);
   }
   if (positionals[0]) command = positionals[0];
-  return { command, mode, rotate, arg: positionals[1] };
+  return { command, mode, rotate, arg: positionals[1], baseUrl };
 }
 
 /** Resolve the run mode: explicit flag wins, else Docker if available. */
@@ -217,6 +236,55 @@ function compose(root: string, args: string[], io: CliEnv = realCliEnv): number 
 
 export function portValue(envPath: string): string {
   return getEnvValue(envPath, "PORT") || DEFAULT_PORT;
+}
+
+/**
+ * Validate + normalize a Claude Code base URL (pure): trims whitespace, requires
+ * a parseable `http://`/`https://` URL with a host, and strips trailing `/`
+ * (keeps the rest exact — the URL parser is only a validator, not a rewriter).
+ * Returns `null` for empty/invalid input.
+ */
+export function normalizeClaudeBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (trimmed === "" || /\s/.test(trimmed)) return null;
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.hostname === "") return null;
+  return trimmed.replace(/\/+$/, "");
+}
+
+/**
+ * Resolve the `ANTHROPIC_BASE_URL` written into Claude Code's settings:
+ * `--base-url` flag > `.env` `CLAUDE_BASE_URL` (non-empty, trimmed) > default
+ * `http://127.0.0.1:<PORT>`. An explicitly supplied but invalid value (flag or
+ * env) is fatal with a clear message — silently falling back to localhost is
+ * exactly the footgun this exists to avoid on remote-proxy machines.
+ */
+export function resolveClaudeBaseUrl(flagBaseUrl: string | undefined, envPath: string): string {
+  if (flagBaseUrl !== undefined) {
+    const normalized = normalizeClaudeBaseUrl(flagBaseUrl);
+    if (normalized === null) {
+      die(
+        `Invalid --base-url ${JSON.stringify(flagBaseUrl)}: expected a valid http:// or https:// URL (e.g. http://192.168.1.90:8787).`,
+      );
+    }
+    return normalized;
+  }
+  const envRaw = getEnvValue(envPath, "CLAUDE_BASE_URL")?.trim();
+  if (envRaw) {
+    const normalized = normalizeClaudeBaseUrl(envRaw);
+    if (normalized === null) {
+      die(
+        `Invalid CLAUDE_BASE_URL in .env: ${JSON.stringify(envRaw)} — expected a valid http:// or https:// URL (e.g. http://192.168.1.90:8787).`,
+      );
+    }
+    return normalized;
+  }
+  return `http://127.0.0.1:${portValue(envPath)}`;
 }
 
 /**
@@ -488,7 +556,13 @@ function localStatus(root: string, envPath: string): void {
 }
 
 // --- Commands -------------------------------------------------------------
-export function cmdSetup(root: string, mode: Mode, rotate: boolean, io: CliEnv = realCliEnv): void {
+export function cmdSetup(
+  root: string,
+  mode: Mode,
+  rotate: boolean,
+  io: CliEnv = realCliEnv,
+  baseUrl?: string,
+): void {
   info(`${bold("[1/4]")} Checking dependencies…`);
   checkBun(io);
   if (mode === "docker") checkDocker(true, io);
@@ -501,10 +575,9 @@ export function cmdSetup(root: string, mode: Mode, rotate: boolean, io: CliEnv =
 
   info(`${bold("[3/4]")} Installing + configuring Claude Code…`);
   ensureClaudeCode(io);
-  const port = portValue(paths.env);
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    claudeSettingsInput(models, `http://127.0.0.1:${port}`, token),
+    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token),
     io.claudeSettingsFile,
   );
 
@@ -596,7 +669,7 @@ export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void
   compose(root, ["logs", "-f", "proxy"], io);
 }
 
-export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv): void {
+export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv, baseUrl?: string): void {
   const paths = bootstrapPaths(root);
   ensureConfigFiles(paths);
   const token = getEnvValue(paths.env, "PROXY_INBOUND_KEY");
@@ -604,10 +677,9 @@ export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv): void {
     die("PROXY_INBOUND_KEY not set in .env. Run setup first (it generates one).");
   }
   ensureClaudeCode(io);
-  const port = portValue(paths.env);
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    claudeSettingsInput(models, `http://127.0.0.1:${port}`, token),
+    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token),
     io.claudeSettingsFile,
   );
 }
@@ -921,7 +993,7 @@ export function usage(): void {
     [
       "claude-code-provider-proxy CLI",
       "",
-      "  bun run cli <command> [--local|--docker] [--rotate]",
+      "  bun run cli <command> [--local|--docker] [--rotate] [--base-url <url>]",
       "",
       "Commands:",
       "  setup            install deps + Claude Code, bootstrap config, gen token",
@@ -938,6 +1010,10 @@ export function usage(): void {
       "",
       "Modes: --docker (default if Docker present) | --local (bare Bun process)",
       "Flags: --rotate  regenerate the shared proxy auth token",
+      "       --base-url <url>  Claude Code base URL for setup/config-claude",
+      "                   (e.g. http://192.168.1.90:8787 for a remote proxy;",
+      "                   overrides CLAUDE_BASE_URL in .env; default",
+      "                   http://127.0.0.1:<PORT>)",
     ].join("\n"),
   );
 }
@@ -963,7 +1039,7 @@ export async function main(
   const mode = resolveMode(args.mode, io);
   switch (args.command) {
     case "setup":
-      cmdSetup(root, mode, args.rotate, io);
+      cmdSetup(root, mode, args.rotate, io, args.baseUrl);
       break;
     case "up":
     case "start":
@@ -984,7 +1060,7 @@ export async function main(
       cmdLogs(root, mode, io);
       break;
     case "config-claude":
-      cmdConfigClaude(root, io);
+      cmdConfigClaude(root, io, args.baseUrl);
       break;
     case "doctor":
       await cmdDoctor(root, mode, io);
