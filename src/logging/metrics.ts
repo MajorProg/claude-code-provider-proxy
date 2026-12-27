@@ -12,14 +12,33 @@
  *     hook via {@link MetricsRegistry.observeRequest}. A captured success is
  *     therefore counted exactly once (the server hook skips it).
  *   - Label sets derive ONLY from observed traffic (provider × served model
- *     × HTTP status), sanitized + length-bounded, so cardinality stays bounded
- *     by the configured models. No prompt content, keys, or session ids ever
- *     become labels.
+ *     × HTTP status), sanitized + length-bounded, AND hard-capped: at most
+ *     {@link MAX_MODEL_LABELS} distinct (provider, model) pairs are admitted
+ *     (the overflow pair is the `other`/`other` bucket), so a client sending
+ *     arbitrary requested model ids on the error path cannot grow the series
+ *     set without bound. No prompt content, keys, or session ids ever become
+ *     labels.
  *   - Latency is exported as global `_sum`/`_count` pairs (no labels) —
- *     per-label histograms would multiply series by every model.
+ *     per-label histograms would multiply series by every model. `_count` only
+ *     counts observations that actually carried a finite, non-negative
+ *     `latencyMs` (unknown latency is skipped, not coerced to 0). Note the
+ *     semantic caveat documented on {@link MetricsObservation.latencyMs}: the
+ *     server's non-captured hook reports time-to-response while captured turns
+ *     report end-to-end latency until a single owner records both.
+ *   - Recording is synchronous and lock-free: JavaScript is single-threaded
+ *     and no method yields, so a turn's counters and label admission are
+ *     atomic with respect to concurrent requests in the same process.
  */
 
 const MAX_LABEL_LENGTH = 128;
+
+/**
+ * Hard ceiling on distinct (provider, model) label pairs per registry. One
+ * slot is reserved for the overflow bucket, so at most `MAX_MODEL_LABELS - 1`
+ * distinct real pairs are tracked; any further pair collapses to
+ * `{provider: "other", model: "other"}` with its counters aggregated there.
+ */
+export const MAX_MODEL_LABELS = 200;
 
 /** Escape a label value per the Prometheus text exposition format. */
 function escapeLabelValue(value: string): string {
@@ -43,10 +62,18 @@ function nonNegative(value: number | undefined): number {
   return value !== undefined && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
+/** Normalize an HTTP status to a 3-digit code, or "0" when not a valid status. */
+function sanitizeStatus(value: number): string {
+  const code = Number.isFinite(value) ? Math.floor(value) : 0;
+  return code >= 100 && code <= 599 ? String(code) : "0";
+}
+
 interface ModelKey {
   readonly provider: string;
   readonly model: string;
 }
+
+const OVERFLOW_LABEL: ModelKey = { provider: "other", model: "other" };
 
 interface TokenCounters {
   input: number;
@@ -67,7 +94,14 @@ export interface MetricsObservation {
   readonly outputTokens?: number | undefined;
   readonly cacheReadTokens?: number | undefined;
   readonly thinkingTokens?: number | undefined;
-  /** End-to-end latency in ms, when known. */
+  /**
+   * Latency in ms, when known. SEMANTIC CAVEAT: captured turns report
+   * end-to-end latency, while the server completion hook (non-captured
+   * completions) reports time-to-response. The two feed the same global
+   * `ccpp_request_latency_ms_*` pair; until a single owner records request +
+   * latency with one definition, scrape consumers should treat the pair as
+   * mixed. Undefined/non-finite/negative values are NOT counted at all.
+   */
   readonly latencyMs?: number | undefined;
   /** Failover attempts beyond the first for this request (0 = primary). */
   readonly failoverAttempts?: number | undefined;
@@ -84,6 +118,8 @@ export class MetricsRegistry {
   readonly #tokens = new Map<string, TokenCounters>();
   readonly #tokenLabels = new Map<string, ModelKey>();
   readonly #failovers = new Map<string, number>();
+  /** Admitted sanitized provider\0model keys (bounds cardinality). */
+  readonly #labelKeys = new Set<string>();
   #latencySum = 0;
   #latencyCount = 0;
 
@@ -94,8 +130,23 @@ export class MetricsRegistry {
     this.#tokens.clear();
     this.#tokenLabels.clear();
     this.#failovers.clear();
+    this.#labelKeys.clear();
     this.#latencySum = 0;
     this.#latencyCount = 0;
+  }
+
+  /**
+   * Admit a sanitized (provider, model) pair into the bounded label set, or
+   * collapse it to the shared overflow bucket once the cap is reached. Keeping
+   * the admission decision here (and reusing the returned pair for every
+   * family) ensures request/token/failover series for the same model agree.
+   */
+  #admitLabel(provider: string, model: string): ModelKey {
+    const key = `${provider}\u0000${model}`;
+    if (this.#labelKeys.has(key)) return { provider, model };
+    if (this.#labelKeys.size >= MAX_MODEL_LABELS - 1) return OVERFLOW_LABEL;
+    this.#labelKeys.add(key);
+    return { provider, model };
   }
 
   /**
@@ -103,15 +154,20 @@ export class MetricsRegistry {
    * latency sum/count, and failover attempts beyond the first.
    */
   observeRequest(obs: MetricsObservation): void {
-    const provider = sanitizeLabel(obs.provider);
-    const model = sanitizeLabel(obs.model);
-    const status = String(Math.floor(obs.status) || 0);
+    const { provider, model } = this.#admitLabel(
+      sanitizeLabel(obs.provider),
+      sanitizeLabel(obs.model),
+    );
+    const status = sanitizeStatus(obs.status);
     const key = `${provider}\u0000${model}\u0000${status}`;
     this.#requests.set(key, (this.#requests.get(key) ?? 0) + 1);
     if (!this.#requestLabels.has(key)) this.#requestLabels.set(key, { provider, model, status });
-    const latency = nonNegative(obs.latencyMs);
-    this.#latencySum += latency;
-    this.#latencyCount += 1;
+    // Only a real latency observation moves the sum/count; an absent/NaN/negative
+    // latency must not fabricate a 0ms observation.
+    if (obs.latencyMs !== undefined && Number.isFinite(obs.latencyMs) && obs.latencyMs >= 0) {
+      this.#latencySum += obs.latencyMs;
+      this.#latencyCount += 1;
+    }
     const extra = Math.floor(nonNegative(obs.failoverAttempts));
     if (extra > 0) {
       const fkey = `${provider}\u0000${model}`;
@@ -131,8 +187,10 @@ export class MetricsRegistry {
       "provider" | "model" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "thinkingTokens"
     >,
   ): void {
-    const provider = sanitizeLabel(obs.provider);
-    const model = sanitizeLabel(obs.model);
+    const { provider, model } = this.#admitLabel(
+      sanitizeLabel(obs.provider),
+      sanitizeLabel(obs.model),
+    );
     const key = `${provider}\u0000${model}`;
     let counters = this.#tokens.get(key);
     if (counters === undefined) {
@@ -206,12 +264,12 @@ export class MetricsRegistry {
     }
 
     lines.push(
-      "# HELP ccpp_request_latency_ms_sum End-to-end inference latency in milliseconds (sum over completed requests).",
+      "# HELP ccpp_request_latency_ms_sum Inference latency in milliseconds (captured turns: end-to-end; non-captured completions: time-to-response; sum over observations with known latency).",
     );
     lines.push("# TYPE ccpp_request_latency_ms_sum counter");
     lines.push(`ccpp_request_latency_ms_sum ${this.#latencySum}`);
     lines.push(
-      "# HELP ccpp_request_latency_ms_count End-to-end inference latency observations (completed requests).",
+      "# HELP ccpp_request_latency_ms_count Inference latency observations with known latency.",
     );
     lines.push("# TYPE ccpp_request_latency_ms_count counter");
     lines.push(`ccpp_request_latency_ms_count ${this.#latencyCount}`);
