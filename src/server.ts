@@ -68,6 +68,7 @@ import {
   createHttpDiscoveryClient,
   type RegionTokenProvider,
 } from "./model/catalog.ts";
+import { optimizeContext } from "./paths/context-optimizer.ts";
 import { handleConverseMessages } from "./paths/converse.ts";
 import { handleMantleMessages } from "./paths/mantle.ts";
 import { handlePassthroughCountTokens, handlePassthroughMessages } from "./paths/passthrough.ts";
@@ -391,6 +392,13 @@ async function runInference(
   keyLabel?: string;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
+  // Opt-in threshold-triggered context pruning (tokenOptimization): when the
+  // estimate exceeds the threshold, handlers + every failover attempt below
+  // run on the transformed body; turn capture (in the dispatchers) still
+  // records the ORIGINAL `parsed`. Below the threshold (the default) this is
+  // the same object — prompt-cache prefix untouched. Never applied to
+  // count_tokens (a separate dispatcher that counts the real request).
+  const outboundBody = optimizeContext(parsed, config.tokenOptimization).body;
   // Record what the client ASKED for (may be a virtual tier id); the engine
   // records what actually SERVED — both land on the request-completed line.
   updateRequestContext({ requestedModel: formatCanonicalId(canonicalId) });
@@ -418,14 +426,14 @@ async function runInference(
             target,
             inboundHeaders,
             bearer,
-            parsed,
+            outboundBody,
             authStyle,
             signal,
           );
         case "converse":
-          return handleConverseMessages(target, bearer, parsed, signal);
+          return handleConverseMessages(target, bearer, outboundBody, signal);
         case "mantle":
-          return handleMantleMessages(target, bearer, parsed, signal);
+          return handleMantleMessages(target, bearer, outboundBody, signal);
       }
     },
   });

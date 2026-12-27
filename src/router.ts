@@ -12,6 +12,7 @@ import {
   type CredentialPoolEntry,
   externalProviderOrigin,
   hostForRegion,
+  type OutputConfigEffort,
   type ProxyConfig,
   type RegionKey,
   type ZaiWireConfig,
@@ -59,6 +60,13 @@ export interface RouteTarget {
    * reasoning (see ExternalProviderConfig.mapThinkingDisabledToLow).
    */
   readonly mapThinkingDisabledToLow?: boolean;
+  /**
+   * Path P capability: default `output_config.effort` injected when the client
+   * set neither `output_config.effort` nor `ccpp_reasoning_effort`. Only set
+   * for external anthropic providers with `passthroughOutputConfig: true`
+   * (see ExternalProviderConfig.defaultOutputConfigEffort).
+   */
+  readonly defaultOutputConfigEffort?: OutputConfigEffort;
   /**
    * True for a *third-party* Anthropic-compatible provider (an external
    * `type: "anthropic"` entry such as DeepSeek or z.ai), false/absent for the
@@ -201,6 +209,9 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       externalAnthropic: true,
       ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(provider.passthroughOutputConfig && provider.defaultOutputConfigEffort
+        ? { defaultOutputConfigEffort: provider.defaultOutputConfigEffort }
+        : {}),
       credentials: usable,
     });
   }

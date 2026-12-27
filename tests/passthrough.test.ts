@@ -288,6 +288,120 @@ describe("withModel output_config capability + thinking-disabled mapping", () =>
 });
 
 /**
+ * The proxy extension `ccpp_reasoning_effort`: always stripped outbound; on
+ * `passthroughOutputConfig` targets a valid ladder value maps to
+ * `output_config.effort` (precedence: client `output_config.effort` >
+ * extension > thinking-disabled "low" > provider `defaultOutputConfigEffort`).
+ */
+describe("withModel ccpp_reasoning_effort extension + defaultOutputConfigEffort", () => {
+  const base = { model: "orig", max_tokens: 10, messages: [{ role: "user", content: "hi" }] };
+
+  test("without the flag: extension is stripped and no output_config is added", () => {
+    const body = { ...base, ccpp_reasoning_effort: "high" };
+    const out = withModel(body, "resolved");
+    expect("ccpp_reasoning_effort" in out).toBe(false);
+    expect("output_config" in out).toBe(false);
+    // TC9: caller's body untouched.
+    expect(body.ccpp_reasoning_effort).toBe("high");
+  });
+
+  test("passthroughOutputConfig: a valid extension value maps to output_config.effort", () => {
+    for (const effort of ["low", "medium", "high", "xhigh", "max"] as const) {
+      const out = withModel({ ...base, ccpp_reasoning_effort: effort }, "resolved", {
+        passthroughOutputConfig: true,
+      });
+      expect(out.output_config).toEqual({ effort });
+      expect("ccpp_reasoning_effort" in out).toBe(false);
+    }
+  });
+
+  test("mapping preserves other output_config fields", () => {
+    const out = withModel(
+      { ...base, ccpp_reasoning_effort: "xhigh", output_config: { format: { type: "text" } } },
+      "resolved",
+      { passthroughOutputConfig: true },
+    );
+    expect(out.output_config).toEqual({ effort: "xhigh", format: { type: "text" } });
+  });
+
+  test("a client-chosen output_config.effort wins over the extension", () => {
+    const out = withModel(
+      { ...base, ccpp_reasoning_effort: "low", output_config: { effort: "max" } },
+      "resolved",
+      { passthroughOutputConfig: true },
+    );
+    expect(out.output_config).toEqual({ effort: "max" });
+    expect("ccpp_reasoning_effort" in out).toBe(false);
+  });
+
+  test("an invalid extension value is ignored (never forwarded, no effort injected)", () => {
+    for (const bad of ["ultra", "minimal", "", 3, null]) {
+      const out = withModel({ ...base, ccpp_reasoning_effort: bad }, "resolved", {
+        passthroughOutputConfig: true,
+      });
+      expect("ccpp_reasoning_effort" in out).toBe(false);
+      expect("output_config" in out).toBe(false);
+    }
+  });
+
+  test("defaultOutputConfigEffort applies when neither client nor extension set an effort", () => {
+    const out = withModel({ ...base }, "resolved", {
+      passthroughOutputConfig: true,
+      defaultOutputConfigEffort: "medium",
+    });
+    expect(out.output_config).toEqual({ effort: "medium" });
+  });
+
+  test("precedence: client output_config > extension > provider default", () => {
+    const opts = { passthroughOutputConfig: true, defaultOutputConfigEffort: "low" as const };
+    expect(
+      withModel(
+        { ...base, ccpp_reasoning_effort: "high", output_config: { effort: "max" } },
+        "r",
+        opts,
+      ).output_config,
+    ).toEqual({ effort: "max" });
+    expect(withModel({ ...base, ccpp_reasoning_effort: "high" }, "r", opts).output_config).toEqual({
+      effort: "high",
+    });
+    expect(withModel({ ...base }, "r", opts).output_config).toEqual({ effort: "low" });
+  });
+
+  test("defaultOutputConfigEffort is ignored without passthroughOutputConfig", () => {
+    const out = withModel({ ...base, ccpp_reasoning_effort: "high" }, "resolved", {
+      defaultOutputConfigEffort: "medium",
+    });
+    expect("output_config" in out).toBe(false);
+    expect("ccpp_reasoning_effort" in out).toBe(false);
+  });
+
+  test("mapThinkingDisabledToLow interaction: explicit extension effort beats the low rewrite", () => {
+    const out = withModel(
+      { ...base, thinking: { type: "disabled" }, ccpp_reasoning_effort: "high" },
+      "resolved",
+      { passthroughOutputConfig: true, mapThinkingDisabledToLow: true },
+    );
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "high" });
+  });
+
+  test("mapThinkingDisabledToLow interaction: the low rewrite beats the provider default", () => {
+    const out = withModel({ ...base, thinking: { type: "disabled" } }, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+      defaultOutputConfigEffort: "max",
+    });
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "low" });
+  });
+
+  test("no effort anywhere: no output_config field is synthesized", () => {
+    const out = withModel({ ...base }, "resolved", { passthroughOutputConfig: true });
+    expect("output_config" in out).toBe(false);
+  });
+});
+
+/**
  * Claude Code's inline-tools beta delivers mid-conversation tool changes in a
  * synthetic `role: "system"` message. Third-party Anthropic-compatible providers
  * (DeepSeek, z.ai) accept only part of that shape, so Path P rewrites it when
