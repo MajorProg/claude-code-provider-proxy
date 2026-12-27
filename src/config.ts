@@ -356,6 +356,16 @@ export interface ExternalProviderConfig {
    */
   readonly mapThinkingDisabledToLow?: boolean;
   /**
+   * Opt-in Path P sanitization for Anthropic server-side tools the upstream
+   * implements only partially. For `web_search_*` tools the fields Meta Model
+   * API live-verifiably rejects (`max_uses`, `allowed_domains`,
+   * `blocked_domains` — 400 `web_search field 'max_uses' is not supported`)
+   * are stripped; `web_fetch_*` server tools Meta rejects in every shape are
+   * dropped entirely so the rest of the request can proceed. Defaults false.
+   * Only meaningful for `type: "anthropic"`.
+   */
+  readonly sanitizeUnsupportedServerTools?: boolean;
+  /**
    * Default `output_config.effort` applied on the passthrough path when the
    * client set neither `output_config.effort` nor the inbound
    * `ccpp_reasoning_effort` extension (precedence: client `output_config` >
@@ -1292,6 +1302,11 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     `${where}.mapThinkingDisabledToLow must be a boolean`,
   );
   assert(
+    raw.sanitizeUnsupportedServerTools === undefined ||
+      typeof raw.sanitizeUnsupportedServerTools === "boolean",
+    `${where}.sanitizeUnsupportedServerTools must be a boolean`,
+  );
+  assert(
     raw.defaultOutputConfigEffort === undefined ||
       VALID_OUTPUT_CONFIG_EFFORTS.includes(raw.defaultOutputConfigEffort as OutputConfigEffort),
     `${where}.defaultOutputConfigEffort must be one of ${VALID_OUTPUT_CONFIG_EFFORTS.join(", ")}`,
@@ -1318,6 +1333,9 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(raw.strictTools === true ? { strictTools: true } : {}),
     ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
     ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
+    ...(raw.sanitizeUnsupportedServerTools === true
+      ? { sanitizeUnsupportedServerTools: true }
+      : {}),
     ...(raw.defaultOutputConfigEffort !== undefined
       ? { defaultOutputConfigEffort: raw.defaultOutputConfigEffort as OutputConfigEffort }
       : {}),
@@ -1731,6 +1749,11 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
         `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
       );
     }
+    if (p.type !== "anthropic" && p.sanitizeUnsupportedServerTools === true) {
+      warnings.push(
+        `providers.${key}.sanitizeUnsupportedServerTools is set but ignored on a type "${p.type}" provider (sanitizeUnsupportedServerTools is only read for type "anthropic")`,
+      );
+    }
     if (
       p.defaultOutputConfigEffort !== undefined &&
       !(p.type === "anthropic" && p.passthroughOutputConfig === true)
@@ -2052,6 +2075,7 @@ export function serializeConfig(
       ...(p.strictTools ? { strictTools: true } : {}),
       ...(p.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(p.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(p.sanitizeUnsupportedServerTools ? { sanitizeUnsupportedServerTools: true } : {}),
       ...(p.defaultOutputConfigEffort
         ? { defaultOutputConfigEffort: p.defaultOutputConfigEffort }
         : {}),

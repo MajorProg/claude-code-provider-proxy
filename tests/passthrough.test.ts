@@ -401,6 +401,62 @@ describe("withModel ccpp_reasoning_effort extension + defaultOutputConfigEffort"
   });
 });
 
+describe("withModel sanitizeUnsupportedServerTools (web_search fields + web_fetch drop)", () => {
+  const webSearch = {
+    type: "web_search_20250305",
+    name: "web_search",
+    max_uses: 3,
+    allowed_domains: ["example.com"],
+    blocked_domains: ["bad.example"],
+    user_location: { type: "approximate", city: "Berlin" },
+    citations: { enabled: true },
+  };
+  const customTool = {
+    type: "custom",
+    name: "WebFetch",
+    description: "client tool",
+    input_schema: { type: "object", properties: { url: { type: "string" } } },
+  };
+  const webFetch = { type: "web_fetch_20250910", name: "web_fetch", max_uses: 2 };
+  const body = () => ({
+    model: "orig",
+    max_tokens: 10,
+    messages: [{ role: "user", content: "hi" }],
+    tools: [structuredClone(webSearch), structuredClone(customTool), structuredClone(webFetch)],
+  });
+
+  test("flag ON: strips max_uses/allowed_domains/blocked_domains, keeps the rest, drops web_fetch", () => {
+    const input = body();
+    const out = withModel(input, "resolved", { sanitizeUnsupportedServerTools: true });
+    const tools = out.tools as Record<string, unknown>[];
+    expect(tools).toHaveLength(2);
+    expect(tools[0]).toEqual({
+      type: "web_search_20250305",
+      name: "web_search",
+      user_location: { type: "approximate", city: "Berlin" },
+      citations: { enabled: true },
+    });
+    // Unrelated/client tools byte-unchanged; caller body untouched (TC9).
+    expect(tools[1]).toEqual(customTool);
+    expect((input.tools[0] as Record<string, unknown>).max_uses).toBe(3);
+    expect(input.tools).toHaveLength(3);
+    expect(out.model).toBe("resolved");
+  });
+
+  test("flag OFF (default): every tool forwarded unchanged", () => {
+    const input = body();
+    const out = withModel(input, "resolved");
+    expect(out.tools).toEqual(input.tools);
+  });
+
+  test("flag ON without any server tools: tools forwarded unchanged", () => {
+    const out = withModel({ model: "orig", tools: [customTool] }, "resolved", {
+      sanitizeUnsupportedServerTools: true,
+    });
+    expect(out.tools).toEqual([customTool]);
+  });
+});
+
 /**
  * Claude Code's inline-tools beta delivers mid-conversation tool changes in a
  * synthetic `role: "system"` message. Third-party Anthropic-compatible providers

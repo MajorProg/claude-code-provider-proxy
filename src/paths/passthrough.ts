@@ -72,6 +72,13 @@ export interface RequestSanitizeOptions {
    */
   readonly mapThinkingDisabledToLow?: boolean;
   /**
+   * Strip fields unsupported endpoints reject from server-side `web_search_*`
+   * tools (`max_uses`/`allowed_domains`/`blocked_domains`) and drop
+   * unsupported `web_fetch_*` server tools. See
+   * ExternalProviderConfig.sanitizeUnsupportedServerTools.
+   */
+  readonly sanitizeUnsupportedServerTools?: boolean;
+  /**
    * Default `output_config.effort` (from provider config) applied when the
    * client set neither `output_config.effort` nor a valid
    * `ccpp_reasoning_effort`. Only honored together with
@@ -109,6 +116,46 @@ function stripToolLoadingHints(tool: JsonObject): JsonObject {
     t = { ...t, custom: customRest };
   }
 
+  return t;
+}
+
+/**
+ * Fields of an Anthropic server-side `web_search_*` tool that Meta Model API
+ * live-verifiably rejects (probed 2026-12-27 against api.meta.ai): `max_uses`
+ * fails with 400 `web_search field 'max_uses' is not supported`, and
+ * `allowed_domains` / `blocked_domains` each fail with 400 "`tools[0]` did not
+ * match any supported type". `user_location` and `citations` are accepted and
+ * kept. Stripping only these keeps the (supported) server search usable —
+ * the bare `web_search_20250305` tool returns 200 with server_tool_use.
+ */
+const WEB_SEARCH_UNSUPPORTED_FIELDS = ["max_uses", "allowed_domains", "blocked_domains"] as const;
+
+/**
+ * Sanitize one server-side tool for targets that implement them only
+ * partially (opt-in `sanitizeUnsupportedServerTools`). Returns null to drop
+ * the tool entirely, or the same object when nothing changed.
+ *
+ * - `web_search_*`: strip the fields listed above.
+ * - `web_fetch_*`: Meta rejects every shape probed (`web_fetch_20250910` /
+ *   `_20250305` / `_20250219`, bare / +max_uses / +citations /
+ *   +max_content_tokens — all 400 "`tools[0]` did not match any supported
+ *   type"), so no field stripping can make it work; dropping the tool lets
+ *   the rest of the request proceed instead of failing it wholesale.
+ *   (Claude Code's client-side WebFetch custom tool is unaffected.)
+ * - anything else: untouched.
+ */
+function sanitizeServerTool(tool: JsonObject): JsonObject | null {
+  const type = typeof tool.type === "string" ? tool.type : "";
+  if (type.startsWith("web_fetch_")) return null;
+  if (!type.startsWith("web_search_")) return tool;
+
+  let t = tool;
+  for (const field of WEB_SEARCH_UNSUPPORTED_FIELDS) {
+    if (field in t) {
+      const { [field]: _dropped, ...rest } = t;
+      t = rest;
+    }
+  }
   return t;
 }
 
@@ -198,16 +245,38 @@ function stripUnsupportedFields(
     next = { ...next, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort: resolvedEffort } };
   }
 
-  // Per-tool `defer_loading` (top level and nested under `custom`).
+  // Per-tool `defer_loading` (top level and nested under `custom`), plus the
+  // opt-in server-tool sanitization (unsupported `web_search_*` fields
+  // stripped; unsupported `web_fetch_*` tools dropped — see sanitizeServerTool).
   const tools = next.tools;
   if (Array.isArray(tools)) {
     let toolsChanged = false;
-    const sanitized = tools.map((tool) => {
-      if (!isPlainObject(tool)) return tool;
-      const cleaned = stripToolLoadingHints(tool);
+    let droppedServerTools = 0;
+    const sanitized: unknown[] = [];
+    for (const tool of tools) {
+      if (!isPlainObject(tool)) {
+        sanitized.push(tool);
+        continue;
+      }
+      let cleaned: JsonObject | null = stripToolLoadingHints(tool);
       if (cleaned !== tool) toolsChanged = true;
-      return cleaned;
-    });
+      if (options.sanitizeUnsupportedServerTools === true) {
+        const serverCleaned = sanitizeServerTool(cleaned);
+        if (serverCleaned === null) {
+          toolsChanged = true;
+          droppedServerTools += 1;
+          continue;
+        }
+        if (serverCleaned !== cleaned) toolsChanged = true;
+        cleaned = serverCleaned;
+      }
+      sanitized.push(cleaned);
+    }
+    if (droppedServerTools > 0) {
+      logger.debug("dropped unsupported web_fetch server tools for passthrough target", {
+        dropped: droppedServerTools,
+      });
+    }
     if (toolsChanged) next = { ...next, tools: sanitized };
   }
 
