@@ -10,6 +10,7 @@
  * `withModel` / `stripUnsupportedToolFields`) — and relay the response
  * byte-for-byte. No intermediate representation is involved.
  */
+import type { OutputConfigEffort } from "../config.ts";
 import { BadRequestError } from "../errors.ts";
 import { buildAnthropicHeaders, type HeaderReader, postJson } from "../http/upstream.ts";
 import { logger } from "../logging/logger.ts";
@@ -48,6 +49,18 @@ import {
 const ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS = ["context_management"] as const;
 const OUTPUT_CONFIG_FIELD = "output_config";
 
+/**
+ * Proxy extension field (never part of the Anthropic wire): an effort-ladder
+ * value (`low|medium|high|xhigh|max`) a client may send instead of — or in
+ * addition to — `output_config.effort`. ALWAYS stripped from outbound bodies
+ * on this path (Anthropic-compatible providers reject unknown top-level
+ * fields); on `passthroughOutputConfig` targets a valid value is mapped onto
+ * `output_config.effort` when the client did not already set one. (The z.ai
+ * OpenAI wire consumes the same field on Path M — see mantle.ts.)
+ */
+const CCPP_EFFORT_FIELD = "ccpp_reasoning_effort";
+const VALID_EFFORTS: ReadonlySet<string> = new Set(["low", "medium", "high", "xhigh", "max"]);
+
 /** Per-target request sanitization switches (from the route's provider capabilities). */
 export interface RequestSanitizeOptions {
   /** Keep top-level `output_config` (provider accepts it) instead of stripping. */
@@ -58,6 +71,13 @@ export interface RequestSanitizeOptions {
    * disabled thinking with a 400.
    */
   readonly mapThinkingDisabledToLow?: boolean;
+  /**
+   * Default `output_config.effort` (from provider config) applied when the
+   * client set neither `output_config.effort` nor a valid
+   * `ccpp_reasoning_effort`. Only honored together with
+   * `passthroughOutputConfig`.
+   */
+  readonly defaultOutputConfigEffort?: OutputConfigEffort;
 }
 
 /** True for a plain (non-null, non-array) object. */
@@ -116,6 +136,24 @@ function stripUnsupportedFields(
 ): Record<string, unknown> {
   let next = body;
 
+  // The proxy's own `ccpp_reasoning_effort` extension is NEVER forwarded
+  // (unknown top-level fields are rejected upstream); capture it first so a
+  // valid ladder value can be mapped below. An invalid string value is logged
+  // and ignored (mirroring mantle.ts), never forwarded.
+  const rawEffort = next[CCPP_EFFORT_FIELD];
+  if (CCPP_EFFORT_FIELD in next) {
+    const { [CCPP_EFFORT_FIELD]: _dropped, ...rest } = next;
+    next = rest;
+  }
+  let ccppEffort: OutputConfigEffort | undefined;
+  if (typeof rawEffort === "string") {
+    if (VALID_EFFORTS.has(rawEffort)) {
+      ccppEffort = rawEffort as OutputConfigEffort;
+    } else {
+      logger.warn("ccpp_reasoning_effort_invalid_ladder_value", { effort: rawEffort });
+    }
+  }
+
   // Top-level extension fields. `output_config` is stripped unless the target
   // opted in (provider accepts it — e.g. Meta Model API's effort control).
   const strippedFields: readonly string[] = options.passthroughOutputConfig
@@ -133,12 +171,31 @@ function stripUnsupportedFields(
   // "reasoning_effort 'none' is not supported"); for those (opt-in flag) map it
   // to the lowest effort instead: drop `thinking` and set
   // `output_config.effort: "low"` unless the client already chose an effort.
-  if (options.mapThinkingDisabledToLow && isThinkingDisabled(next.thinking)) {
+  //
+  // Effort precedence (highest first): the client's own `output_config.effort`
+  // > a valid `ccpp_reasoning_effort` extension > the thinking-disabled "low"
+  // rewrite > the provider's `defaultOutputConfigEffort`. The extension and
+  // the provider default are only honored on `passthroughOutputConfig`
+  // targets (the only ones that accept `output_config` at all).
+  const thinkingDisabled =
+    options.mapThinkingDisabledToLow === true && isThinkingDisabled(next.thinking);
+  if (thinkingDisabled) {
     const { thinking: _thinking, ...rest } = next;
-    const existingConfig = rest[OUTPUT_CONFIG_FIELD];
+    next = rest;
+  }
+  const existingConfig = next[OUTPUT_CONFIG_FIELD];
+  const existingEffort =
+    isPlainObject(existingConfig) && typeof existingConfig.effort === "string"
+      ? existingConfig.effort
+      : undefined;
+  const resolvedEffort =
+    existingEffort ??
+    (options.passthroughOutputConfig ? ccppEffort : undefined) ??
+    (thinkingDisabled ? "low" : undefined) ??
+    (options.passthroughOutputConfig ? options.defaultOutputConfigEffort : undefined);
+  if (resolvedEffort !== undefined && existingEffort === undefined) {
     const baseConfig = isPlainObject(existingConfig) ? existingConfig : {};
-    const effort = typeof baseConfig.effort === "string" ? baseConfig.effort : "low";
-    next = { ...rest, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort } };
+    next = { ...next, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort: resolvedEffort } };
   }
 
   // Per-tool `defer_loading` (top level and nested under `custom`).

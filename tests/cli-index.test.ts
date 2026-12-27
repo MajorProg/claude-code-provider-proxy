@@ -14,11 +14,13 @@ import {
   claudeModels,
   configDiagnostics,
   localPaths,
+  normalizeClaudeBaseUrl,
   parseArgs,
   pidAlive,
   portValue,
   readPid,
   resolveBindIp,
+  resolveClaudeBaseUrl,
   resolveSoundPlayer,
 } from "../src/cli/index.ts";
 import { validateConfig } from "../src/config.ts";
@@ -38,6 +40,7 @@ describe("parseArgs", () => {
       mode: undefined,
       rotate: false,
       arg: undefined,
+      baseUrl: undefined,
     });
   });
 
@@ -47,12 +50,14 @@ describe("parseArgs", () => {
       mode: "local",
       rotate: false,
       arg: undefined,
+      baseUrl: undefined,
     });
     expect(parseArgs(["setup", "--docker", "--rotate"])).toEqual({
       command: "setup",
       mode: "docker",
       rotate: true,
       arg: undefined,
+      baseUrl: undefined,
     });
   });
 
@@ -62,6 +67,7 @@ describe("parseArgs", () => {
       mode: "docker",
       rotate: false,
       arg: "extra",
+      baseUrl: undefined,
     });
   });
 
@@ -71,7 +77,90 @@ describe("parseArgs", () => {
       mode: undefined,
       rotate: true,
       arg: undefined,
+      baseUrl: undefined,
     });
+  });
+
+  test("--base-url accepts both '--base-url <url>' and '--base-url=<url>' forms", () => {
+    expect(parseArgs(["config-claude", "--base-url", "http://192.168.1.90:8787"])).toEqual({
+      command: "config-claude",
+      mode: undefined,
+      rotate: false,
+      arg: undefined,
+      baseUrl: "http://192.168.1.90:8787",
+    });
+    expect(parseArgs(["config-claude", "--base-url=http://192.168.1.90:8787"])).toEqual({
+      command: "config-claude",
+      mode: undefined,
+      rotate: false,
+      arg: undefined,
+      baseUrl: "http://192.168.1.90:8787",
+    });
+    // The value is consumed, not mistaken for a positional.
+    expect(
+      parseArgs(["config-claude", "--base-url", "https://nas.example:8787", "sound.wav"]).arg,
+    ).toBe("sound.wav");
+  });
+
+  test("--base-url without a value yields '' (resolution dies on it); last occurrence wins", () => {
+    expect(parseArgs(["config-claude", "--base-url"]).baseUrl).toBe("");
+    expect(parseArgs(["config-claude", "--base-url="]).baseUrl).toBe("");
+    expect(parseArgs(["config-claude", "--base-url", "--rotate"]).baseUrl).toBe("");
+    expect(
+      parseArgs([
+        "config-claude",
+        "--base-url=http://a.example:1",
+        "--base-url",
+        "http://b.example:2",
+      ]).baseUrl,
+    ).toBe("http://b.example:2");
+  });
+});
+
+describe("normalizeClaudeBaseUrl / resolveClaudeBaseUrl", () => {
+  test("normalize trims, strips trailing slashes, and keeps the rest exact", () => {
+    expect(normalizeClaudeBaseUrl("http://192.168.1.90:8787")).toBe("http://192.168.1.90:8787");
+    expect(normalizeClaudeBaseUrl("http://192.168.1.90:8787/")).toBe("http://192.168.1.90:8787");
+    expect(normalizeClaudeBaseUrl("  https://nas.example:8787///  ")).toBe(
+      "https://nas.example:8787",
+    );
+    expect(normalizeClaudeBaseUrl("http://nas.example:8787/proxy/")).toBe(
+      "http://nas.example:8787/proxy",
+    );
+  });
+
+  test("normalize rejects empty, non-http(s), hostless, and whitespace-bearing values", () => {
+    for (const bad of [
+      "",
+      "   ",
+      "192.168.1.90:8787",
+      "ftp://192.168.1.90:8787",
+      "http://",
+      "https://",
+      "http://a b:8787",
+      "not a url",
+    ]) {
+      expect(normalizeClaudeBaseUrl(bad)).toBeNull();
+    }
+  });
+
+  test("precedence: flag > .env CLAUDE_BASE_URL > http://127.0.0.1:<PORT> default", () => {
+    const env = join(dir, ".env");
+    writeFileSync(env, "PORT=9999\nCLAUDE_BASE_URL=http://192.168.1.90:8787/\n");
+    // Flag wins over the .env value (and is normalized).
+    expect(resolveClaudeBaseUrl("https://flag.example:1234/", env)).toBe(
+      "https://flag.example:1234",
+    );
+    // No flag -> .env value.
+    expect(resolveClaudeBaseUrl(undefined, env)).toBe("http://192.168.1.90:8787");
+
+    // Blank .env value -> default with the .env PORT.
+    writeFileSync(env, "PORT=9999\nCLAUDE_BASE_URL=  \n");
+    expect(resolveClaudeBaseUrl(undefined, env)).toBe("http://127.0.0.1:9999");
+
+    // No CLAUDE_BASE_URL and no PORT -> default port.
+    writeFileSync(env, "OTHER=1\n");
+    expect(resolveClaudeBaseUrl(undefined, env)).toBe("http://127.0.0.1:8787");
   });
 });
 

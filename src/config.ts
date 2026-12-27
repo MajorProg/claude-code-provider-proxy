@@ -64,6 +64,23 @@ export const DEFAULT_BEDROCK_HOSTS: Readonly<{
 export type ProviderAuthStyle = "x-api-key" | "bearer";
 
 /**
+ * The `output_config.effort` ladder accepted on passthrough targets that opt
+ * into forwarding `output_config` (see `passthroughOutputConfig`) — e.g. the
+ * Meta Model API Messages surface, whose minimum is `low` (`minimal` is
+ * rejected there). Also the value domain of the inbound proxy extension
+ * `ccpp_reasoning_effort`.
+ */
+export type OutputConfigEffort = "low" | "medium" | "high" | "xhigh" | "max";
+
+export const VALID_OUTPUT_CONFIG_EFFORTS: readonly OutputConfigEffort[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+];
+
+/**
  * One entry of a provider's credential pool (docs/VIRTUAL_MODELS.md). `label` is
  * operator metadata for logs/UI/cost attribution — never used for matching and
  * never a secret. Entries with an empty credential are filtered at validation;
@@ -338,6 +355,15 @@ export interface ExternalProviderConfig {
    * `passthroughOutputConfig`.
    */
   readonly mapThinkingDisabledToLow?: boolean;
+  /**
+   * Default `output_config.effort` applied on the passthrough path when the
+   * client set neither `output_config.effort` nor the inbound
+   * `ccpp_reasoning_effort` extension (precedence: client `output_config` >
+   * `ccpp_reasoning_effort` > this default). Only read for `type: "anthropic"`
+   * providers with `passthroughOutputConfig: true`; unset = no default effort
+   * is injected (the upstream's own default applies).
+   */
+  readonly defaultOutputConfigEffort?: OutputConfigEffort;
   /**
    * True when every key in this provider's pool belongs to the SAME upstream
    * account (e.g. one z.ai plan with several API keys). When set, a 429 whose
@@ -655,6 +681,38 @@ export interface InboundAuthConfig {
   readonly ephemeralKey?: true;
 }
 
+/**
+ * Opt-in, threshold-triggered deterministic context pruning for the message
+ * path (src/paths/context-optimizer.ts). DISABLED by default (block absent):
+ * requests at or below `compactAboveTokens` estimated tokens are forwarded
+ * untouched so the provider prompt-cache prefix stays stable; only a request
+ * over the threshold has old thinking blocks stripped and oversized old
+ * `tool_result` bodies replaced by a compact deterministic placeholder.
+ */
+export interface TokenOptimizationConfig {
+  readonly enabled: boolean;
+  /** Estimated-token threshold (JSON bytes / 4 heuristic) above which pruning runs. */
+  readonly compactAboveTokens: number;
+  /** How many of the most-recent assistant turns keep their thinking blocks (and the tool results after them). */
+  readonly keepRecentAssistantTurns: number;
+  /** Replace oversized old `tool_result` contents with a head+tail placeholder. */
+  readonly pruneOldToolResults: boolean;
+  /** Serialized-char cap for an old `tool_result` content before it is pruned. */
+  readonly maxOldToolResultChars: number;
+  /** Remove `thinking`/`redacted_thinking` blocks from old assistant messages. */
+  readonly stripOldThinking: boolean;
+}
+
+/** Defaults applied when the `tokenOptimization` block (or a field) is absent. */
+export const DEFAULT_TOKEN_OPTIMIZATION: TokenOptimizationConfig = {
+  enabled: false,
+  compactAboveTokens: 150_000,
+  keepRecentAssistantTurns: 2,
+  pruneOldToolResults: true,
+  maxOldToolResultChars: 2_000,
+  stripOldThinking: true,
+};
+
 export interface ProxyConfig {
   readonly server: { readonly host: string; readonly port: number };
   readonly inboundAuth: InboundAuthConfig;
@@ -721,6 +779,12 @@ export interface ProxyConfig {
    * see src/logging/serving-alert.ts. Default false.
    */
   readonly servingChangePing: boolean;
+  /**
+   * Opt-in threshold-triggered context pruning (tokenOptimization block).
+   * Absent = disabled (the default); when present, validation has already
+   * filled every field from {@link DEFAULT_TOKEN_OPTIMIZATION}.
+   */
+  readonly tokenOptimization?: TokenOptimizationConfig;
 }
 
 /**
@@ -1227,6 +1291,11 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     raw.mapThinkingDisabledToLow === undefined || typeof raw.mapThinkingDisabledToLow === "boolean",
     `${where}.mapThinkingDisabledToLow must be a boolean`,
   );
+  assert(
+    raw.defaultOutputConfigEffort === undefined ||
+      VALID_OUTPUT_CONFIG_EFFORTS.includes(raw.defaultOutputConfigEffort as OutputConfigEffort),
+    `${where}.defaultOutputConfigEffort must be one of ${VALID_OUTPUT_CONFIG_EFFORTS.join(", ")}`,
+  );
 
   const zaiWire =
     raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
@@ -1249,6 +1318,9 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(raw.strictTools === true ? { strictTools: true } : {}),
     ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
     ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
+    ...(raw.defaultOutputConfigEffort !== undefined
+      ? { defaultOutputConfigEffort: raw.defaultOutputConfigEffort as OutputConfigEffort }
+      : {}),
     ...(raw.accountScoped === true ? { accountScoped: true } : {}),
     ...(zaiWire !== undefined ? { zaiWire } : {}),
     ...(contextWindows !== undefined && contextWindows.length > 0 ? { contextWindows } : {}),
@@ -1407,6 +1479,57 @@ function validateMaxFailoverAttempts(raw: unknown): number {
   return raw;
 }
 
+/**
+ * Validate the optional `tokenOptimization` block. Absent block → undefined
+ * (disabled, nothing serialized). A present block is normalized over
+ * {@link DEFAULT_TOKEN_OPTIMIZATION}; wrong types / non-integer or negative
+ * numbers are STRUCTURAL errors and fail fast.
+ */
+function validateTokenOptimization(raw: unknown): TokenOptimizationConfig | undefined {
+  if (raw === undefined) return undefined;
+  assert(isRecord(raw), "config.tokenOptimization must be an object");
+  const boolField = (name: string, dflt: boolean): boolean => {
+    const v = (raw as Record<string, unknown>)[name];
+    assert(
+      v === undefined || typeof v === "boolean",
+      `config.tokenOptimization.${name} must be a boolean`,
+    );
+    return v === undefined ? dflt : v;
+  };
+  const intField = (name: string, dflt: number, min: number): number => {
+    const v = (raw as Record<string, unknown>)[name];
+    if (v === undefined) return dflt;
+    assert(
+      typeof v === "number" && Number.isInteger(v) && v >= min,
+      `config.tokenOptimization.${name} must be an integer >= ${min}`,
+    );
+    return v;
+  };
+  return {
+    enabled: boolField("enabled", DEFAULT_TOKEN_OPTIMIZATION.enabled),
+    compactAboveTokens: intField(
+      "compactAboveTokens",
+      DEFAULT_TOKEN_OPTIMIZATION.compactAboveTokens,
+      1,
+    ),
+    keepRecentAssistantTurns: intField(
+      "keepRecentAssistantTurns",
+      DEFAULT_TOKEN_OPTIMIZATION.keepRecentAssistantTurns,
+      0,
+    ),
+    pruneOldToolResults: boolField(
+      "pruneOldToolResults",
+      DEFAULT_TOKEN_OPTIMIZATION.pruneOldToolResults,
+    ),
+    maxOldToolResultChars: intField(
+      "maxOldToolResultChars",
+      DEFAULT_TOKEN_OPTIMIZATION.maxOldToolResultChars,
+      0,
+    ),
+    stripOldThinking: boolField("stripOldThinking", DEFAULT_TOKEN_OPTIMIZATION.stripOldThinking),
+  };
+}
+
 /** Validate a parsed object into a typed, frozen ProxyConfig. */
 export function validateConfig(raw: unknown): ProxyConfig {
   assert(isRecord(raw), "Config root must be an object");
@@ -1456,6 +1579,7 @@ export function validateConfig(raw: unknown): ProxyConfig {
     raw.stickySessions === undefined || typeof raw.stickySessions === "boolean",
     "config.stickySessions must be a boolean",
   );
+  const tokenOptimization = validateTokenOptimization(raw.tokenOptimization);
 
   const config: ProxyConfig = {
     server,
@@ -1473,6 +1597,7 @@ export function validateConfig(raw: unknown): ProxyConfig {
     servingChangePing: raw.servingChangePing === true,
     // Sticky affinity defaults ON; only an explicit `false` disables it.
     stickySessions: raw.stickySessions !== false,
+    ...(tokenOptimization !== undefined ? { tokenOptimization } : {}),
     ...(virtualModels !== undefined ? { virtualModels } : {}),
     ...(experiments !== undefined ? { experiments } : {}),
   };
@@ -1604,6 +1729,14 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
     if (p.type !== "anthropic" && p.mapThinkingDisabledToLow === true) {
       warnings.push(
         `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
+      );
+    }
+    if (
+      p.defaultOutputConfigEffort !== undefined &&
+      !(p.type === "anthropic" && p.passthroughOutputConfig === true)
+    ) {
+      warnings.push(
+        `providers.${key}.defaultOutputConfigEffort is set but ignored (it is only read for type "anthropic" providers with passthroughOutputConfig: true)`,
       );
     }
   }
@@ -1919,6 +2052,9 @@ export function serializeConfig(
       ...(p.strictTools ? { strictTools: true } : {}),
       ...(p.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(p.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(p.defaultOutputConfigEffort
+        ? { defaultOutputConfigEffort: p.defaultOutputConfigEffort }
+        : {}),
       ...(p.accountScoped ? { accountScoped: true } : {}),
       // zaiWire regex sources round-trip verbatim (model research, not a secret).
       ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
@@ -1954,6 +2090,9 @@ export function serializeConfig(
     ...(config.stickySessions === false ? { stickySessions: false } : {}),
     // Experiment weights round-trip verbatim (operator routing data, not secrets).
     ...(config.experiments ? { experiments: config.experiments } : {}),
+    // Absent block stays absent; a present block round-trips in full (defaults
+    // already materialized by validation).
+    ...(config.tokenOptimization ? { tokenOptimization: { ...config.tokenOptimization } } : {}),
     logging: {
       enabled: config.logging.enabled,
       dir: config.logging.dir,

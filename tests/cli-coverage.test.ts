@@ -1085,6 +1085,129 @@ describe("index: command bodies (injected boundary)", () => {
     expect(stderr).toContain("PROXY_INBOUND_KEY not set in .env");
   });
 
+  test("cmdConfigClaude --base-url flag writes the URL and preserves unrelated settings keys", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_flag",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "CLAUDE_BASE_URL=http://env-nas.example:8787",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "claude-settings.json");
+    writeFileSync(
+      settings,
+      `${JSON.stringify({ env: { UNRELATED_KEY: "keep-me" }, theme: "dark" }, null, 2)}\n`,
+    );
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    // Trailing slash is stripped; the flag beats the .env CLAUDE_BASE_URL.
+    captureOutput(() => cmdConfigClaude(dir, io, "http://192.168.1.90:8787/"));
+    const parsed = JSON.parse(readFileSync(settings, "utf8")) as {
+      env: Record<string, unknown>;
+      theme?: unknown;
+    };
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe("http://192.168.1.90:8787");
+    expect(parsed.env.UNRELATED_KEY).toBe("keep-me");
+    expect(parsed.theme).toBe("dark");
+  });
+
+  test("cmdConfigClaude honors CLAUDE_BASE_URL from .env when no flag is given", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_envurl",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "CLAUDE_BASE_URL= https://nas.example:8787/ ",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "claude-settings.json");
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    captureOutput(() => cmdConfigClaude(dir, io));
+    const parsed = JSON.parse(readFileSync(settings, "utf8")) as { env: Record<string, unknown> };
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe("https://nas.example:8787");
+  });
+
+  test("cmdConfigClaude dies on an invalid --base-url flag value", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      "PROXY_INBOUND_KEY=ccpp_badflag\nANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\n",
+    );
+    const io = makeIo({ commandExists: () => true, claudeSettingsFile: join(dir, "s.json") });
+    const { code, stderr } = runTrappingExit(() => cmdConfigClaude(dir, io, "192.168.1.90:8787"));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Invalid --base-url");
+    expect(existsSync(join(dir, "s.json"))).toBe(false);
+  });
+
+  test("cmdConfigClaude dies on an invalid CLAUDE_BASE_URL in .env", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_badenv",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "CLAUDE_BASE_URL=ftp://nas.example:8787",
+        "",
+      ].join("\n"),
+    );
+    const io = makeIo({ commandExists: () => true, claudeSettingsFile: join(dir, "s.json") });
+    const { code, stderr } = runTrappingExit(() => cmdConfigClaude(dir, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Invalid CLAUDE_BASE_URL in .env");
+    expect(existsSync(join(dir, "s.json"))).toBe(false);
+  });
+
+  test("cmdSetup writes the resolved base URL (--base-url flag beats .env CLAUDE_BASE_URL)", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_setupurl",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "CLAUDE_BASE_URL=http://env-nas.example:8787",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "claude-settings.json");
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    captureOutput(() => cmdSetup(dir, "local", false, io, "https://flag.example:8787/"));
+    const parsed = JSON.parse(readFileSync(settings, "utf8")) as { env: Record<string, unknown> };
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe("https://flag.example:8787");
+  });
+
+  test("cmdSetup honors CLAUDE_BASE_URL from .env when no flag is given", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_setupenv",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "CLAUDE_BASE_URL=http://192.168.1.90:8787",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "claude-settings.json");
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    captureOutput(() => cmdSetup(dir, "local", false, io));
+    const parsed = JSON.parse(readFileSync(settings, "utf8")) as { env: Record<string, unknown> };
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe("http://192.168.1.90:8787");
+  });
+
+  test("main() wires --base-url through to config-claude", async () => {
+    writeFileSync(
+      join(dir, ".env"),
+      "PROXY_INBOUND_KEY=ccpp_mainurl\nANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like\n",
+    );
+    const settings = join(dir, "claude-settings.json");
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    await captureOutputAsync(() =>
+      main(["config-claude", "--base-url=http://192.168.1.90:8787"], io, dir),
+    );
+    const parsed = JSON.parse(readFileSync(settings, "utf8")) as { env: Record<string, unknown> };
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe("http://192.168.1.90:8787");
+  });
+
   test("cmdDoctor validates the config and reports providers + bedrock state", async () => {
     writeFileSync(
       join(dir, ".env"),

@@ -73,8 +73,10 @@ import {
   createHttpDiscoveryClient,
   type RegionTokenProvider,
 } from "./model/catalog.ts";
+import { optimizeContext } from "./paths/context-optimizer.ts";
 import { handleConverseMessages } from "./paths/converse.ts";
 import { handleMantleMessages } from "./paths/mantle.ts";
+import { normalizeMcpContentBlocks } from "./paths/mcp-blocks.ts";
 import { handlePassthroughCountTokens, handlePassthroughMessages } from "./paths/passthrough.ts";
 import {
   assertInboundLimits,
@@ -400,9 +402,28 @@ async function runInference(
   keyLabel?: string;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
+  // Opt-in threshold-triggered context pruning (tokenOptimization): when the
+  // estimate exceeds the threshold, handlers + every failover attempt below
+  // run on the transformed body; turn capture (in the dispatchers) still
+  // records the ORIGINAL `parsed`. Below the threshold (the default) this is
+  // the same object — prompt-cache prefix untouched. Never applied to
+  // count_tokens (a separate dispatcher that counts the real request).
+  const optimizedBody = optimizeContext(parsed, config.tokenOptimization).body;
   // Record what the client ASKED for (may be a virtual tier id); the engine
   // records what actually SERVED — both land on the request-completed line.
   updateRequestContext({ requestedModel: formatCanonicalId(canonicalId) });
+  // Rewrite Anthropic MCP-connector content blocks (`mcp_tool_use` /
+  // `mcp_tool_result`) to standard `tool_use` / `tool_result` blocks that
+  // third-party Anthropic-compatible providers accept. Runs after context
+  // pruning; pure/copy-on-write (`parsed`, used by turn capture, is never
+  // mutated).
+  const mcpNormalized = normalizeMcpContentBlocks(optimizedBody);
+  if (mcpNormalized.changed) {
+    logger.debug("normalized MCP content blocks for outbound request", {
+      ...mcpNormalized.stats,
+    });
+  }
+  const outboundBody = mcpNormalized.body;
   const outcome = await executeWithFailover({
     config,
     catalog,
@@ -430,14 +451,14 @@ async function runInference(
             target,
             inboundHeaders,
             bearer,
-            parsed,
+            outboundBody,
             authStyle,
             signal,
           );
         case "converse":
-          return handleConverseMessages(target, bearer, parsed, signal);
+          return handleConverseMessages(target, bearer, outboundBody, signal);
         case "mantle":
-          return handleMantleMessages(target, bearer, parsed, signal);
+          return handleMantleMessages(target, bearer, outboundBody, signal);
       }
     },
   });
@@ -743,6 +764,9 @@ async function dispatchCountTokens(
   // records what actually SERVED — both land on the request-completed line.
   updateRequestContext({ requestedModel: formatCanonicalId(canonicalId) });
 
+  // Normalize MCP-connector blocks (see runInference) so count_tokens sees
+  // the same standard blocks the message path forwards.
+  const countBody = normalizeMcpContentBlocks(parsed).body;
   // Same failover plan as messages, filtered to candidates that actually have
   // a native count endpoint (passthrough + countTokensPath). The engine keeps
   // the classic BadRequestError when no candidate qualifies.
@@ -763,7 +787,7 @@ async function dispatchCountTokens(
         target,
         req.headers,
         bearer,
-        parsed,
+        countBody,
         authStyle,
         req.signal,
       );
