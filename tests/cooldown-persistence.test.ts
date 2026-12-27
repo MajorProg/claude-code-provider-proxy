@@ -8,7 +8,7 @@ import { afterEach, describe, expect, test } from "bun:test";
  * Hermetic: real file IO against a per-test tmpdir; no network, no timers
  * relied on (clear() at the end of each case disposes restored timers).
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CredentialCooldownStore } from "../src/failover.ts";
@@ -92,7 +92,7 @@ describe("CredentialCooldownStore persistence", () => {
   });
 });
 
-describe("CredentialCooldownStore persist failure", () => {
+describe("CredentialCooldownStore persist failure and batching", () => {
   test("an unwritable state path is swallowed once and the store keeps working", () => {
     const dir = mkdtempSync(join(tmpdir(), "ccpp-cooldown-unwritable-"));
     dirs.push(dir);
@@ -100,8 +100,54 @@ describe("CredentialCooldownStore persist failure", () => {
     const store = new CredentialCooldownStore({ statePath: path });
     expect(() => store.mark("zai", "primary", undefined, () => 0)).not.toThrow();
     expect(store.isDegraded("zai", "primary")).toBe(true);
-    // A second mark must not retry persistence (warned-once guard).
+    // A second mark keeps the store working without throwing.
     expect(() => store.mark("zai", "secondary", undefined, () => 0)).not.toThrow();
+    expect(existsSync(path)).toBe(false);
     store.clear();
+  });
+
+  test("persistence retries after a failure and recovers once the path is writable", () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-cooldown-recover-"));
+    dirs.push(dir);
+    const parent = join(dir, "parent");
+    const path = join(parent, "cooldown-state.json");
+    const store = new CredentialCooldownStore({ statePath: path });
+    store.mark("zai", "primary", undefined, () => 0); // fails: parent missing
+    expect(existsSync(path)).toBe(false);
+    mkdirSync(parent);
+    store.mark("zai", "secondary", undefined, () => 0); // retries and succeeds
+    expect(existsSync(path)).toBe(true);
+    const restored = new CredentialCooldownStore({ statePath: path });
+    expect(restored.isDegraded("zai", "primary")).toBe(true);
+    expect(restored.isDegraded("zai", "secondary")).toBe(true);
+    restored.clear();
+    store.clear();
+  });
+
+  test("markMany batches several labels into one persisted state write", () => {
+    const path = statePath();
+    const store = new CredentialCooldownStore({ statePath: path });
+    const weeklyReset = Date.now() + 4 * 24 * 3600_000;
+    store.markMany("zai", ["unnamed-#1", "unnamed-#2", "primary"], weeklyReset, () => 0);
+    expect(store.isDegraded("zai", "unnamed-#1")).toBe(true);
+    expect(store.isDegraded("zai", "unnamed-#2")).toBe(true);
+    expect(store.isDegraded("zai", "primary")).toBe(true);
+    const restored = new CredentialCooldownStore({ statePath: path });
+    expect(
+      restored
+        .quotaSnapshot()
+        .map((m) => m.label)
+        .sort(),
+    ).toEqual(["primary", "unnamed-#1", "unnamed-#2"]);
+    restored.clear();
+    store.clear();
+  });
+
+  test("markMany with no labels is a no-op and does not touch disk", () => {
+    const path = statePath();
+    const store = new CredentialCooldownStore({ statePath: path });
+    store.markMany("zai", []);
+    expect(existsSync(path)).toBe(false);
+    expect(store.quotaSnapshot()).toEqual([]);
   });
 });

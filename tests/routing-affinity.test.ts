@@ -22,7 +22,11 @@ import {
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
-import { fnv1a32, SessionAffinityStore, selectExperimentArm } from "../src/session-affinity.ts";
+import {
+  experimentArmBucket,
+  SessionAffinityStore,
+  selectExperimentArm,
+} from "../src/session-affinity.ts";
 import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-affinity-key";
@@ -158,10 +162,33 @@ describe("SessionAffinityStore", () => {
 
 // ── Hash + experiment arms ────────────────────────────────────────────────────
 
-describe("fnv1a32 + selectExperimentArm", () => {
-  test("fnv1a32 matches the published FNV-1a test vectors", () => {
-    expect(fnv1a32("")).toBe(0x811c9dc5);
-    expect(fnv1a32("a")).toBe(0xe40c292c);
+describe("experimentArmBucket + selectExperimentArm", () => {
+  test("keyed HMAC bucket: deterministic per salt, 32-bit range, varies with the salt", () => {
+    const a1 = experimentArmBucket("sonnet-like", "sess-1", "salt-a");
+    const a2 = experimentArmBucket("sonnet-like", "sess-1", "salt-a");
+    expect(a1).toBe(a2);
+    expect(Number.isInteger(a1)).toBe(true);
+    expect(a1).toBeGreaterThanOrEqual(0);
+    expect(a1).toBeLessThanOrEqual(0xffffffff);
+    // The salt is the HMAC key: a different salt gives a different mapping
+    // (so a client that does not know the key cannot predict/force the arm).
+    let differences = 0;
+    for (let i = 0; i < 20; i++) {
+      const s = `sess-salt-${i}`;
+      if (
+        experimentArmBucket("sonnet-like", s, "salt-a") !==
+        experimentArmBucket("sonnet-like", s, "salt-b")
+      ) {
+        differences++;
+      }
+    }
+    expect(differences).toBeGreaterThan(0);
+    // selectExperimentArm's optional salt is the same key.
+    const weights = { [ZAI_CANDIDATE]: 1, [ALI_CANDIDATE]: 1 };
+    const candidates = [ZAI_CANDIDATE, ALI_CANDIDATE];
+    expect(selectExperimentArm("t", "s", candidates, weights, "k")).toBe(
+      selectExperimentArm("t", "s", candidates, weights, "k"),
+    );
   });
 
   test("deterministic: same (tier, sessionId) always picks the same arm", () => {

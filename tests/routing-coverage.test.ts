@@ -28,11 +28,25 @@ import {
   discoverExternalCatalog,
   SourceBackoff,
 } from "../src/model/catalog.ts";
-import { route } from "../src/router.ts";
+import { MAX_CONTEXT_WINDOW_MATCH_LENGTH, route } from "../src/router.ts";
 import { type FetchMock, installFetchMock, type MockResponseSpec } from "./helpers/fetch-mock.ts";
 
 let mock: FetchMock | undefined;
 let tmpDirs: string[] = [];
+
+/** Poll a condition until true (deadline-bounded) instead of a fixed sleep. */
+async function pollUntil(
+  predicate: () => boolean | Promise<boolean>,
+  timeoutMs = 2000,
+  intervalMs = 10,
+): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return true;
+    await Bun.sleep(intervalMs);
+  }
+  return predicate();
+}
 
 function useMock(specs: MockResponseSpec | MockResponseSpec[]): FetchMock {
   mock = installFetchMock(specs);
@@ -85,13 +99,16 @@ function makeConfig(
 
 describe("route(): external provider region resolution", () => {
   /** A multi-region provider: a flat credential + baseUrl and a regions map. */
-  function regionProvider(regions: Record<string, unknown>): ProxyConfig {
+  function regionProvider(
+    regions: Record<string, unknown>,
+    baseUrl = "https://shared.example.com/apps/anthropic",
+  ): ProxyConfig {
     return makeConfig({
       alibaba: {
         type: "anthropic",
         credential: "sk-shared",
         auth: "x-api-key",
-        baseUrl: "https://shared.example.com/apps/anthropic",
+        baseUrl,
         countTokens: true,
         regions,
       },
@@ -158,6 +175,80 @@ describe("route(): external provider region resolution", () => {
       expect(msg).toContain("eu-central-1");
       expect(msg).toContain("blocked internal/metadata host");
     }
+  });
+
+  test("a region fallback to the provider baseUrl is SSRF-guarded (clean 404)", () => {
+    const config = regionProvider(
+      {
+        "eu-central-1": {
+          modelsUrl: "https://eu.example.com/v1/models",
+        },
+      },
+      "https://169.254.169.254",
+    );
+    try {
+      route(config, new Catalog([]), parseCanonicalId("alibaba.anthropic.eu-central-1.qwen3-max"));
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderDisabledError);
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain("eu-central-1");
+      expect(msg).toContain("blocked internal/metadata host");
+    }
+  });
+
+  test("a regions-only provider with a hostTemplate-less region and empty baseUrl is a clean 404", () => {
+    const config = makeConfig({
+      alibaba: {
+        type: "anthropic",
+        credential: "sk-shared",
+        auth: "x-api-key",
+        countTokens: true,
+        regions: {
+          "eu-central-1": {
+            modelsUrl: "https://eu.example.com/v1/models",
+          },
+        },
+      },
+    });
+    try {
+      route(config, new Catalog([]), parseCanonicalId("alibaba.anthropic.eu-central-1.qwen3-max"));
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ProviderDisabledError);
+      const msg = err instanceof Error ? err.message : String(err);
+      expect(msg).toContain("eu-central-1");
+      expect(msg).toContain("baseUrl is empty");
+    }
+  });
+
+  test("contextWindowTokensFor caches compiled rules and bounds the matched model-id length", () => {
+    const config = makeConfig({
+      zai: {
+        type: "anthropic",
+        credential: "zai-key",
+        auth: "bearer",
+        baseUrl: "https://api.z.ai/api/anthropic",
+        countTokens: true,
+        modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        contextWindows: [
+          { pattern: "^a+$", tokens: 10 },
+          { pattern: "^glm-5\\.3$", tokens: 128000 },
+          { pattern: "^glm", tokens: 9000 },
+        ],
+      },
+    });
+    const catalog = new Catalog([]);
+    const glm = parseCanonicalId("zai.anthropic.global.glm-5.3");
+    expect(route(config, catalog, glm).contextWindowTokens).toBe(9000); // smallest match
+    expect(route(config, catalog, glm).contextWindowTokens).toBe(9000); // cached compile
+    const shortA = parseCanonicalId("zai.anthropic.global.aaaa");
+    expect(route(config, catalog, shortA).contextWindowTokens).toBe(10);
+    // An over-long id is not evaluated against the regexes (ReDoS bound).
+    const hugeA = parseCanonicalId(
+      `zai.anthropic.global.${"a".repeat(MAX_CONTEXT_WINDOW_MATCH_LENGTH + 1)}`,
+    );
+    expect(route(config, catalog, hugeA).contextWindowTokens).toBeUndefined();
   });
 
   test("a provider whose only pool key is a placeholder is a clean 404", () => {
@@ -428,9 +519,8 @@ describe("CatalogManager refresh scheduling", () => {
     const mgr = await CatalogManager.start(fast, null);
     expect(m.requests).toHaveLength(1); // initial discovery
     try {
-      await Bun.sleep(250);
-      // The timer-driven refresh ran at least once more, and the catalog stayed live.
-      expect(m.requests.length).toBeGreaterThanOrEqual(2);
+      // Poll for the timer-driven refresh instead of a fixed sleep.
+      expect(await pollUntil(() => m.requests.length >= 2)).toBe(true);
       expect(mgr.current()).toBeInstanceOf(Catalog);
       expect(mgr.current().models.map((x) => x.nativeModelId)).toContain("glm-5.3");
     } finally {
@@ -557,8 +647,7 @@ describe("CredentialCooldownStore expiry timer", () => {
     expect(store.isDegraded("zai", "primary")).toBe(true);
     expect(store.snapshot().some((e) => e.label === "primary")).toBe(true);
 
-    await Bun.sleep(300);
-    expect(store.isDegraded("zai", "primary")).toBe(false);
+    expect(await pollUntil(() => !store.isDegraded("zai", "primary"))).toBe(true);
     expect(store.snapshot()).toEqual([]);
     // The quota mark OUTLIVES the cooldown (shown until replaced by a new 429).
     expect(store.quotaSnapshot().some((q) => q.label === "primary")).toBe(true);

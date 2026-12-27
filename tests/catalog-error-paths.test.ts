@@ -18,7 +18,14 @@
  */
 import { describe, expect, test } from "bun:test";
 import { validateConfig } from "../src/config.ts";
-import { Catalog, createHttpDiscoveryClient, discoverCatalog } from "../src/model/catalog.ts";
+import {
+  Catalog,
+  createHttpDiscoveryClient,
+  discoverCatalog,
+  discoverExternalCatalog,
+  MAX_DISCOVERY_BODY_BYTES,
+  sanitizeSourceDetail,
+} from "../src/model/catalog.ts";
 import { installFetchMock } from "./helpers/fetch-mock.ts";
 
 /** Bedrock-enabled config over the given regions (mirrors tests/catalog.test.ts). */
@@ -116,8 +123,8 @@ describe("catalog discovery error paths (hermetic)", () => {
       expect(status?.detail).toContain("foundation-models");
       expect(status?.detail).toContain("failed: 403");
       expect(status?.detail).not.toContain("simulated discovery body read failure");
-      // Empty body fallback: the template leaves exactly one trailing space.
-      expect(status?.detail?.endsWith("403 ")).toBe(true);
+      // Status-scoped detail: no trailing raw-body slot.
+      expect(status?.detail?.endsWith("403")).toBe(true);
 
       expect(catalog.models).toHaveLength(0);
     } finally {
@@ -203,6 +210,213 @@ describe("catalog discovery error paths (hermetic)", () => {
       expect(
         mock.requests.every((r) => (r.headers.authorization ?? "").startsWith("Bearer ")),
       ).toBe(true);
+    } finally {
+      mock.restore();
+    }
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * External /models shape validation, body caps, and SourceStatus detail
+ * redaction.
+ * ------------------------------------------------------------------ */
+
+function externalConfig(modelsUrl = "https://api.example.com/v1/models") {
+  return validateConfig({
+    server: { host: "127.0.0.1", port: 8787 },
+    inboundAuth: { keys: ["test"] },
+    primaryRegion: "us",
+    profilePreference: "global",
+    refreshIntervalMinutes: 60,
+    claudeFallbackToMantle: false,
+    regions: [{ key: "us", awsRegion: "us-east-1" }],
+    providers: {
+      ext: {
+        type: "anthropic",
+        credential: "secret-key",
+        auth: "x-api-key",
+        baseUrl: "https://api.example.com/v1",
+        modelsUrl,
+      },
+    },
+    logging: { enabled: false },
+    chatPage: { enabled: false },
+  });
+}
+
+describe("discoverExternalCatalog response validation and body cap", () => {
+  test("malformed /models top-level shapes become an error status (never a crash)", async () => {
+    for (const [body, expected] of [
+      [{ text: "[]" }, "expected a JSON object"],
+      [{ text: JSON.stringify({ data: "nope" }) }, "data must be an array"],
+      [{ text: "{not json" }, "not valid JSON"],
+    ] as const) {
+      const mock = installFetchMock({ status: 200, ...body });
+      try {
+        const r = await discoverExternalCatalog(externalConfig());
+        expect(mock.requests).toHaveLength(1);
+        expect(r.models).toEqual([]);
+        const status = r.statuses.find((s) => s.source === "ext");
+        expect(status?.state).toBe("error");
+        expect(status?.detail).toContain(expected);
+      } finally {
+        mock.restore();
+      }
+    }
+  });
+
+  test("malformed /models entries are skipped; valid ids (incl. models/ prefix) are kept", async () => {
+    const mock = installFetchMock({
+      status: 200,
+      json: {
+        data: [
+          null,
+          5,
+          "not-an-object",
+          { id: 7 },
+          { id: "" },
+          { id: "   " },
+          { id: "models/" },
+          { id: "ok-model" },
+          { id: "models/m2" },
+        ],
+      },
+    });
+    try {
+      const r = await discoverExternalCatalog(externalConfig());
+      expect(r.models.map((m) => m.nativeModelId)).toEqual(["ok-model", "m2"]);
+      expect(r.statuses.find((s) => s.source === "ext")?.state).toBe("ok");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("an oversized /models body is rejected and never buffered into a catalog", async () => {
+    const mock = installFetchMock({
+      status: 200,
+      text: "x".repeat(MAX_DISCOVERY_BODY_BYTES + 1),
+    });
+    try {
+      const r = await discoverExternalCatalog(externalConfig());
+      expect(r.models).toEqual([]);
+      const status = r.statuses.find((s) => s.source === "ext");
+      expect(status?.state).toBe("error");
+      expect(status?.detail).toContain("exceeds");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("an oversized bedrock discovery body is rejected per region", async () => {
+    const config = configWith([{ key: "us", awsRegion: "us-east-1" }]);
+    const client = createHttpDiscoveryClient(config, () => "test-token");
+    const mock = installFetchMock({
+      status: 200,
+      text: "x".repeat(MAX_DISCOVERY_BODY_BYTES + 1),
+    });
+    try {
+      const catalog = await discoverCatalog(config, client);
+      expect(catalog.models).toEqual([]);
+      const status = catalog.sources.find((s) => s.source === "bedrock:us");
+      expect(status?.state).toBe("error");
+      expect(status?.detail).toContain("exceeds");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a minimal body-less Response stub within the cap is parsed normally", async () => {
+    const config = configWith([{ key: "us", awsRegion: "us-east-1" }]);
+    const client = createHttpDiscoveryClient(config, () => "test-token");
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        body: undefined,
+        async text(): Promise<string> {
+          return JSON.stringify(HEALTHY_DISCOVERY_BODY);
+        },
+      }) as unknown as Response) as unknown as typeof fetch;
+    try {
+      const catalog = await discoverCatalog(config, client);
+      expect(catalog.get("us", "converse", "anthropic.claude-sonnet-4-5-v1:0")).toBeDefined();
+      expect(catalog.sources).toContainEqual({ source: "bedrock:us", state: "ok" });
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+
+  test("a minimal body-less Response stub over the cap is rejected", async () => {
+    const config = configWith([{ key: "us", awsRegion: "us-east-1" }]);
+    const client = createHttpDiscoveryClient(config, () => "test-token");
+    const original = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        body: undefined,
+        async text(): Promise<string> {
+          return "x".repeat(MAX_DISCOVERY_BODY_BYTES + 1);
+        },
+      }) as unknown as Response) as unknown as typeof fetch;
+    try {
+      const catalog = await discoverCatalog(config, client);
+      const status = catalog.sources.find((s) => s.source === "bedrock:us");
+      expect(status?.state).toBe("error");
+      expect(status?.detail).toContain("exceeds");
+    } finally {
+      globalThis.fetch = original;
+    }
+  });
+});
+
+describe("SourceStatus detail redaction", () => {
+  test("sanitizeSourceDetail strips URL credentials, query/fragment, and caps length", () => {
+    const sanitized = sanitizeSourceDetail(
+      new Error("GET https://user:secret@api.example.com:8443/v1/models?key=abc#frag failed"),
+    );
+    expect(sanitized).toBe("GET https://api.example.com:8443/v1/models failed");
+    // Unparseable URL fallback still strips userinfo + query.
+    const invalid = sanitizeSourceDetail(
+      new Error("bad url https://user:secret@?token=xyz not-a-url"),
+    );
+    expect(invalid).not.toContain("secret");
+    expect(invalid).not.toContain("token=xyz");
+    // Long messages are capped.
+    const capped = sanitizeSourceDetail(new Error("x".repeat(500)));
+    expect(capped.length).toBe(200);
+    expect(capped.endsWith("...")).toBe(true);
+    // Non-Error values are stringified.
+    expect(sanitizeSourceDetail("plain failure")).toBe("plain failure");
+  });
+
+  test("an upstream error body never leaks through a bedrock SourceStatus detail", async () => {
+    const config = configWith([{ key: "us", awsRegion: "us-east-1" }]);
+    const client = createHttpDiscoveryClient(config, () => "test-token");
+    const mock = installFetchMock({ status: 500, text: "secret-upstream-body" });
+    try {
+      const catalog = await discoverCatalog(config, client);
+      const status = catalog.sources.find((s) => s.source === "bedrock:us");
+      expect(status?.state).toBe("error");
+      expect(status?.detail).toContain("failed: 500");
+      expect(status?.detail).not.toContain("secret-upstream-body");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("a network error naming a credentialed URL is redacted in the external SourceStatus", async () => {
+    const mock = installFetchMock({
+      error: "request to https://user:secret@api.example.com/v1/models?key=abc failed",
+    });
+    try {
+      const r = await discoverExternalCatalog(externalConfig());
+      const status = r.statuses.find((s) => s.source === "ext");
+      expect(status?.state).toBe("error");
+      expect(status?.detail).not.toContain("secret");
+      expect(status?.detail).not.toContain("key=abc");
+      expect(status?.detail).toContain("https://api.example.com/v1/models");
     } finally {
       mock.restore();
     }

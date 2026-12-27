@@ -28,6 +28,123 @@ import { type Backend, isAnthropic } from "./canonical-id.ts";
 const DISCOVERY_TIMEOUT_MS = 15_000;
 
 /**
+ * Hard cap on a discovery response body (bytes). Discovery payloads are
+ * untrusted upstream data; reading them with an unbounded res.json()/text()
+ * could buffer an arbitrarily large body into memory.
+ */
+export const MAX_DISCOVERY_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+/** Max length of a SourceStatus detail / error-log body excerpt (chars). */
+const DISCOVERY_DETAIL_MAX_CHARS = 200;
+
+/** Concatenate byte chunks collected from a bounded read. */
+function concatBytes(chunks: readonly Uint8Array[], total: number): Uint8Array {
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Read a response body as UTF-8 text, aborting once it exceeds `maxBytes`.
+ * A minimal Response-shaped stub without a stream body falls back to text().
+ */
+async function readBodyCapped(res: Response, maxBytes: number): Promise<string> {
+  const body = res.body;
+  if (body === undefined || body === null) {
+    const text = await res.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+      throw new Error(`Discovery response exceeds the ${maxBytes}-byte limit`);
+    }
+    return text;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new Error(`Discovery response exceeds the ${maxBytes}-byte limit`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return new TextDecoder().decode(concatBytes(chunks, total));
+}
+
+/** Parse a bounded discovery response body as JSON (safe error message). */
+async function parseJsonBody(res: Response, maxBytes: number): Promise<unknown> {
+  const text = await readBodyCapped(res, maxBytes);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error("Discovery response was not valid JSON");
+  }
+}
+
+/**
+ * Strip URL credentials and query/fragment from a URL-ish string. Falls back to
+ * a conservative regex strip when the value is not a parseable URL.
+ */
+function redactUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const port = u.port !== "" ? `:${u.port}` : "";
+    return `${u.protocol}//${u.hostname}${port}${u.pathname}`;
+  } catch {
+    return raw.replace(/^([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/i, "$1").replace(/[?#].*$/, "");
+  }
+}
+
+/**
+ * Non-ok discovery response. `message` keeps the raw URL + body excerpt for
+ * server-side logs; {@link safeDetail} is the redacted, status-scoped summary
+ * allowed to surface via SourceStatus (/status.json renders it publicly): never
+ * a raw upstream body or URL credentials.
+ */
+class DiscoveryHttpError extends Error {
+  readonly url: string;
+  readonly status: number;
+
+  constructor(url: string, status: number, bodyPreview: string) {
+    super(`Discovery GET ${url} failed: ${status} ${bodyPreview}`);
+    this.name = "DiscoveryHttpError";
+    this.url = url;
+    this.status = status;
+  }
+
+  safeDetail(): string {
+    return `Discovery GET ${redactUrl(this.url)} failed: ${this.status}`;
+  }
+}
+
+/**
+ * Redact an error message for a public SourceStatus.detail: URL credentials
+ * and query strings are dropped, whitespace is collapsed, and the text is
+ * capped. Raw discovery bodies are never included; full errors are logged
+ * server-side.
+ */
+export function sanitizeSourceDetail(err: unknown): string {
+  if (err instanceof DiscoveryHttpError) return err.safeDetail();
+  let msg = errorMessage(err).replace(/[a-z][a-z0-9+.-]*:\/\/[^\s"'<>]+/gi, (matched) =>
+    redactUrl(matched),
+  );
+  msg = msg.replace(/\s+/g, " ").trim();
+  return msg.length > DISCOVERY_DETAIL_MAX_CHARS
+    ? `${msg.slice(0, DISCOVERY_DETAIL_MAX_CHARS - 3)}...`
+    : msg;
+}
+
+/**
  * PC9: ± jitter applied to each refresh period so multiple proxy instances (and
  * successive refreshes) don't stampede every discovery source in a synchronized
  * burst. A period of `base` becomes a uniform random in `[base·(1-r), base·(1+r)]`.
@@ -190,10 +307,18 @@ export function createHttpDiscoveryClient(
       redirect: "manual",
     });
     if (!res.ok) {
-      const body = await res.text().catch(() => "");
-      throw new Error(`Discovery GET ${url} failed: ${res.status} ${body.slice(0, 200)}`);
+      let preview = "";
+      try {
+        preview = (await readBodyCapped(res, MAX_DISCOVERY_BODY_BYTES)).slice(
+          0,
+          DISCOVERY_DETAIL_MAX_CHARS,
+        );
+      } catch {
+        preview = ""; // diagnostic body read failed — keep the status error
+      }
+      throw new DiscoveryHttpError(url, res.status, preview);
     }
-    return (await res.json()) as T;
+    return (await parseJsonBody(res, MAX_DISCOVERY_BODY_BYTES)) as T;
   }
 
   return {
@@ -292,8 +417,33 @@ function usablePool(pool: readonly CredentialPoolEntry[]): CredentialPoolEntry[]
 }
 
 type PoolDiscoveryResult =
-  | { ok: true; data: { id?: string }[]; keyLabel?: string }
+  | { ok: true; data: { id: string }[]; keyLabel?: string }
   | { ok: false; status: number; attempted: number };
+
+/**
+ * Validate an external `/models` payload: it must be an object whose `data`
+ * field is an array; entries without a non-empty string `id` (and a bare
+ * `models/` namespace with nothing after it) are skipped as malformed rather
+ * than trusted.
+ */
+function parseExternalModels(body: unknown): { id: string }[] {
+  if (body === null || typeof body !== "object" || Array.isArray(body)) {
+    throw new Error("Malformed discovery response: expected a JSON object");
+  }
+  const data = (body as { data?: unknown }).data;
+  if (!Array.isArray(data)) {
+    throw new Error("Malformed discovery response: data must be an array");
+  }
+  const models: { id: string }[] = [];
+  for (const item of data) {
+    if (item === null || typeof item !== "object") continue;
+    const id = (item as { id?: unknown }).id;
+    if (typeof id !== "string") continue;
+    if (id.trim() === "" || id === "models/") continue;
+    models.push({ id });
+  }
+  return models;
+}
 
 /**
  * Fetch a /models discovery endpoint walking a credential pool in order: the
@@ -321,8 +471,12 @@ async function fetchModelsWithPool(
       redirect: "manual",
     });
     if (res.ok) {
-      const body = (await res.json()) as { data?: { id?: string }[] };
-      return { ok: true, data: body.data ?? [], ...(entry.label ? { keyLabel: entry.label } : {}) };
+      const body = await parseJsonBody(res, MAX_DISCOVERY_BODY_BYTES);
+      return {
+        ok: true,
+        data: parseExternalModels(body),
+        ...(entry.label ? { keyLabel: entry.label } : {}),
+      };
     }
     lastStatus = res.status;
     if (res.status !== 401 && res.status !== 403) {
@@ -468,7 +622,7 @@ export async function discoverExternalCatalog(
               statuses.push({
                 source: sourceId,
                 state: "error",
-                detail: errorMessage(err),
+                detail: sanitizeSourceDetail(err),
               });
             }
           }),
@@ -571,7 +725,7 @@ export async function discoverExternalCatalog(
         statuses.push({
           source: providerKey,
           state: "error",
-          detail: errorMessage(err),
+          detail: sanitizeSourceDetail(err),
         });
       }
     }),
@@ -681,7 +835,7 @@ export async function discoverCatalog(
           sources.push({
             source: `bedrock:${region.key}`,
             state: "error",
-            detail: errorMessage(err),
+            detail: sanitizeSourceDetail(err),
           });
           return [];
         }
