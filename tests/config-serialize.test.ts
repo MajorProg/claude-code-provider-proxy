@@ -381,7 +381,98 @@ describe("serializeConfig credential pools", () => {
     expect(JSON.stringify(out).includes(ENV.DEEPSEEK_API_KEY)).toBe(false);
   });
 
-  test("a labeled singleton stays an array; an unlabeled one flattens", () => {
+  test("accountScoped round-trips; absent stays absent; a non-boolean fails validation", () => {
+    const cfg = validateConfig({
+      ...BASE,
+      providers: {
+        zai: {
+          type: "anthropic",
+          credentials: [
+            { credential: ENV.DEEPSEEK_API_KEY, label: "primary" },
+            { credential: ENV.PROXY_INBOUND_KEY, label: "secondary" },
+          ],
+          accountScoped: true,
+          auth: "bearer",
+          baseUrl: "https://api.z.ai/api/anthropic",
+          countTokens: true,
+          modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        },
+      },
+    });
+    expect(cfg.providers.external.zai?.accountScoped).toBe(true);
+    const out = serializeConfig(cfg, ENV);
+    const zai = (out.providers as Record<string, Record<string, unknown>>).zai;
+    expect(zai?.accountScoped).toBe(true);
+    // Re-validating the serialized output round-trips the flag.
+    expect(validateConfig(out).providers.external.zai?.accountScoped).toBe(true);
+
+    expect(() =>
+      validateConfig({
+        ...BASE,
+        providers: {
+          zai: {
+            type: "anthropic",
+            credential: "k",
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+            accountScoped: "yes",
+          },
+        },
+      }),
+    ).toThrow(/accountScoped must be a boolean/);
+  });
+
+  test("passthroughOutputConfig / mapThinkingDisabledToLow round-trip; absent stays absent", () => {
+    const base = {
+      ...BASE,
+      providers: {
+        meta: {
+          type: "anthropic",
+          credential: ENV.PROXY_INBOUND_KEY,
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          countTokens: true,
+          passthroughOutputConfig: true,
+          mapThinkingDisabledToLow: true,
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+    };
+    const cfg = validateConfig(base);
+    expect(cfg.providers.external.meta?.passthroughOutputConfig).toBe(true);
+    expect(cfg.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+    const out = serializeConfig(cfg, ENV);
+    const meta = (out.providers as Record<string, Record<string, unknown>>).meta;
+    expect(meta?.passthroughOutputConfig).toBe(true);
+    expect(meta?.mapThinkingDisabledToLow).toBe(true);
+    // Re-validating the serialized output round-trips both flags.
+    const again = validateConfig(out);
+    expect(again.providers.external.meta?.passthroughOutputConfig).toBe(true);
+    expect(again.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+
+    // Absent flags stay absent (omit-if-false shape).
+    const absent = validateConfig({
+      ...BASE,
+      providers: {
+        meta: {
+          type: "anthropic",
+          credential: "k",
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          countTokens: true,
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+    });
+    const outAbsent = serializeConfig(absent, ENV);
+    const metaAbsent = (outAbsent.providers as Record<string, Record<string, unknown>>).meta;
+    expect("passthroughOutputConfig" in (metaAbsent ?? {})).toBe(false);
+    expect("mapThinkingDisabledToLow" in (metaAbsent ?? {})).toBe(false);
+  });
+
+  test("a labeled or named singleton stays an array; an unlabeled one flattens", () => {
     const cfg = validateConfig({
       ...BASE,
       providers: {
@@ -401,6 +492,14 @@ describe("serializeConfig credential pools", () => {
           countTokens: false,
           modelsUrl: "https://b.example.com/models",
         },
+        c: {
+          type: "anthropic",
+          credentials: [{ credential: "lone-key-3", name: "Chimera Developer 2" }],
+          auth: "bearer",
+          baseUrl: "https://c.example.com",
+          countTokens: false,
+          modelsUrl: "https://c.example.com/models",
+        },
       },
     });
     const out = serializeConfig(cfg, {});
@@ -408,6 +507,10 @@ describe("serializeConfig credential pools", () => {
     expect(providers.a?.credentials).toEqual([{ credential: "lone-key", label: "sponsor" }]);
     expect(providers.b?.credential).toBe("lone-key-2");
     expect(providers.b?.credentials).toBeUndefined();
+    // A display name alone also forces (and round-trips through) the array form.
+    expect(providers.c?.credentials).toEqual([
+      { credential: "lone-key-3", name: "Chimera Developer 2" },
+    ]);
   });
 
   test('an empty pool round-trips as credential:"" (next boot still loads)', () => {
@@ -498,6 +601,6 @@ describe("serializeConfig virtualModels + maxFailoverAttempts", () => {
     const cfg = validateConfig(rest);
     const out = serializeConfig(cfg, {});
     expect("virtualModels" in out).toBe(false);
-    expect(out.maxFailoverAttempts).toBe(4);
+    expect(out.maxFailoverAttempts).toBe(8);
   });
 });

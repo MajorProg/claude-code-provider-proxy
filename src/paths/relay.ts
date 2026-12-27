@@ -86,11 +86,16 @@ export const DEFAULT_MAX_BODY_BYTES = 25 * 1024 * 1024; // 25 MiB
  *
  * Falls back to `req.text()` when the body is not a readable stream (e.g. a
  * synthetic Request in tests), still honoring the Content-Length fast path.
+ *
+ * Returns the decoded text AND the raw byte length of the body. The byte count
+ * is computed here anyway (it is what the cap is enforced against), so surfacing
+ * it saves a caller a second `byteLength` pass over the same body — the capture
+ * layer uses it to skip storing a `messages` payload for an oversized request.
  */
 export async function readBodyWithLimit(
   req: { headers: { get(name: string): string | null }; body?: unknown; text(): Promise<string> },
   maxBytes: number = DEFAULT_MAX_BODY_BYTES,
-): Promise<string> {
+): Promise<{ text: string; bytes: number }> {
   const declared = req.headers.get("content-length");
   if (declared !== null) {
     const n = Number(declared);
@@ -105,10 +110,11 @@ export async function readBodyWithLimit(
   if (!body || typeof (body as ReadableStream).getReader !== "function") {
     // No stream available (test Request / already-buffered): read then check.
     const text = await req.text();
-    if (byteLength(text) > maxBytes) {
+    const bytes = byteLength(text);
+    if (bytes > maxBytes) {
       throw new PayloadTooLargeError(`Request body exceeds the ${maxBytes}-byte limit`);
     }
-    return text;
+    return { text, bytes };
   }
 
   const reader = (body as ReadableStream<Uint8Array>).getReader();
@@ -139,7 +145,7 @@ export async function readBodyWithLimit(
     buf.set(c, off);
     off += c.byteLength;
   }
-  return new TextDecoder().decode(buf);
+  return { text: new TextDecoder().decode(buf), bytes: total };
 }
 
 /** UTF-8 byte length of a string without allocating a Buffer copy per call. */
@@ -222,7 +228,25 @@ export function toolResultContentToString(content: unknown): string {
  */
 export const MAX_JSON_DEPTH = 64;
 
-/** Throw `BadRequestError` if a parsed value nests deeper than `MAX_JSON_DEPTH`. */
+/**
+ * Keys that, if present as own properties on a parsed object, enable
+ * prototype-pollution attacks (`__proto__`) or let crafted input reach the
+ * prototype chain via later property access (`constructor`, `prototype`).
+ */
+const POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+/**
+ * Walk a parsed value ONCE, enforcing the depth cap (SEC-3) and stripping
+ * prototype-pollution keys (SEC-2) in the SAME traversal. Iterating `Object.keys`
+ * (rather than `Object.values`) lets us `delete` a dangerous key as we reach it
+ * without disturbing the iteration — `Object.keys` returns a snapshot array, and
+ * the value under a stripped key is dropped whole so it never needs descending.
+ *
+ * Folding the two passes together is the point: the inbound body used to be
+ * traversed TWICE (a `JSON.parse` reviver over every node, then this depth walk),
+ * which measured 2.5–2.8× a plain parse on every request, and the request body
+ * is re-sent in full on every turn.
+ */
 function assertJsonDepth(value: unknown, label: string, depth = 0): void {
   if (depth > MAX_JSON_DEPTH) {
     throw new BadRequestError(`${label} nests deeper than the ${MAX_JSON_DEPTH}-level limit`);
@@ -230,14 +254,23 @@ function assertJsonDepth(value: unknown, label: string, depth = 0): void {
   if (Array.isArray(value)) {
     for (const item of value) assertJsonDepth(item, label, depth + 1);
   } else if (value !== null && typeof value === "object") {
-    for (const v of Object.values(value)) assertJsonDepth(v, label, depth + 1);
+    const obj = value as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+      if (POLLUTION_KEYS.has(key)) {
+        delete obj[key];
+        continue;
+      }
+      assertJsonDepth(obj[key], label, depth + 1);
+    }
   }
 }
 
 export function parseJsonObject(raw: string, label = "Request body"): JsonObject {
   let parsed: unknown;
   try {
-    parsed = parseJsonSafe(raw);
+    // A PLAIN parse — no reviver. The prototype-pollution strip happens inside
+    // the depth walk below, so the body is traversed once, not twice.
+    parsed = JSON.parse(raw);
   } catch {
     throw new BadRequestError(`${label} is not valid JSON`);
   }
@@ -249,19 +282,16 @@ export function parseJsonObject(raw: string, label = "Request body"): JsonObject
 }
 
 /**
- * Keys that, if present as own properties on a parsed object, enable
- * prototype-pollution attacks (`__proto__`) or let crafted input reach the
- * prototype chain via later property access (`constructor`, `prototype`).
- */
-const POLLUTION_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-/**
  * `JSON.parse` with a reviver that strips prototype-pollution keys anywhere in
  * the tree (SEC-2). `JSON.parse('{"__proto__":{...}}')` creates an *own*
  * property literally named `__proto__` (not a prototype mutation), but code that
  * later spreads/copies or does `obj[k] = ...` can promote it into a real
  * pollution vector — so we drop these keys at the boundary. The reviver returns
  * `undefined` for a dangerous key, which removes it from the result.
+ *
+ * Used for upstream RESPONSE bodies, whose root need not be an object and is
+ * validated separately. The inbound request path uses {@link parseJsonObject},
+ * which folds the strip into its depth walk so the tree is visited once.
  */
 export function parseJsonSafe(raw: string): unknown {
   return JSON.parse(raw, (key, value) => (POLLUTION_KEYS.has(key) ? undefined : value));
@@ -402,6 +432,31 @@ export function assertInboundLimits(
 }
 
 /**
+ * Known upstream rejection classes — a stable slug for a recognisable upstream
+ * 4xx body, so the error log line carries a filterable `upstreamErrorClass`
+ * instead of only raw text. Extensible: add patterns here as they surface.
+ */
+const UPSTREAM_ERROR_CLASS_PATTERNS: readonly { readonly cls: string; readonly re: RegExp }[] = [
+  {
+    // Meta Model API rejects `thinking: {type: "disabled"}` (reasoning_effort
+    // "none") on its reasoning models: `reasoning_effort 'none' is not
+    // supported for model '…'`. A client-side request-shape problem (not a
+    // proxy fault, not a 5xx): mark the class so it is visible in logs.
+    cls: "reasoning_disabled_unsupported",
+    re: /reasoning[_\s-]?effort\s+['"]none['"]\s+is not supported/i,
+  },
+];
+
+/** Classify an upstream error body into a known class slug, or undefined. */
+export function classifyUpstreamError(status: number, body: string): string | undefined {
+  if (status < 400 || status >= 500) return undefined;
+  for (const { cls, re } of UPSTREAM_ERROR_CLASS_PATTERNS) {
+    if (re.test(body)) return cls;
+  }
+  return undefined;
+}
+
+/**
  * Assert an upstream response is OK (and optionally has a body). On failure,
  * read the upstream body (best-effort) and throw a typed UpstreamError carrying
  * the route/model context for logs. Consolidates the 6 identical
@@ -417,9 +472,11 @@ export async function assertUpstreamOk(
   const bodyMissing = options?.requireBody === true && !upstream.body;
   if (upstream.ok && !bodyMissing) return;
   const errText = await upstream.text().catch(() => "");
+  const upstreamErrorClass = classifyUpstreamError(upstream.status, errText);
   throw new UpstreamError(upstream.status, `Upstream ${upstream.status}`, {
     upstreamBody: errText,
     context: { route: route.path, model: route.invocationId },
+    ...(upstreamErrorClass !== undefined ? { upstreamErrorClass } : {}),
   });
 }
 
@@ -467,16 +524,32 @@ export function relayHeadersFrom(
 /** Headers relayed verbatim from a passthrough upstream response. */
 export const PASSTHROUGH_RELAY_HEADERS = ["content-type", "cache-control"] as const;
 
+/** Options for {@link irToAnthropicResponse}. */
+export interface IrToAnthropicOptions {
+  /**
+   * Set when the source wire reports input tokens INCLUSIVE of the cached
+   * subset (the OpenAI convention: `prompt_tokens` covers everything, with
+   * `prompt_tokens_details.cached_tokens` as the cached part). The Anthropic
+   * face must report `input_tokens` EXCLUDING cached reads, so the emitter
+   * subtracts `cacheReadInputTokens` before emitting. Sources that already
+   * exclude cached tokens (Converse) leave this unset.
+   */
+  inputTokensIncludeCached?: boolean;
+}
+
 /**
  * Serialize a provider-neutral IR response into an Anthropic Messages JSON body.
  *
  * Shared by Path C (converse) and Path M (mantle) — both produce the identical
  * envelope and content-block mapping. Prompt-cache usage counters
  * (`cache_read_input_tokens` / `cache_creation_input_tokens`) are emitted only
- * when the IR carries them; the mantle IR never sets them, so mantle output
- * stays flat `{ input_tokens, output_tokens }` — behavior preserved.
+ * when the IR carries them.
  */
-export function irToAnthropicResponse(ir: IRResponse, model: string): JsonObject {
+export function irToAnthropicResponse(
+  ir: IRResponse,
+  model: string,
+  opts?: IrToAnthropicOptions,
+): JsonObject {
   const content = ir.content.map((b) => {
     switch (b.type) {
       case "text":
@@ -504,7 +577,12 @@ export function irToAnthropicResponse(ir: IRResponse, model: string): JsonObject
     }
   });
   const usage: Record<string, number> = {
-    input_tokens: ir.usage.inputTokens,
+    // OpenAI-wire sources set inputTokensIncludeCached (prompt_tokens covers
+    // everything); Anthropic semantics want input_tokens WITHOUT cached reads.
+    input_tokens:
+      opts?.inputTokensIncludeCached === true && ir.usage.cacheReadInputTokens !== undefined
+        ? Math.max(0, ir.usage.inputTokens - ir.usage.cacheReadInputTokens)
+        : ir.usage.inputTokens,
     output_tokens: ir.usage.outputTokens,
   };
   if (ir.usage.cacheReadInputTokens !== undefined) {

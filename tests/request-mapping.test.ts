@@ -282,6 +282,34 @@ describe("anthropicToOpenAIRequest", () => {
     expect(toolMsg).toEqual({ role: "tool", tool_call_id: "tc1", content: "42" });
   });
 
+  test("assistant tool_use with an accompanying image keeps an OpenAI content-part array", () => {
+    const body = anthropicToOpenAIRequest(
+      {
+        model: "m",
+        messages: [
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "see this" },
+              {
+                type: "image",
+                source: { type: "base64", media_type: "image/png", data: "AAAA" },
+              },
+              { type: "tool_use", id: "tc1", name: "calc", input: {} },
+            ],
+          },
+        ],
+      } as never,
+      "m",
+    );
+    const assistant = body.messages.find((m) => m.role === "assistant");
+    expect(Array.isArray(assistant?.content)).toBe(true);
+    expect(assistant?.content).toEqual([
+      { type: "text", text: "see this" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+    ]);
+  });
+
   test("TC8: assistant tool_use with NO text sets content:null explicitly", () => {
     const body = anthropicToOpenAIRequest(
       {

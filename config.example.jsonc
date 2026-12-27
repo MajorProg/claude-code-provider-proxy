@@ -20,7 +20,13 @@
   // Catalog refresh cadence (DESIGN §7.4)
   "refreshIntervalMinutes": 60,
 
-  // Optional: retry Claude on Mantle if runtime rejects (DESIGN §5.4). Default off.
+  // Optional (default off): a ROUTE-TIME fallback for Claude models that cannot
+  // be resolved on the Converse backend at all — absent from the converse
+  // catalog, or with neither an inference profile nor on-demand support. When
+  // on, such a Claude model is routed over Mantle's native Anthropic
+  // passthrough (Path P) instead of returning 404. This is NOT a retry after a
+  // runtime rejection (DESIGN §5.4); it fires only when the forward Converse
+  // route cannot be resolved before the request is sent.
   "claudeFallbackToMantle": false,
 
   // Region families -> concrete AWS regions (DESIGN §5.2, §10)
@@ -68,16 +74,47 @@
       // Credential pool (docs/VIRTUAL_MODELS.md): request-time failover walks these
       // in order (401/403/429 or connect failure, pre-stream). Empty "${VAR:-}"
       // entries are filtered — an entirely-empty pool just skips the provider.
+      // "label" is the machine identity (logs, cooldowns); optional "name" is a
+      // human-readable account/plan label shown in the Providers UI, e.g.
+      //   { "credential": "${ZAI_API_KEY:-}", "label": "primary", "name": "Chimera Developer 2" }
       "credentials": [
-        { "credential": "${ZAI_API_KEY:-}", "label": "primary" },
+        { "credential": "${ZAI_API_KEY:-}", "label": "primary", "name": "Personal" },
         { "credential": "${ZAI_API_KEY_SECONDARY:-}", "label": "secondary" },
-        { "credential": "${ZAI_API_KEY_TERTIARY:-}", "label": "tertiary" }
+        { "credential": "${ZAI_API_KEY_TERTIARY:-}", "label": "tertiary" },
+        { "credential": "${ZAI_API_KEY_QUATERNARY:-}", "label": "quaternary" },
+        { "credential": "${ZAI_API_KEY_QUINARY:-}", "label": "quinary" }
       ],
+      // All pool keys belong to the SAME z.ai account: an account-level 429
+      // (quota-reset stamp 1308/1310/1316-1321, Fair-Usage 1313) benches the
+      // WHOLE pool at once instead of cascading one 429 per key. Leave this
+      // OFF for pools that span multiple accounts.
+      "accountScoped": false,
       "auth": "bearer",
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
       "modelsUrl": "https://api.z.ai/api/paas/v4/models"
     },
+    // ALTERNATIVE: z.ai over its OpenAI-compatible wire (chat/completions).
+    // Swap the block above to type "openai" + this origin and add "zaiWire"
+    // to unlock the z.ai-specific semantics: Preserved Thinking (assistant
+    // reasoning replay + clear_thinking activation), ccpp_reasoning_effort →
+    // z.ai reasoning_effort, request_id correlation (echoed back as
+    // x-ccpp-upstream-request-id), typed stream-error finish_reasons, and a
+    // required max_tokens (z.ai would default a missing field to a very
+    // large output budget). The regex lists are OPERATOR-side z.ai research
+    // (2026-10): which model families are forced-thinking / effort-capable —
+    // they are config, not code. ,"zai-openai": {
+    //   "type": "openai",
+    //   "credential": "${ZAI_API_KEY:-}",
+    //   "auth": "bearer",
+    //   "baseUrl": "https://api.z.ai/api/paas/v4",
+    //   "countTokens": false,
+    //   "modelsUrl": "https://api.z.ai/api/paas/v4/models",
+    //   "zaiWire": {
+    //     "forcedThinkingModels": ["^glm-4\\.7(?![\\d])", "^glm-5\\.3(?![\\d])"],
+    //     "reasoningEffortModels": ["^glm-5\\.[2-9]", "^glm-[6-9]"]
+    //   }
+    // }
     "deepseek": {
       "type": "anthropic",
       "credential": "${DEEPSEEK_API_KEY:-}",
@@ -100,28 +137,60 @@
       "region": "ap-southeast-1",
       "countTokens": true,
       "modelsUrl": "https://${DASHSCOPE_WORKSPACE_ID_INTL:-}.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1/models"
-    }
+    },
     //
-    // OpenAI-compatible router (EU data residency). type "openai" → the proxy
-    // translates Anthropic <-> OpenAI and calls {baseUrl}/chat/completions:
-    // ,"eurouter": {
-    //   "type": "openai",
-    //   "credential": "${EUROUTER_API_KEY}",
-    //   "auth": "bearer",
-    //   "baseUrl": "https://api.eurouter.ai/v1",
-    //   "countTokens": false,
-    //   "modelsUrl": "https://api.eurouter.ai/v1/models"
-    // }
+    // EUrouter — OpenAI-compatible router (EU data residency). type "openai" →
+    // the proxy translates Anthropic <-> OpenAI and calls {baseUrl}/chat/completions.
+    // Inert until EUROUTER_API_KEY is set in .env.
+    "eurouter": {
+      "type": "openai",
+      "credential": "${EUROUTER_API_KEY:-}",
+      "auth": "bearer",
+      "baseUrl": "https://api.eurouter.ai/v1",
+      "countTokens": false,
+      "modelsUrl": "https://api.eurouter.ai/v1/models"
+    },
+    //
+    // Google Gemini — Google's OpenAI-compatible surface (v1beta/openai). No
+    // Anthropic count_tokens; discovery returns `models/…` ids, the prefix is
+    // stripped. Inert until GEMINI_API_KEY is set in .env.
+    "gemini": {
+      "type": "openai",
+      "credential": "${GEMINI_API_KEY:-}",
+      "auth": "bearer",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "countTokens": false,
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models"
+    },
+    //
+    // Meta Model API (dev.meta.ai; keys start `LLM_…`) — exposes an
+    // Anthropic-Messages-compatible endpoint, so it rides the passthrough path
+    // (type "anthropic") incl. count_tokens. It is the one passthrough target
+    // verified to accept `output_config` (effort low..max, default max):
+    // passthroughOutputConfig forwards it instead of stripping; the reasoning
+    // models cannot disable reasoning, so mapThinkingDisabledToLow rewrites
+    // a client `thinking:{type:"disabled"}` to `output_config.effort:"low"`.
+    // Inert until META_API_KEY is set.
+    "meta": {
+      "type": "anthropic",
+      "credential": "${META_API_KEY:-}",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "passthroughOutputConfig": true,
+      "mapThinkingDisabledToLow": true,
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    },
     //
     // Mistral (OpenAI-compatible):
-    // ,"mistral": {
-    //   "type": "openai",
-    //   "credential": "${MISTRAL_API_KEY}",
-    //   "auth": "bearer",
-    //   "baseUrl": "https://api.mistral.ai/v1",
-    //   "countTokens": false,
-    //   "modelsUrl": "https://api.mistral.ai/v1/models"
-    // }
+    "mistral": {
+      "type": "openai",
+      "credential": "${MISTRAL_API_KEY:-}",
+      "auth": "bearer",
+      "baseUrl": "https://api.mistral.ai/v1",
+      "countTokens": false,
+      "modelsUrl": "https://api.mistral.ai/v1/models"
+    }
     //
     // Moonshot / Kimi (native Anthropic endpoint, bearer; no count_tokens):
     // ,"moonshot": {
@@ -141,13 +210,51 @@
     "enabled": true,
     "dir": "./logs",
     "systemDir": "system",
-    "sessionDir": "sessions"
+    "sessionDir": "sessions",
+    // Compress turn bodies AT WRITE (zstd). Default true. When false, bodies
+    // are stored as plain `.json` — readable on disk, but roughly 4x larger.
+    // Readers branch on the stored extension, so flipping this never strands
+    // bodies written under the other setting. `minAgeMinutes` is legacy and
+    // ignored (there is no background sweep anymore).
+    "compression": { "enabled": true, "minAgeMinutes": 10 },
+    // Capture modules, independently switchable (both require "enabled": true):
+    //  - systemPrompts: the DEDUPED instruction surface — system prompt, tool
+    //    schemas and injected instruction envelopes — recorded in the prompt
+    //    library. Content-addressed, so N turns under one surface cost one copy.
+    //  - chatTurns: per-turn records and body files. OFF by default: a turn body
+    //    carries the WHOLE conversation, so a session of N turns stores O(N^2)
+    //    bytes and a busy log tree grows fast.
+    "capture": { "systemPrompts": true, "chatTurns": false },
+    // Retention window for turn BODIES, in days (0 = keep forever). Pruned
+    // bodies set body_state="pruned"; index rows are kept. This applies to
+    // CHAT TURN BODIES ONLY — the prompt library (system prompts, tool schemas,
+    // injected envelopes) is NEVER pruned and has no expiry of any kind.
+    "retentionDays": 30,
+    // Per-turn body byte cap (8 MiB). Larger bodies are written clipped and
+    // marked body_state="truncated".
+    "maxTurnBytes": 8388608,
+    // Global in-flight body byte budget (256 MiB). Under pressure the writer
+    // sheds bodies (body_state="shed") while always recording metadata.
+    "inFlightBudgetBytes": 268435456,
+    // Max delay before a batched index commit is flushed.
+    "indexFlushMs": 250,
+    // zstd level for turn bodies (3 is the measured sweet spot; never 19).
+    "zstdLevel": 3
   },
 
   // Built-in chat test page at /chat (enabled by default for a local pod). The
   // browser calls the server-side /api/chat endpoint — NO credential is ever
   // placed in the HTML. Localhost-only.
   "chatPage": { "enabled": true },
+
+  // Optional inbound request-shape caps (SEC-4). Rejected with 400 before any
+  // translation runs. The values below are the built-in defaults; omit the
+  // block (or any field) to keep them.
+  "limits": {
+    "maxMessages": 100000,
+    "maxContentBlocksPerMessage": 10000,
+    "maxTools": 1000
+  },
 
   // Virtual model tiers (docs/VIRTUAL_MODELS.md): quality-tier aliases Claude Code
   // pins its env vars to (see .env.example). Each tier resolves to the FIRST
@@ -158,25 +265,30 @@
   // Reorder the arrays to change provider/model priority.
   "virtualModels": {
     "sonnet-like": [
-      "zai.anthropic.global.glm-5.3",
-      "alibaba.anthropic.ap-southeast-1.qwen3-coder-480b-a35b-instruct",
-      "bedrock.mantle.us.zai.glm-5"
+      "deepseek.anthropic.global.deepseek-flash",
+      "meta.anthropic.global.muse-ember-1.1"
     ],
     "haiku-like": [
-      "zai.anthropic.global.glm-5.3-flash",
-      "alibaba.anthropic.ap-southeast-1.qwen3-coder-flash",
-      "bedrock.mantle.us.zai.glm-4.7-flash"
+      "meta.anthropic.global.muse-ember-1.1",
+      "deepseek.anthropic.global.deepseek-flash"
     ],
     "opus-like": [
-      "alibaba.anthropic.ap-southeast-1.qwen3.8-max-0902",
-      "bedrock.mantle.us.moonshotai.kimi-k2.5",
-      "zai.anthropic.global.glm-5.3"
+      "zai.anthropic.global.glm-5.4",
+      "deepseek.anthropic.global.deepseek-v4-pro",
+      "eurouter.openai.global.kimi-k3.1-pro"
+    ],
+    "fable-like": [
+      "zai.anthropic.global.glm-5.4",
+      "deepseek.anthropic.global.deepseek-v4-pro",
+      "eurouter.openai.global.kimi-k3.1-pro"
     ]
   },
 
   // Total upstream attempts (candidates x pool keys) per request before the
-  // last error is relayed. Default 4.
-  "maxFailoverAttempts": 4,
+  // last error is relayed. Default 8 — keep it >= your largest tier plan
+  // (pool keys of candidate 1 + candidates 2..n), or later keys/candidates
+  // are never tried.
+  "maxFailoverAttempts": 8,
 
   // Audible terminal alert when the serving ACCOUNT changes (failover to the
   // next key, cooldown expiry reinstating a key, a tier shifting providers):

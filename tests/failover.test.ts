@@ -12,7 +12,12 @@
 import { describe, expect, test } from "bun:test";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { UpstreamError } from "../src/errors.ts";
-import { CredentialCooldownStore, isContextTooLong } from "../src/failover.ts";
+import {
+  COOLDOWN_JITTER_MS,
+  COOLDOWN_MS,
+  CredentialCooldownStore,
+  isContextTooLong,
+} from "../src/failover.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { type Runtime, createFetchHandler } from "../src/server.ts";
 import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
@@ -24,7 +29,7 @@ const ZAI_POOL = [
   { credential: "secondary-key", label: "secondary" },
 ];
 
-function makeConfig(maxFailoverAttempts?: number): ProxyConfig {
+function makeConfig(maxFailoverAttempts?: number, zaiAccountScoped?: boolean): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
@@ -37,6 +42,7 @@ function makeConfig(maxFailoverAttempts?: number): ProxyConfig {
       zai: {
         type: "anthropic",
         credentials: ZAI_POOL,
+        ...(zaiAccountScoped ? { accountScoped: true } : {}),
         auth: "bearer",
         baseUrl: "https://api.z.ai/api/anthropic",
         countTokens: true,
@@ -66,7 +72,7 @@ function makeRuntime(config: ProxyConfig): Runtime {
     config,
     tokenProvider: null,
     catalogManager: { current: () => catalog, stop: () => {} },
-    logStore: { isEnabled: () => false },
+    logStore: { isEnabled: () => false, captureActive: () => false },
   };
   return runtime as unknown as Runtime;
 }
@@ -148,6 +154,29 @@ describe("pre-stream failover via createFetchHandler", () => {
     }
   });
 
+  test("non-streaming 429: exactly ONE fetch per attempt (postJson no longer absorbs it)", async () => {
+    // A 429 is the upstream's decision about the credential/account, so the
+    // engine advances immediately instead of re-sending the body on the same
+    // key (which would hammer the rate limiter up to 3x per pool key).
+    const mock = installFetchMock([
+      { status: 429, json: {} },
+      { status: 429, json: {} },
+      { status: 200, json: ANTHROPIC_OK },
+    ]);
+    try {
+      const res = await handler()(
+        postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      );
+      expect(res.status).toBe(200);
+      // zai primary, zai secondary, alibaba — one fetch each, NOT 2 internal
+      // retries on top of every attempt.
+      expect(mock.requests).toHaveLength(3);
+      expect(mock.requests[2]?.headers["x-api-key"]).toBe("alibaba-key");
+    } finally {
+      mock.restore();
+    }
+  });
+
   test("connect exhaustion advances to the next attempt (key)", async () => {
     // postJson retries network errors 3x per attempt — three error specs exhaust
     // zai's primary key at the connect level; the next attempt (zai secondary)
@@ -216,6 +245,105 @@ describe("pre-stream failover via createFetchHandler", () => {
     } finally {
       mock.restore();
     }
+  });
+
+  // Regression (live 2026-10-12): the shipped zai pool has FIVE keys, but the
+  // old default cap of 4 truncated the plan mid-pool — the quinary key was
+  // never tried, and in a tier the zai slots alone consumed the whole cap so
+  // failover to the next candidate never happened.
+  describe("default cap covers the full 5-key pool (shipped .env shape)", () => {
+    const POOL5 = ["primary", "secondary", "tertiary", "quaternary", "quinary"].map((label) => ({
+      credential: `${label}-key`,
+      label,
+    }));
+
+    function config5(): ProxyConfig {
+      return validateConfig({
+        server: { host: "127.0.0.1", port: 8787 },
+        inboundAuth: { keys: [KEY] },
+        primaryRegion: "us",
+        profilePreference: "global",
+        refreshIntervalMinutes: 60,
+        claudeFallbackToMantle: false,
+        regions: [{ key: "us", awsRegion: "us-east-1" }],
+        providers: {
+          zai: {
+            type: "anthropic",
+            credentials: POOL5,
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+          alibaba: {
+            type: "anthropic",
+            credential: "alibaba-key",
+            auth: "x-api-key",
+            baseUrl: "https://dashscope-intl.aliyuncs.com/apps/anthropic",
+            countTokens: true,
+            modelsUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+          },
+        },
+        virtualModels: {
+          "sonnet-like": ["zai.anthropic.global.glm-5.3", "alibaba.anthropic.global.qwen3-max"],
+        },
+        // maxFailoverAttempts intentionally ABSENT -> exercises the default.
+        logging: { enabled: false },
+        chatPage: { enabled: false },
+      });
+    }
+
+    test("the fifth (quinary) key still gets its attempt under the default cap", async () => {
+      const mock = installFetchMock([
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 200, json: ANTHROPIC_OK },
+      ]);
+      try {
+        const res = await handler(config5())(
+          postMessages({
+            model: TIER,
+            max_tokens: 16,
+            ...STREAMING,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        );
+        expect(res.status).toBe(200);
+        expect(mock.requests).toHaveLength(5);
+        expect(mock.requests[4]?.headers.authorization).toBe("Bearer quinary-key");
+      } finally {
+        mock.restore();
+      }
+    });
+
+    test("after the whole pool 429s, the tier still reaches the next candidate", async () => {
+      const mock = installFetchMock([
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 429, json: {} },
+        { status: 200, json: ANTHROPIC_OK },
+      ]);
+      try {
+        const res = await handler(config5())(
+          postMessages({
+            model: TIER,
+            max_tokens: 16,
+            ...STREAMING,
+            messages: [{ role: "user", content: "hi" }],
+          }),
+        );
+        expect(res.status).toBe(200);
+        expect(mock.requests).toHaveLength(6);
+        expect(mock.requests[5]?.url).toContain("dashscope-intl.aliyuncs.com");
+        expect(mock.requests[5]?.headers["x-api-key"]).toBe("alibaba-key");
+      } finally {
+        mock.restore();
+      }
+    });
   });
 
   test("count_tokens through a virtual tier failovers across keys", async () => {
@@ -307,6 +435,13 @@ describe("isContextTooLong", () => {
     expect(isContextTooLong(err400("prompt is too long for this model"))).toBe(true);
   });
 
+  test("z.ai 1261 'Prompt too long' matches (documented wording has no 'is')", () => {
+    expect(isContextTooLong(err400('{"error":{"code":"1261","message":"Prompt too long"}}'))).toBe(
+      true,
+    );
+    expect(isContextTooLong(err400("[1261][Prompt too long][x]"))).toBe(true);
+  });
+
   test("'too many tokens' message matches", () => {
     expect(isContextTooLong(err400("too many tokens in input"))).toBe(true);
   });
@@ -380,6 +515,36 @@ describe("context-too-long failover", () => {
       expect(mock.requests[0]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages");
       expect(mock.requests[1]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages");
       expect(mock.requests[1]?.headers.authorization).toBe("Bearer secondary-key");
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("z.ai 1261 'Prompt too long' 400 advances to the next candidate", async () => {
+    const ZAI_1261 = {
+      status: 400,
+      json: {
+        type: "error",
+        error: {
+          type: "invalid_request_error",
+          code: "1261",
+          message: "[1261][Prompt too long][x]",
+        },
+      },
+    };
+    const mock = installFetchMock([ZAI_1261, ZAI_1261, { status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handler()(
+        postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      );
+      expect(res.status).toBe(200);
+      // Both zai keys reject with the documented context-length wording, then
+      // the alibaba candidate (larger window) serves.
+      expect(mock.requests.map((r) => r.url)).toEqual([
+        "https://api.z.ai/api/anthropic/v1/messages",
+        "https://api.z.ai/api/anthropic/v1/messages",
+        "https://dashscope-intl.aliyuncs.com/apps/anthropic/v1/messages",
+      ]);
     } finally {
       mock.restore();
     }
@@ -497,6 +662,44 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     }
   });
 
+  test("snapshot() lists benched keys with provider/label/untilMs; empty when clean", () => {
+    const store = new CredentialCooldownStore();
+    expect(store.snapshot()).toEqual([]);
+    store.mark("zai", "primary", undefined, () => 0);
+    store.mark("alibaba", "default", undefined, () => 0);
+    const snap = store.snapshot();
+    expect(snap).toHaveLength(2);
+    const zai = snap.find((e) => e.provider === "zai");
+    expect(zai?.label).toBe("primary");
+    expect(zai?.untilMs).toBe(store.degradedUntil("zai", "primary") ?? 0);
+    const alibaba = snap.find((e) => e.provider === "alibaba");
+    expect(alibaba?.label).toBe("default");
+    store.clear();
+    expect(store.snapshot()).toEqual([]);
+  });
+
+  test("quotaSnapshot keeps the REAL reset stamp after clamping, and blind marks record no stamp", () => {
+    const store = new CredentialCooldownStore();
+    const weeklyReset = Date.now() + 4 * 24 * 3600 * 1000; // days out -> clamped cooldown
+    store.mark("zai", "primary", weeklyReset, () => 0);
+    store.mark("zai", "secondary", undefined, () => 0);
+
+    // The operational cooldown is clamped to 1h — but the quota mark keeps the
+    // real (unclamped) provider-side reset date for the status UI.
+    expect(store.degradedUntil("zai", "primary")).toBeLessThanOrEqual(Date.now() + 3600_000 + 1);
+    const marks = store.quotaSnapshot();
+    expect(marks).toHaveLength(2);
+    const primary = marks.find((m) => m.label === "primary");
+    expect(primary?.quotaResetAt).toBe(weeklyReset);
+    expect(primary?.last429At).toBeGreaterThan(Date.now() - 5000);
+    const secondary = marks.find((m) => m.label === "secondary");
+    expect(secondary?.quotaResetAt).toBeUndefined();
+    expect(secondary?.last429At).toBeGreaterThan(Date.now() - 5000);
+
+    store.clear();
+    expect(store.quotaSnapshot()).toEqual([]);
+  });
+
   test("a 401 does NOT start a cooldown (only 429 does)", async () => {
     const store = new CredentialCooldownStore();
     const mock = installFetchMock([
@@ -534,10 +737,12 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     store.clear();
   });
 
-  test("a DIRECT model id whose provider is fully cooled gets a clean 404, not a 500", async () => {
+  test("a DIRECT model id whose provider is fully cooled gets a retryable 429 + Retry-After", async () => {
     const store = new CredentialCooldownStore();
-    store.mark("zai", "primary");
-    store.mark("zai", "secondary");
+    // Deterministic jitter (rng=0 → COOLDOWN_MS − jitter) so the expected
+    // Retry-After window is exact.
+    store.mark("zai", "primary", undefined, () => 0);
+    store.mark("zai", "secondary", undefined, () => 0);
     const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
     try {
       const res = await poolHandlerWithStore(store)(
@@ -547,10 +752,44 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
           messages: [{ role: "user", content: "hi" }],
         }),
       );
-      expect(res.status).toBe(404);
+      // A cooldown is a RATE LIMIT, never a 404: clients retry 429s with
+      // backoff but treat 404 as fatal (live lesson 2026-10-03/04).
+      expect(res.status).toBe(429);
       expect(mock.requests).toHaveLength(0);
-      const body = (await res.json()) as { error?: { message?: string } };
+      const body = (await res.json()) as { error?: { type?: string; message?: string } };
+      expect(body.error?.type).toBe("rate_limit_error");
       expect(body.error?.message).toContain("cooldown");
+      expect(body.error?.message).toContain("zai");
+      const retryAfter = Number(res.headers.get("retry-after"));
+      const expected = Math.ceil((COOLDOWN_MS - COOLDOWN_JITTER_MS) / 1000);
+      expect(retryAfter).toBeGreaterThanOrEqual(expected - 2);
+      expect(retryAfter).toBeLessThanOrEqual(expected);
+    } finally {
+      mock.restore();
+    }
+    store.clear();
+  });
+
+  test("a fully-cooled TIER answers 429 naming every cooled provider (the 2026-10-04 incident shape)", async () => {
+    const store = new CredentialCooldownStore();
+    store.mark("zai", "primary", undefined, () => 0); // ~255s — the earliest
+    store.mark("zai", "secondary", undefined, () => 0.5); // ~300s
+    store.mark("alibaba", "default", undefined, () => 1); // ~345s
+    const mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await poolHandlerWithStore(store)(
+        postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+      );
+      expect(res.status).toBe(429);
+      expect(mock.requests).toHaveLength(0); // nothing burned on known-benched keys
+      const body = (await res.json()) as { error?: { type?: string; message?: string } };
+      expect(body.error?.type).toBe("rate_limit_error");
+      expect(body.error?.message).toContain("zai");
+      expect(body.error?.message).toContain("alibaba");
+      // Retry-After reflects the EARLIEST reinstatement (zai primary, ~255s).
+      const retryAfter = Number(res.headers.get("retry-after"));
+      expect(retryAfter).toBeGreaterThanOrEqual(253);
+      expect(retryAfter).toBeLessThanOrEqual(255);
     } finally {
       mock.restore();
     }
@@ -670,15 +909,14 @@ describe("request-completed log enrichment (serving info)", () => {
     }
   });
 
-  test("a non-inference request (health probe) has no serving fields", async () => {
+  test("the connection-warming probe (HEAD /api/hello) is not logged at all", async () => {
     const lines = await captureLogs(async () => {
       const res = await handler()(new Request("http://localhost/api/hello", { method: "HEAD" }));
       expect(res.status).toBe(204);
     });
-    const completed = lines.find((l) => l.includes("request completed"));
-    expect(completed).toBeDefined();
-    expect(completed?.includes("served=")).toBe(false);
-    expect(completed?.includes("key=")).toBe(false);
+    // The probe fires before every session; one completion line per probe is
+    // pure noise, so the completion log skips it entirely.
+    expect(lines.some((l) => l.includes("request completed"))).toBe(false);
   });
 });
 
@@ -781,6 +1019,12 @@ describe("z.ai 1210 conversion-bug failover", () => {
 });
 
 describe("quota-reset-aware cooldown (z.ai 1310)", () => {
+  // The reset stamp is computed relative to now (3 days out) so the fixture
+  // never rots: a hardcoded date eventually falls inside the 1h cooldown
+  // clamp and flips the expected expiry from now+1h to the stamp itself.
+  // Seconds-precision (the z.ai stamp has no ms) so the parsed epoch is exact.
+  const resetAt = new Date((Math.floor(Date.now() / 1000) + 3 * 24 * 60 * 60) * 1000);
+  const stamp = resetAt.toISOString().slice(0, 19).replace("T", " "); // z.ai format
   const ZAI_429_RESET = {
     status: 429,
     json: {
@@ -788,8 +1032,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
       error: {
         type: "rate_limit_error",
         code: "1310",
-        message:
-          "[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at 2026-09-13 15:29:17][x]",
+        message: `[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at ${stamp}][x]`,
       },
     },
   };
@@ -798,7 +1041,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
     const { parseQuotaResetAt } = await import("../src/failover.ts");
     const body = ZAI_429_RESET.json.error?.message ?? "";
     const parsed = parseQuotaResetAt(body);
-    expect(parsed).toBe(Date.parse("2026-09-13T15:29:17Z"));
+    expect(parsed).toBe(Date.parse(resetAt.toISOString()));
     expect(parseQuotaResetAt("[429] slow down")).toBeUndefined();
     expect(parseQuotaResetAt("reset at not-a-date")).toBeUndefined();
   });
@@ -825,12 +1068,13 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
       mock.restore();
     }
     expect(store.isDegraded("zai", "primary")).toBe(true);
-    // Reset is 2026-09-13 — far beyond the 24h clamp: expiry = now + 24h.
+    // Reset is 3 days out — far beyond the 1h clamp: expiry = now + 1h, so
+    // the front key returns to rotation within the hour (b/ shorter clamp).
     const until = store.degradedUntil("zai", "primary");
     expect(until).toBeDefined();
-    const in24h = Date.now() + 24 * 60 * 60 * 1000;
-    expect(until ?? 0).toBeGreaterThan(Date.now() + 23 * 60 * 60 * 1000);
-    expect(until ?? 0).toBeLessThanOrEqual(in24h + 5);
+    const in1h = Date.now() + 60 * 60 * 1000;
+    expect(until ?? 0).toBeGreaterThan(Date.now() + 55 * 60 * 1000);
+    expect(until ?? 0).toBeLessThanOrEqual(in1h + 5);
     store.clear();
   });
 
@@ -860,8 +1104,289 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
     }
     const until = store.degradedUntil("zai", "primary");
     expect(until).toBeDefined();
-    expect(until ?? 0).toBeGreaterThan(Date.now() + 4 * 60 * 1000);
-    expect(until ?? 0).toBeLessThanOrEqual(Date.now() + 5 * 60 * 1000 + 10);
+    // Blind cooldown is jittered ±45s (herd desynchronization).
+    expect(until ?? 0).toBeGreaterThan(Date.now() + COOLDOWN_MS - COOLDOWN_JITTER_MS);
+    expect(until ?? 0).toBeLessThanOrEqual(Date.now() + COOLDOWN_MS + COOLDOWN_JITTER_MS + 10);
     store.clear();
+  });
+});
+
+// ── cooldown jitter + earliest reinstatement ─────────────────────────────────
+
+describe("cooldown jitter (herd desynchronization)", () => {
+  test("rng extremes pin the blind cooldown to ±COOLDOWN_JITTER_MS", () => {
+    const store = new CredentialCooldownStore();
+    store.mark("p", "lo", undefined, () => 0);
+    store.mark("p", "hi", undefined, () => 1);
+    const now = Date.now();
+    const lo = store.degradedUntil("p", "lo") ?? 0;
+    const hi = store.degradedUntil("p", "hi") ?? 0;
+    expect(lo).toBeGreaterThanOrEqual(now + COOLDOWN_MS - COOLDOWN_JITTER_MS - 5);
+    expect(lo).toBeLessThanOrEqual(now + COOLDOWN_MS - COOLDOWN_JITTER_MS + 5);
+    expect(hi).toBeGreaterThanOrEqual(now + COOLDOWN_MS + COOLDOWN_JITTER_MS - 5);
+    expect(hi).toBeLessThanOrEqual(now + COOLDOWN_MS + COOLDOWN_JITTER_MS + 5);
+    store.clear();
+  });
+
+  test("default rng stays inside the jitter bounds", () => {
+    const store = new CredentialCooldownStore();
+    store.mark("p", "k");
+    const until = store.degradedUntil("p", "k") ?? 0;
+    const now = Date.now();
+    expect(until).toBeGreaterThanOrEqual(now + COOLDOWN_MS - COOLDOWN_JITTER_MS);
+    expect(until).toBeLessThanOrEqual(now + COOLDOWN_MS + COOLDOWN_JITTER_MS);
+    store.clear();
+  });
+
+  test("a parsed quota-reset stamp stays EXACT (jitter not applied)", () => {
+    const store = new CredentialCooldownStore();
+    const resetAt = Date.now() + 30 * 60 * 1000; // 30min out (inside the 1h clamp)
+    store.mark("p", "k", resetAt, () => 1); // rng=1 would add +45s if misapplied
+    const until = store.degradedUntil("p", "k") ?? 0;
+    expect(until).toBeGreaterThanOrEqual(resetAt + 60_000 - 10);
+    expect(until).toBeLessThanOrEqual(resetAt + 60_000 + 10);
+    store.clear();
+  });
+
+  test("earliestReinstatementMs = min over the named providers' keys; unknown → undefined", () => {
+    const store = new CredentialCooldownStore();
+    store.mark("a", "1", undefined, () => 0); // ~255s — earliest
+    store.mark("a", "2", undefined, () => 1); // ~345s
+    store.mark("b", "1", undefined, () => 0.5); // ~300s
+    const ms = store.earliestReinstatementMs(["a", "b"]);
+    expect(ms).toBeDefined();
+    expect(ms ?? 0).toBeGreaterThanOrEqual(COOLDOWN_MS - COOLDOWN_JITTER_MS - 2000);
+    expect(ms ?? 0).toBeLessThanOrEqual(COOLDOWN_MS - COOLDOWN_JITTER_MS + 2000);
+    expect(store.earliestReinstatementMs(["nonexistent"])).toBeUndefined();
+    store.clear();
+  });
+});
+
+// ── account-scoped 429 (provider accountScoped: true) ────────────────────────
+
+describe("account-scoped 429 cooldown (provider accountScoped)", () => {
+  const resetAt = new Date((Math.floor(Date.now() / 1000) + 3 * 24 * 60 * 60) * 1000);
+  const stamp = resetAt.toISOString().slice(0, 19).replace("T", " ");
+  const ZAI_1310 = {
+    status: 429,
+    json: {
+      type: "error",
+      error: {
+        type: "rate_limit_error",
+        code: "1310",
+        message: `[1310][Weekly/Monthly Limit Exhausted. Your limit will reset at ${stamp}][x]`,
+      },
+    },
+  };
+  const ZAI_1313 = {
+    status: 429,
+    json: {
+      type: "error",
+      error: {
+        type: "rate_limit_error",
+        code: "1313",
+        message:
+          "[1313][Your account's usage pattern does not comply with the Fair Usage Policy][x]",
+      },
+    },
+  };
+
+  function scopedHandler(store: CredentialCooldownStore, accountScoped: boolean) {
+    const runtime = {
+      ...makeRuntime(makeConfig(undefined, accountScoped)),
+      cooldownStore: store,
+    } as unknown as Runtime;
+    return createFetchHandler(
+      () => runtime,
+      async () => undefined,
+    );
+  }
+
+  test("a stamped quota 429 benches the WHOLE pool, not just the failing key", async () => {
+    const store = new CredentialCooldownStore();
+    const handle = scopedHandler(store, true);
+    // Request 1: primary 429s with a stamped body -> every zai key is benched at
+    // once AND the remaining planned zai attempts are short-circuited (no cascade
+    // of one 429 per key): one zai request, then straight to the alibaba
+    // candidate, which serves.
+    let mock = installFetchMock([ZAI_1310, { status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests).toHaveLength(2);
+      expect(mock.requests[0]?.url).toBe("https://api.z.ai/api/anthropic/v1/messages");
+      expect(mock.requests[1]?.headers["x-api-key"]).toBe("alibaba-key");
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "primary")).toBe(true);
+    expect(store.isDegraded("zai", "secondary")).toBe(true);
+
+    // Request 2: zai entirely benched — straight to alibaba, zero zai fetches.
+    mock = installFetchMock([{ status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests).toHaveLength(1);
+      expect(mock.requests[0]?.headers["x-api-key"]).toBe("alibaba-key");
+    } finally {
+      mock.restore();
+    }
+    store.clear();
+  });
+
+  test("Fair-Usage 1313 (no reset stamp) also benches the whole pool", async () => {
+    const store = new CredentialCooldownStore();
+    const handle = scopedHandler(store, true);
+    // One account-scoped 429 benches the pool and short-circuits the plan: a
+    // single zai request, then the alibaba candidate serves.
+    const mock = installFetchMock([ZAI_1313, { status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200);
+      expect(mock.requests).toHaveLength(2);
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "primary")).toBe(true);
+    expect(store.isDegraded("zai", "secondary")).toBe(true);
+    store.clear();
+  });
+
+  test("WITHOUT the flag, a stamped 429 benches only the offending key", async () => {
+    const store = new CredentialCooldownStore();
+    const handle = scopedHandler(store, false);
+    const mock = installFetchMock([ZAI_1310, { status: 200, json: ANTHROPIC_OK }]);
+    try {
+      const res = await handle(
+        postMessages({
+          model: TIER,
+          max_tokens: 16,
+          ...STREAMING,
+          messages: [{ role: "user", content: "hi" }],
+        }),
+      );
+      expect(res.status).toBe(200); // the secondary key still serves
+    } finally {
+      mock.restore();
+    }
+    expect(store.isDegraded("zai", "primary")).toBe(true);
+    expect(store.isDegraded("zai", "secondary")).toBe(false);
+    store.clear();
+  });
+});
+
+describe("failover plan edge cases", () => {
+  test("maxFailoverAttempts truncates a pool-less (bedrock) plan", async () => {
+    const { executeWithFailover } = await import("../src/failover.ts");
+    const { parseCanonicalId } = await import("../src/model/canonical-id.ts");
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-key",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+      },
+      virtualModels: {
+        "tier-x": ["bedrock.converse.us.model-a", "bedrock.mantle.us.model-b"],
+      },
+      maxFailoverAttempts: 1,
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    const base = {
+      provider: "bedrock",
+      awsRegion: "us-east-1",
+      regionKey: "us",
+      isAnthropic: false,
+      supportsOnDemand: true,
+      profiles: [],
+      streaming: true,
+    };
+    const catalog = new Catalog([
+      { ...base, backend: "converse", nativeModelId: "model-a" },
+      { ...base, backend: "mantle", nativeModelId: "model-b" },
+    ]);
+    let calls = 0;
+    const outcome = await executeWithFailover({
+      config,
+      catalog,
+      tokenProvider: null,
+      canonicalId: parseCanonicalId("virtual.anthropic.global.tier-x"),
+      exec: async () => {
+        calls++;
+        return new Response("ok", { status: 200 });
+      },
+    });
+    expect(outcome.attempts).toBe(1);
+    expect(calls).toBe(1);
+  });
+
+  test("a tier with no routable candidate rethrows the router's descriptive error", async () => {
+    const { executeWithFailover } = await import("../src/failover.ts");
+    const { parseCanonicalId } = await import("../src/model/canonical-id.ts");
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-key",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+      },
+      virtualModels: { "empty-tier": ["bedrock.converse.us.missing-model"] },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+    await expect(
+      executeWithFailover({
+        config,
+        catalog: new Catalog([]),
+        tokenProvider: null,
+        canonicalId: parseCanonicalId("virtual.anthropic.global.empty-tier"),
+        exec: async () => new Response("never", { status: 200 }),
+      }),
+    ).rejects.toThrow(/no available candidate/);
   });
 });

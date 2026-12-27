@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "reasoning_effort 'none' is not supported for model 'muse-ember-1.1'. Supported values: [minimal, low, medium, high, xhigh, max]",
+    "type": "invalid_request_error"
+  },
+  "type": "error"
+}

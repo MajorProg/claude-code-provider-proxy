@@ -72,13 +72,19 @@ export type ProviderAuthStyle = "x-api-key" | "bearer";
 export interface CredentialPoolEntry {
   readonly credential: string;
   readonly label?: string;
+  /**
+   * Optional human-readable account/plan name (e.g. "Chimera Developer 2") —
+   * display-only metadata for the Providers UI; never used for matching,
+   * logging identity (that's `label`), or the cooldown store.
+   */
+  readonly name?: string;
 }
 
 /**
  * Normalize a raw `credentials` array (unknown shape) into a pool: keep record
  * entries with a non-empty string credential; non-records / empty credentials
- * are dropped (missing-info tolerance); labels kept verbatim when non-empty
- * strings. Shared by the provider and region validators.
+ * are dropped (missing-info tolerance); labels and names kept verbatim when
+ * non-empty strings. Shared by the provider and region validators.
  */
 function validateCredentialPool(raw: unknown): CredentialPoolEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -88,9 +94,11 @@ function validateCredentialPool(raw: unknown): CredentialPoolEntry[] {
     const credential = entry.credential;
     if (typeof credential !== "string" || credential === "") continue;
     const label = entry.label;
+    const name = entry.name;
     pool.push({
       credential,
       ...(typeof label === "string" && label !== "" ? { label } : {}),
+      ...(typeof name === "string" && name !== "" ? { name } : {}),
     });
   }
   return pool;
@@ -98,6 +106,57 @@ function validateCredentialPool(raw: unknown): CredentialPoolEntry[] {
 
 /** The pool a flat `credential: "x"` normalizes to. */
 const DEFAULT_POOL_LABEL = "default";
+
+/**
+ * Model-id regex sources (JS RegExp syntax, matched as written) marking z.ai
+ * model families. Kept as SOURCE strings so the frozen config round-trips
+ * through serialization; compiled at use time (see paths/mantle.ts).
+ */
+export interface ZaiWireConfig {
+  /** Forced-thinking models — a `thinking:{type:"disabled"}` request cannot be
+   *  honored there and is dropped (logged once per model). */
+  readonly forcedThinkingModels: readonly string[];
+  /** Models that accept the z.ai `reasoning_effort` request field. */
+  readonly reasoningEffortModels: readonly string[];
+}
+
+/**
+ * Validate a zaiWire model-regex list: absent → []; otherwise an array of
+ * strings that each compile as a RegExp (a typo fails fast as a ConfigError).
+ */
+function validateModelRegexList(raw: unknown, path: string): readonly string[] {
+  if (raw === undefined) return [];
+  assert(Array.isArray(raw), `${path} must be an array of regex strings`);
+  const out: string[] = [];
+  for (const entry of raw) {
+    assert(
+      typeof entry === "string" && entry.length > 0,
+      `${path} entries must be non-empty strings`,
+    );
+    try {
+      new RegExp(entry);
+    } catch (err) {
+      throw new ConfigError(`${path} entry "${entry}" is not a valid RegExp`, { cause: err });
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/** Validate the optional `zaiWire` block on an external provider. */
+function validateZaiWire(raw: unknown, path: string): ZaiWireConfig {
+  assert(isRecord(raw), `${path} must be an object`);
+  return {
+    forcedThinkingModels: validateModelRegexList(
+      raw.forcedThinkingModels,
+      `${path}.forcedThinkingModels`,
+    ),
+    reasoningEffortModels: validateModelRegexList(
+      raw.reasoningEffortModels,
+      `${path}.reasoningEffortModels`,
+    ),
+  };
+}
 
 /**
  * Regional endpoint configuration for multi-region external providers.
@@ -217,6 +276,47 @@ export interface ExternalProviderConfig {
    */
   readonly strictTools?: boolean;
   /**
+   * Opt-in capability: the upstream Anthropic-compatible endpoint ACCEPTS the
+   * top-level `output_config` request field (e.g. Meta Model API, where
+   * `output_config.effort` selects the reasoning effort). Path P strips
+   * `output_config` by default because most passthrough targets (Bedrock,
+   * DeepSeek, z.ai, Mistral, …) reject it with a 400; set this only for a
+   * provider where the field is live-verified. Defaults false. Only meaningful
+   * for `type: "anthropic"`.
+   */
+  readonly passthroughOutputConfig?: boolean;
+  /**
+   * Opt-in workaround for reasoning models whose Anthropic-compatible endpoint
+   * cannot disable reasoning: a client `thinking: {type: "disabled"}` is
+   * rewritten to `output_config.effort: "low"` (the thinking field is
+   * dropped) instead of reaching the upstream and failing with a 400. The
+   * client's explicit `output_config.effort` is kept when present. Defaults
+   * false. Only meaningful for `type: "anthropic"` together with
+   * `passthroughOutputConfig`.
+   */
+  readonly mapThinkingDisabledToLow?: boolean;
+  /**
+   * True when every key in this provider's pool belongs to the SAME upstream
+   * account (e.g. one z.ai plan with several API keys). When set, a 429 whose
+   * body proves an account-level block (a parsed quota-reset stamp — z.ai
+   * 1308/1310/1316-1321 — or the Fair-Usage 1313 signature) benches the WHOLE
+   * pool at once instead of one 429 per key. Leave unset for pools spanning
+   * multiple accounts: a per-key 429 there really is per-key.
+   */
+  readonly accountScoped?: boolean;
+  /**
+   * z.ai OpenAI-wire controls (only meaningful for `type: "openai"` providers
+   * whose endpoint is api.z.ai — see AGENTS.md "Verified provider facts").
+   * When present, the mantle translator gains the z.ai-specific request fields:
+   * Preserved Thinking (assistant `reasoning_content` replay +
+   * `thinking:{type:"enabled",clear_thinking:false}` activation), the inbound
+   * `ccpp_reasoning_effort` extension mapped to z.ai `reasoning_effort`, and a
+   * forwarded `request_id`. The model regex lists are OPERATOR-side research
+   * (which model families are forced-thinking / effort-capable) — model
+   * specifics live in config, never in source.
+   */
+  readonly zaiWire?: ZaiWireConfig;
+  /**
    * Discovery endpoint (an OpenAI-style `/models` URL). Model IDs are fetched
    * from here at runtime — NO model ids are ever hardcoded in source or config
    * (DESIGN §7). This is a discovery endpoint, exactly like Bedrock's control
@@ -322,14 +422,12 @@ function isBlockedHost(host: string): boolean {
   if (h === "::1") return true;
   if (h.startsWith("fe80:") || h.startsWith("fe80::")) return true; // link-local
   if (/^f[cd][0-9a-f]{2}:/.test(h)) return true; // fc00::/7 unique-local
-  // IPv4-mapped IPv6. The URL parser normalizes ::ffff:169.254.169.254 to the
-  // hex form ::ffff:a9fe:a9fe, so handle BOTH the dotted and hex tails.
-  const mappedDotted = h.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/);
+  // IPv4-mapped IPv6. This function's only caller passes `new URL(origin).hostname`,
+  // and the WHATWG URL parser NORMALIZES the dotted form ::ffff:169.254.169.254 to
+  // the hex form ::ffff:a9fe:a9fe — so only the hex tail can ever arrive here.
   const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
   let v4 = h;
-  if (mappedDotted) {
-    v4 = mappedDotted[1] as string;
-  } else if (mappedHex) {
+  if (mappedHex) {
     const hi = Number.parseInt(mappedHex[1] as string, 16);
     const lo = Number.parseInt(mappedHex[2] as string, 16);
     v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
@@ -359,10 +457,113 @@ export interface LoggingConfig {
    * Defaults to {@link DEFAULT_LOG_CAPTURE_TIMEOUT_MS} when absent.
    */
   readonly captureTimeoutMs: number;
+  /**
+   * Turn-body compression AT WRITE. When enabled (the default) a body is stored
+   * as a zstd frame (`<seq>-<stamp>.json.zst`); when disabled it is stored as
+   * plain JSON (`<seq>-<stamp>.json`). Readers branch on the stored extension,
+   * so both forms coexist and flipping the switch never strands previously
+   * written bodies. Defaults to {@link DEFAULT_LOG_COMPRESSION} when absent.
+   */
+  readonly compression: LogCompressionConfig;
+  /**
+   * Which capture modules run. Both are master-gated by {@link enabled} and can
+   * be switched independently; defaults in {@link DEFAULT_LOG_CAPTURE}.
+   */
+  readonly capture: LogCaptureConfig;
+  /**
+   * Retention window for turn BODIES, in days. Bodies older than this are
+   * pruned (file deleted, `body_state` set to `pruned`); the index rows are
+   * kept. `0` = keep bodies forever. Defaults to
+   * {@link DEFAULT_LOG_RETENTION_DAYS} when absent.
+   *
+   * This applies to CHAT TURN BODIES ONLY. The prompt library — system prompts,
+   * tool schemas and injected instruction envelopes (`prompt_versions`,
+   * `prompt_version_content`, `prompt_parts`) — is NEVER pruned, deleted or
+   * aged out, at any value of this setting.
+   */
+  readonly retentionDays: number;
+  /**
+   * Per-turn body byte cap. A larger body is written clipped and marked
+   * `truncated`. Defaults to {@link DEFAULT_LOG_MAX_TURN_BYTES} when absent.
+   */
+  readonly maxTurnBytes: number;
+  /**
+   * Global in-flight (queued-but-unwritten) body byte budget. Under pressure the
+   * writer sheds bodies (marked `shed`) while ALWAYS recording metadata; the
+   * client response is never affected. Defaults to
+   * {@link DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES} when absent.
+   */
+  readonly inFlightBudgetBytes: number;
+  /**
+   * Max delay before a batched index commit is flushed. Defaults to
+   * {@link DEFAULT_LOG_INDEX_FLUSH_MS} when absent.
+   */
+  readonly indexFlushMs: number;
+  /**
+   * zstd compression level for turn bodies. Defaults to
+   * {@link DEFAULT_LOG_ZSTD_LEVEL} when absent. Level 3 is the measured sweet
+   * spot (2.95 ms, 3.9x on 1.28 MB); level 19 is 176 ms and is never wanted.
+   */
+  readonly zstdLevel: number;
+}
+
+/** Knobs for at-write turn-body compression. */
+export interface LogCompressionConfig {
+  /** Compress turn bodies at write (zstd). Off stores plain, readable JSON. */
+  readonly enabled: boolean;
+  /**
+   * ACCEPTED-AND-IGNORED. It belonged to the retired background-gzip sweep;
+   * compression now happens at write. Kept in the shape so an existing config
+   * keeps loading and a UI save round-trips it verbatim.
+   */
+  readonly minAgeMinutes: number;
+}
+
+/**
+ * Independent capture modules, both master-gated by `logging.enabled`.
+ *
+ * - `systemPrompts` records the DEDUPED instruction surface (system prompt +
+ *   tool schemas + injected instruction envelopes) into the prompt library. It
+ *   is content-addressed, so N turns under one surface cost one copy.
+ * - `chatTurns` records per-turn records and their body files. A turn body
+ *   carries the WHOLE inbound conversation, so a session of N turns stores
+ *   O(N^2) bytes — this is what makes a busy log tree grow fast, which is why
+ *   it is OFF by default.
+ */
+export interface LogCaptureConfig {
+  readonly systemPrompts: boolean;
+  readonly chatTurns: boolean;
 }
 
 /** Default backstop for the streaming log-capture branch (PC8). */
 export const DEFAULT_LOG_CAPTURE_TIMEOUT_MS = 2 * 60 * 1000;
+
+/** Default compression policy: compress at write. */
+export const DEFAULT_LOG_COMPRESSION: LogCompressionConfig = {
+  enabled: true,
+  minAgeMinutes: 10,
+};
+
+/** Default capture policy: prompt library on, chat turns off. */
+export const DEFAULT_LOG_CAPTURE: LogCaptureConfig = {
+  systemPrompts: true,
+  chatTurns: false,
+};
+
+/** Default turn-body retention window (days); 0 would keep bodies forever. */
+export const DEFAULT_LOG_RETENTION_DAYS = 30;
+
+/** Default per-turn body byte cap (8 MiB). */
+export const DEFAULT_LOG_MAX_TURN_BYTES = 8 * 1024 * 1024;
+
+/** Default global in-flight body byte budget (256 MiB). */
+export const DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES = 256 * 1024 * 1024;
+
+/** Default index batch-flush delay (ms). */
+export const DEFAULT_LOG_INDEX_FLUSH_MS = 250;
+
+/** Default zstd level for turn bodies (measured sweet spot). */
+export const DEFAULT_LOG_ZSTD_LEVEL = 3;
 
 export interface ChatPageConfig {
   readonly enabled: boolean;
@@ -407,10 +608,11 @@ export interface ProxyConfig {
   readonly server: { readonly host: string; readonly port: number };
   readonly inboundAuth: InboundAuthConfig;
   /**
-   * Set (only) by {@link loadConfig} when env interpolation resolved bare
-   * `${VAR}` refs to empty (vars unset/empty). Surfaced by /status.json,
-   * /api/config/status, and doctor; never set by validateConfig (a UI save has
-   * no load-time warnings) and never serialized.
+   * Set (only) by {@link loadConfig} — never by validateConfig (a UI save has
+   * no load-time warnings) and never serialized. Entries are either an env var
+   * NAME whose bare `${VAR}` reference resolved empty, or a self-describing
+   * message for a per-type provider field set on a provider that does not read
+   * it. Surfaced by /status.json, /api/config/status, and doctor.
    */
   readonly loadWarnings?: readonly string[];
   readonly primaryRegion: RegionKey;
@@ -453,8 +655,13 @@ export interface ProxyConfig {
   readonly servingChangePing: boolean;
 }
 
-/** Default pre-stream failover attempt cap (docs/VIRTUAL_MODELS.md). */
-export const DEFAULT_FAILOVER_ATTEMPTS = 4;
+/**
+ * Default pre-stream failover attempt cap (docs/VIRTUAL_MODELS.md). Sized to
+ * cover the shipped example shape — a 5-key z.ai pool plus the two remaining
+ * tier candidates (7 slots) — so a pool is never silently truncated: the cap
+ * is a safety bound on pathological configs, not a participant limiter.
+ */
+export const DEFAULT_FAILOVER_ATTEMPTS = 8;
 
 /**
  * Configurable caps on inbound request size dimensions (SEC-4). These bound the
@@ -928,6 +1135,34 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     inactiveReason ??= `${where} credential pool is empty (unset env ref?) — provider inactive`;
   }
 
+  assert(
+    raw.accountScoped === undefined || typeof raw.accountScoped === "boolean",
+    `${where}.accountScoped must be a boolean`,
+  );
+  // countTokens / strictTools are per-type switches, read only on one translation
+  // path (router.ts: countTokens for type "anthropic", strictTools for type
+  // "openai"). Assert their TYPE the same way accountScoped is, so a quoted
+  // "true" fails fast instead of validating and silently disabling the feature.
+  assert(
+    raw.countTokens === undefined || typeof raw.countTokens === "boolean",
+    `${where}.countTokens must be a boolean`,
+  );
+  assert(
+    raw.strictTools === undefined || typeof raw.strictTools === "boolean",
+    `${where}.strictTools must be a boolean`,
+  );
+  assert(
+    raw.passthroughOutputConfig === undefined || typeof raw.passthroughOutputConfig === "boolean",
+    `${where}.passthroughOutputConfig must be a boolean`,
+  );
+  assert(
+    raw.mapThinkingDisabledToLow === undefined || typeof raw.mapThinkingDisabledToLow === "boolean",
+    `${where}.mapThinkingDisabledToLow must be a boolean`,
+  );
+
+  const zaiWire =
+    raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
+
   return {
     type: ptype as "anthropic" | "openai",
     credential: credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : "",
@@ -940,6 +1175,10 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(typeof raw.region === "string" ? { region: raw.region } : {}),
     countTokens: raw.countTokens === true,
     ...(raw.strictTools === true ? { strictTools: true } : {}),
+    ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
+    ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
+    ...(raw.accountScoped === true ? { accountScoped: true } : {}),
+    ...(zaiWire !== undefined ? { zaiWire } : {}),
     modelsUrl,
     ...(regions !== undefined ? { regions } : {}),
     ...(inactiveReason !== undefined ? { inactiveReason } : {}),
@@ -964,12 +1203,49 @@ function validateLogging(raw: unknown): LoggingConfig {
     typeof rawTimeout === "number" && Number.isInteger(rawTimeout) && rawTimeout > 0
       ? rawTimeout
       : DEFAULT_LOG_CAPTURE_TIMEOUT_MS;
+  const rawCompression = isRecord(rawLogging.compression) ? rawLogging.compression : {};
+  const rawMinAge = rawCompression.minAgeMinutes;
+  const rawCapture = isRecord(rawLogging.capture) ? rawLogging.capture : {};
+  // Bounded integer option: an absent/invalid value falls back to `dflt`.
+  const intOption = (
+    v: unknown,
+    dflt: number,
+    min: number,
+    max = Number.MAX_SAFE_INTEGER,
+  ): number => (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : dflt);
   return {
     enabled: rawLogging.enabled === true,
     dir: stringOrDefault(rawLogging.dir, "./logs"),
     systemDir: stringOrDefault(rawLogging.systemDir, "system"),
     sessionDir: stringOrDefault(rawLogging.sessionDir, "sessions"),
     captureTimeoutMs,
+    compression: {
+      enabled: rawCompression.enabled !== false,
+      minAgeMinutes:
+        typeof rawMinAge === "number" && Number.isInteger(rawMinAge) && rawMinAge >= 0
+          ? rawMinAge
+          : DEFAULT_LOG_COMPRESSION.minAgeMinutes,
+    },
+    capture: {
+      systemPrompts:
+        typeof rawCapture.systemPrompts === "boolean"
+          ? rawCapture.systemPrompts
+          : DEFAULT_LOG_CAPTURE.systemPrompts,
+      chatTurns:
+        typeof rawCapture.chatTurns === "boolean"
+          ? rawCapture.chatTurns
+          : DEFAULT_LOG_CAPTURE.chatTurns,
+    },
+    retentionDays: intOption(rawLogging.retentionDays, DEFAULT_LOG_RETENTION_DAYS, 0),
+    maxTurnBytes: intOption(rawLogging.maxTurnBytes, DEFAULT_LOG_MAX_TURN_BYTES, 1),
+    inFlightBudgetBytes: intOption(
+      rawLogging.inFlightBudgetBytes,
+      DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES,
+      1,
+    ),
+    indexFlushMs: intOption(rawLogging.indexFlushMs, DEFAULT_LOG_INDEX_FLUSH_MS, 1),
+    // zstd levels are 1..22; anything else would throw at compress time.
+    zstdLevel: intOption(rawLogging.zstdLevel, DEFAULT_LOG_ZSTD_LEVEL, 1, 22),
   };
 }
 
@@ -1154,12 +1430,62 @@ async function configFromText(
   }
   const validated = validateConfig(parsed);
   warnDroppedVirtualEntries(parsed, validated);
+  // A per-type provider field set on the wrong `type` validates but is NEVER
+  // read (router.ts wires each field per-type) — report each so an operator
+  // does not believe a feature is on when it never runs. Non-fatal: the repo
+  // degrades rather than fails on misplaced info.
+  const misplaced = misplacedProviderFieldWarnings(validated);
+  for (const w of misplaced) console.warn(`config: ${w}`);
+  const warnings = [...(missing.size > 0 ? [...missing].sort() : []), ...misplaced];
   if (missing.size > 0) {
     const names = [...missing].sort().join(", ");
     console.warn(`config: unset env var(s) resolved empty: ${names}`);
-    return Object.freeze({ ...validated, loadWarnings: [...missing].sort() });
+  }
+  if (warnings.length > 0) {
+    return Object.freeze({ ...validated, loadWarnings: warnings });
   }
   return validated;
+}
+
+/**
+ * Report provider fields that are read by exactly one provider `type` and were
+ * set on a provider of a different type — they validate but are silently
+ * ignored (see `router.ts`: `countTokens` is wired only for type "anthropic";
+ * `strictTools` and `zaiWire` only for type "openai"). Returns one message per
+ * misplaced field naming the field, the provider, and the reason. Emitted as
+ * load warnings (non-fatal) by {@link configFromText}, so they surface in
+ * /status.json, /api/config/status, and doctor.
+ */
+function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
+  const warnings: string[] = [];
+  for (const [key, p] of Object.entries(config.providers.external)) {
+    if (p.type !== "openai" && p.zaiWire !== undefined) {
+      warnings.push(
+        `providers.${key}.zaiWire is set but ignored on a type "${p.type}" provider (zaiWire is only read for type "openai")`,
+      );
+    }
+    if (p.type !== "openai" && p.strictTools === true) {
+      warnings.push(
+        `providers.${key}.strictTools is set but ignored on a type "${p.type}" provider (strictTools is only read for type "openai")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.countTokens === true) {
+      warnings.push(
+        `providers.${key}.countTokens is set but ignored on a type "${p.type}" provider (countTokens is only read for type "anthropic")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.passthroughOutputConfig === true) {
+      warnings.push(
+        `providers.${key}.passthroughOutputConfig is set but ignored on a type "${p.type}" provider (passthroughOutputConfig is only read for type "anthropic")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.mapThinkingDisabledToLow === true) {
+      warnings.push(
+        `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
+      );
+    }
+  }
+  return warnings;
 }
 
 /**
@@ -1356,17 +1682,21 @@ export function serializeConfig(
 
   /**
    * Pool serialization rule: a one-entry pool with the default (or no) label
-   * round-trips as a flat `credential:` — byte-identical to every existing
-   * single-key config, so a UI save churns nothing. A labeled singleton or a
-   * multi-entry pool serializes as a `credentials` array (labels preserved,
-   * secrets restored to ${VAR} refs per entry). An empty pool round-trips as
-   * `credential: ""` (the "${VAR:-}" unset form — next boot still loads).
+   * AND no display name round-trips as a flat `credential:` — byte-identical
+   * to every existing single-key config, so a UI save churns nothing. A
+   * labeled/named singleton or a multi-entry pool serializes as a
+   * `credentials` array (labels + names preserved, secrets restored to
+   * ${VAR} refs per entry). An empty pool round-trips as `credential: ""`
+   * (the "${VAR:-}" unset form — next boot still loads).
    */
   const serializePool = (pool: readonly CredentialPoolEntry[]): Record<string, unknown> => {
     if (pool.length === 0) return { credential: "" };
     if (pool.length === 1) {
       const only = pool[0] as CredentialPoolEntry;
-      if (only.label === undefined || only.label === DEFAULT_POOL_LABEL) {
+      if (
+        (only.label === undefined || only.label === DEFAULT_POOL_LABEL) &&
+        only.name === undefined
+      ) {
         return { credential: exact(only.credential) };
       }
     }
@@ -1374,6 +1704,7 @@ export function serializeConfig(
       credentials: pool.map((e) => ({
         credential: exact(e.credential),
         ...(e.label ? { label: e.label } : {}),
+        ...(e.name ? { name: e.name } : {}),
       })),
     };
   };
@@ -1433,6 +1764,11 @@ export function serializeConfig(
       ...(p.region !== undefined ? { region: p.region } : {}),
       countTokens: p.countTokens,
       ...(p.strictTools ? { strictTools: true } : {}),
+      ...(p.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+      ...(p.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(p.accountScoped ? { accountScoped: true } : {}),
+      // zaiWire regex sources round-trip verbatim (model research, not a secret).
+      ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
       ...(p.modelsUrl !== "" || p.regions === undefined ? { modelsUrl: embed(p.modelsUrl) } : {}),
       ...(regions ? { regions } : {}),
     };
@@ -1464,6 +1800,21 @@ export function serializeConfig(
       systemDir: config.logging.systemDir,
       sessionDir: config.logging.sessionDir,
       captureTimeoutMs: config.logging.captureTimeoutMs,
+      compression: {
+        enabled: config.logging.compression.enabled,
+        // Accepted-and-ignored: preserved verbatim so a UI save never drops a
+        // key an on-disk config still carries.
+        minAgeMinutes: config.logging.compression.minAgeMinutes,
+      },
+      capture: {
+        systemPrompts: config.logging.capture.systemPrompts,
+        chatTurns: config.logging.capture.chatTurns,
+      },
+      retentionDays: config.logging.retentionDays,
+      maxTurnBytes: config.logging.maxTurnBytes,
+      inFlightBudgetBytes: config.logging.inFlightBudgetBytes,
+      indexFlushMs: config.logging.indexFlushMs,
+      zstdLevel: config.logging.zstdLevel,
     },
     chatPage: { enabled: config.chatPage.enabled },
     limits: {

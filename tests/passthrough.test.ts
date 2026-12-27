@@ -192,4 +192,442 @@ describe("withModel (PC6 targeted rewrite + TC9 no caller mutation)", () => {
     expect("defer_loading" in custom).toBe(false);
     expect(custom.other).toBe(1);
   });
+
+  test("ignores non-object entries in tools[]", () => {
+    const body = { model: "orig", tools: ["nope", 42, null] };
+    const out = withModel(body, "x");
+    expect(out.tools).toEqual(["nope", 42, null]);
+  });
+});
+
+describe("withModel output_config capability + thinking-disabled mapping", () => {
+  const bodyWithConfig = {
+    model: "orig",
+    max_tokens: 10,
+    context_management: { edits: [] },
+    output_config: { effort: "max", format: { type: "json_schema", schema: {} } },
+    messages: [{ role: "user", content: "hi" }],
+  };
+
+  test("default (bedrock/other providers): output_config keeps being stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved");
+    expect("output_config" in out).toBe(false);
+    expect("context_management" in out).toBe(false);
+  });
+
+  test("passthroughOutputConfig: output_config is forwarded; context_management still stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved", { passthroughOutputConfig: true });
+    expect(out.output_config).toEqual({
+      effort: "max",
+      format: { type: "json_schema", schema: {} },
+    });
+    expect("context_management" in out).toBe(false);
+    expect(out.model).toBe("resolved");
+    // TC9: the caller's body is untouched.
+    expect("context_management" in bodyWithConfig).toBe(true);
+    expect(bodyWithConfig.model).toBe("orig");
+  });
+
+  test("mapThinkingDisabledToLow rewrites disabled thinking to effort low", () => {
+    const body = {
+      model: "orig",
+      max_tokens: 10,
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "low" });
+    expect(body.thinking).toEqual({ type: "disabled" }); // caller untouched
+  });
+
+  test("mapping keeps a client-chosen effort and drops only the thinking field", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      output_config: { effort: "high", format: { type: "text" } },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect("thinking" in out).toBe(false);
+    expect(out.output_config).toEqual({ effort: "high", format: { type: "text" } });
+  });
+
+  test("without the mapping flag, thinking disabled passes through verbatim", () => {
+    const body = {
+      model: "orig",
+      thinking: { type: "disabled" },
+      messages: [{ role: "user", content: "hi" }],
+    };
+    const out = withModel(body, "resolved", { passthroughOutputConfig: true });
+    expect(out.thinking).toEqual({ type: "disabled" });
+    expect("output_config" in out).toBe(false);
+  });
+
+  test("mapping ignores enabled/adaptive thinking and non-object thinking shapes", () => {
+    const enabled = withModel(
+      { model: "orig", thinking: { type: "enabled", budget_tokens: 2048 } },
+      "resolved",
+      { passthroughOutputConfig: true, mapThinkingDisabledToLow: true },
+    );
+    expect(enabled.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
+    expect("output_config" in enabled).toBe(false);
+
+    const weird = withModel({ model: "orig", thinking: "disabled" }, "resolved", {
+      passthroughOutputConfig: true,
+      mapThinkingDisabledToLow: true,
+    });
+    expect(weird.thinking).toBe("disabled");
+  });
+});
+
+/**
+ * Claude Code's inline-tools beta delivers mid-conversation tool changes in a
+ * synthetic `role: "system"` message. Third-party Anthropic-compatible providers
+ * (DeepSeek, z.ai) accept only part of that shape, so Path P rewrites it when
+ * the target is external — see `hoistInlineToolBlocks` in passthrough.ts.
+ */
+describe("withModel inline-tool normalization (external Anthropic providers)", () => {
+  const definition = {
+    name: "late_tool",
+    description: "added mid-conversation",
+    input_schema: { type: "object", properties: {} },
+    defer_loading: true,
+  };
+
+  const carrier = (content: unknown[]) => ({ role: "system", content });
+
+  test("hoists tool_definition into tools[] and rewrites the addition by reference", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        { role: "user", content: "hi" },
+        carrier([{ type: "tool_addition", tool: { type: "tool_definition", definition } }]),
+      ],
+    };
+    const out = withModel(body, "resolved", { externalAnthropic: true });
+
+    const tools = out.tools as Record<string, unknown>[];
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.name).toBe("late_tool");
+    expect(tools[0] && "defer_loading" in tools[0]).toBe(false);
+
+    const messages = out.messages as Record<string, unknown>[];
+    expect(messages).toHaveLength(2);
+    expect(messages[1]?.content).toEqual([
+      { type: "tool_addition", tool: { type: "tool_reference", name: "late_tool" } },
+    ]);
+
+    // TC9: the caller's parsed body is untouched.
+    const sent = body.messages[1]?.content[0] as Record<string, unknown>;
+    expect((sent.tool as Record<string, unknown>).type).toBe("tool_definition");
+    expect(body).not.toHaveProperty("tools");
+  });
+
+  test("preserves cache_control on the rewritten addition", () => {
+    const block = {
+      type: "tool_addition",
+      tool: { type: "tool_definition", definition },
+      cache_control: { type: "ephemeral" },
+    };
+    const out = withModel({ model: "orig", messages: [carrier([block])] }, "x", {
+      externalAnthropic: true,
+    });
+    expect((out.messages as Record<string, unknown>[])[0]?.content).toEqual([
+      {
+        type: "tool_addition",
+        tool: { type: "tool_reference", name: "late_tool" },
+        cache_control: { type: "ephemeral" },
+      },
+    ]);
+  });
+
+  test("drops tool_removal and the carrier message left empty", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        { role: "user", content: "hi" },
+        carrier([{ type: "tool_removal", tool: { type: "tool_reference", name: "gone" } }]),
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    expect((out.messages as unknown[]).length).toBe(1);
+    // Nothing was hoisted and there was no tools[] — the field stays absent.
+    expect(out.tools).toBeUndefined();
+  });
+
+  test("keeps sibling text blocks when a carrier also holds text", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        carrier([
+          { type: "text", text: "tool update" },
+          { type: "tool_removal", tool: { type: "tool_reference", name: "gone" } },
+        ]),
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    expect((out.messages as Record<string, unknown>[])[0]?.content).toEqual([
+      { type: "text", text: "tool update" },
+    ]);
+  });
+
+  test("keeps an existing tools[] and does not redeclare a hoisted name", () => {
+    const body = {
+      model: "orig",
+      tools: [{ name: "late_tool", description: "already declared" }],
+      messages: [
+        carrier([{ type: "tool_addition", tool: { type: "tool_definition", definition } }]),
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    const tools = out.tools as Record<string, unknown>[];
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.description).toBe("already declared");
+    expect((out.messages as Record<string, unknown>[])[0]?.content).toEqual([
+      { type: "tool_addition", tool: { type: "tool_reference", name: "late_tool" } },
+    ]);
+  });
+
+  test("keeps an existing tools[] unchanged when every addition is already declared", () => {
+    const body = {
+      model: "orig",
+      tools: [{ name: "late_tool" }],
+      messages: [
+        carrier([{ type: "tool_addition", tool: { type: "tool_reference", name: "late_tool" } }]),
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    expect(out.tools).toEqual([{ name: "late_tool" }]);
+    expect((out.messages as Record<string, unknown>[])[0]?.content).toEqual([
+      { type: "tool_addition", tool: { type: "tool_reference", name: "late_tool" } },
+    ]);
+  });
+
+  test("drops unnamed additions and definitions without a usable name", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        carrier([
+          { type: "tool_addition" },
+          {
+            type: "tool_addition",
+            tool: { type: "tool_definition", definition: { description: "x" } },
+          },
+          { type: "tool_addition", tool: { type: "tool_definition" } },
+        ]),
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    expect(out.messages).toEqual([]);
+    expect(out.tools).toBeUndefined();
+  });
+
+  test("hoists each name once (first definition wins)", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        carrier([
+          { type: "tool_addition", tool: { type: "tool_definition", definition } },
+          {
+            type: "tool_addition",
+            tool: {
+              type: "tool_definition",
+              definition: { ...definition, description: "second", input_schema: {} },
+            },
+          },
+        ]),
+      ],
+    };
+    const tools = withModel(body, "x", { externalAnthropic: true }).tools as Record<
+      string,
+      unknown
+    >[];
+    expect(tools).toHaveLength(1);
+    expect(tools[0]?.description).toBe("added mid-conversation");
+  });
+
+  test("leaves the request untouched for native Anthropic / Bedrock targets", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        carrier([
+          { type: "tool_addition", tool: { type: "tool_definition", definition } },
+          { type: "tool_removal", tool: { type: "tool_reference", name: "gone" } },
+        ]),
+      ],
+    };
+    const out = withModel(body, "resolved");
+    expect(out.messages).toBe(body.messages);
+    expect(out).not.toHaveProperty("tools");
+  });
+
+  test("leaves string content and non-object messages alone", () => {
+    const messages = ["nope", null, 7, { role: "user", content: "plain" }];
+    const out = withModel({ model: "orig", messages }, "x", { externalAnthropic: true });
+    expect(out.messages).toBe(messages);
+  });
+
+  test("no inline blocks means no rewrite at all", () => {
+    const messages = [{ role: "user", content: [{ type: "text", text: "hi" }] }];
+    const out = withModel({ model: "orig", messages }, "x", { externalAnthropic: true });
+    expect(out.messages).toBe(messages);
+  });
+
+  test("ignores a non-array messages field", () => {
+    const out = withModel({ model: "orig", messages: "nope" }, "x", { externalAnthropic: true });
+    expect(out.messages).toBe("nope");
+  });
+
+  test("ignores unknown block types inside a carrier", () => {
+    const block = { type: "mystery" };
+    const body = { model: "orig", messages: [carrier([block])] };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    expect((out.messages as Record<string, unknown>[])[0]?.content).toEqual([block]);
+  });
+});
+
+/**
+ * A `pattern` is compiled by the provider, not by us. DeepSeek rejects a whole
+ * request when it meets an escape its engine cannot parse — measured with
+ * `agent.mint`'s `^\/[^\0]+$` (`400 … is not a "regex"`) — so Path P rewrites
+ * the semantics-preserving `\0` → `\x00` form for external targets.
+ */
+describe("withModel tool-pattern normalization (external Anthropic providers)", () => {
+  const agentMint = {
+    name: "agent_mint",
+    description: "mint identities",
+    input_schema: {
+      type: "object",
+      properties: {
+        out: { type: "string", pattern: "^\\/[^\\0]+$", description: "absolute directory" },
+      },
+      required: ["out"],
+    },
+  };
+
+  test("rewrites a bare \\0 escape in a tool pattern to \\x00", () => {
+    const body = { model: "orig", tools: [agentMint], messages: [{ role: "user", content: "hi" }] };
+    const out = withModel(body, "resolved", { externalAnthropic: true });
+
+    const tools = out.tools as Record<string, unknown>[];
+    const schema = tools[0]?.input_schema as Record<string, unknown>;
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    expect(props.out?.pattern).toBe("^\\/[^\\x00]+$");
+    // TC9: the caller's parsed body still carries the original pattern.
+    expect((agentMint.input_schema.properties.out as Record<string, unknown>).pattern).toBe(
+      "^\\/[^\\0]+$",
+    );
+  });
+
+  test("rewrites nested patterns (items, anyOf) and counts every occurrence", () => {
+    const body = {
+      model: "orig",
+      tools: [
+        {
+          name: "t",
+          input_schema: {
+            type: "object",
+            properties: {
+              list: {
+                type: "array",
+                items: { type: "string", pattern: "^[^\\0]*$" },
+              },
+              choice: {
+                anyOf: [
+                  { type: "string", pattern: "^a\\0$" },
+                  { type: "string", pattern: "^b\\0$" },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    const schema = (out.tools as Record<string, unknown>[])[0]?.input_schema as Record<
+      string,
+      Record<string, unknown>
+    >;
+    const props = schema.properties as Record<string, Record<string, unknown>>;
+    expect((props.list?.items as Record<string, unknown>).pattern).toBe("^[^\\x00]*$");
+    const branches = (props.choice?.anyOf as Record<string, unknown>[]) ?? [];
+    expect(branches.map((b) => b.pattern)).toEqual(["^a\\x00$", "^b\\x00$"]);
+  });
+
+  test("leaves an already-portable \\x00 pattern untouched (same refs)", () => {
+    const tools = [
+      {
+        name: "t",
+        input_schema: { type: "object", properties: { p: { pattern: "^\\/[^\\x00]+$" } } },
+      },
+    ];
+    const out = withModel({ model: "orig", tools }, "x", { externalAnthropic: true });
+    expect(out.tools).toBe(tools);
+  });
+
+  test("does not reinterpret an octal-looking \\012 escape", () => {
+    const tools = [
+      { name: "t", input_schema: { type: "object", properties: { p: { pattern: "^a\\012$" } } } },
+    ];
+    const out = withModel({ model: "orig", tools }, "x", { externalAnthropic: true });
+    expect(out.tools).toBe(tools);
+  });
+
+  test("is inert without tools, for a non-array tools field, and for native targets", () => {
+    const messages = [{ role: "user", content: "hi" }];
+    const noTools = withModel({ model: "orig", messages }, "x", { externalAnthropic: true });
+    expect(noTools.tools).toBeUndefined();
+
+    const malformed = withModel({ model: "orig", tools: "nope", messages }, "x", {
+      externalAnthropic: true,
+    });
+    expect(malformed.tools).toBe("nope");
+
+    // Native Anthropic/Bedrock targets keep the original expression.
+    const nativeBody = { model: "orig", tools: [agentMint], messages };
+    const native = withModel(nativeBody, "x");
+    expect(native.tools).toBe(nativeBody.tools);
+    const nativeSchema = (native.tools as Record<string, unknown>[])[0]?.input_schema as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect((nativeSchema.properties as Record<string, Record<string, unknown>>).out?.pattern).toBe(
+      "^\\/[^\\0]+$",
+    );
+  });
+
+  test("preserves non-object tool entries and non-string pattern values", () => {
+    const tools = ["nope", 7, { name: "t", input_schema: { properties: { p: { pattern: 42 } } } }];
+    const out = withModel({ model: "orig", tools }, "x", { externalAnthropic: true });
+    expect(out.tools).toEqual(tools);
+  });
+
+  test("repairs a definition that arrived inline before it is hoisted", () => {
+    const body = {
+      model: "orig",
+      messages: [
+        {
+          role: "system",
+          content: [
+            { type: "tool_addition", tool: { type: "tool_definition", definition: agentMint } },
+          ],
+        },
+      ],
+    };
+    const out = withModel(body, "x", { externalAnthropic: true });
+    const schema = (out.tools as Record<string, unknown>[])[0]?.input_schema as Record<
+      string,
+      Record<string, unknown>
+    >;
+    expect((schema.properties as Record<string, Record<string, unknown>>).out?.pattern).toBe(
+      "^\\/[^\\x00]+$",
+    );
+  });
 });

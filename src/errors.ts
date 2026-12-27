@@ -12,6 +12,8 @@
 export type ProxyErrorType =
   | "authentication_error"
   | "invalid_request_error"
+  | "request_too_large"
+  | "rate_limit_error"
   | "not_found_error"
   | "api_error"
   | "config_error";
@@ -39,6 +41,14 @@ export class ProxyError extends Error {
   toAnthropicBody(): { type: "error"; error: { type: ProxyErrorType; message: string } } {
     return { type: "error", error: { type: this.type, message: this.message } };
   }
+
+  /**
+   * Extra response headers for the error rendering (e.g. Retry-After on a
+   * rate limit). Subclasses override; the base renders none.
+   */
+  responseHeaders(): Record<string, string> | undefined {
+    return undefined;
+  }
 }
 
 /** 401 — inbound credential missing or invalid (DESIGN §8.1). */
@@ -65,7 +75,9 @@ export class BadRequestError extends ProxyError {
 /** 413 — inbound request body exceeds the configured size limit (SEC-1). */
 export class PayloadTooLargeError extends ProxyError {
   constructor(message: string) {
-    super(413, "invalid_request_error", message);
+    // Anthropic's own 413 type is "request_too_large" — matching it keeps the
+    // client's error taxonomy consistent with the endpoint it proxies.
+    super(413, "request_too_large", message);
   }
 }
 
@@ -99,21 +111,67 @@ export class ProviderDisabledError extends ProxyError {
   }
 }
 
+/**
+ * 429 — every usable credential of the routable candidates is sitting in the
+ * cross-request 429 cooldown. The provider is not missing, it is temporarily
+ * saturated, so this renders as a RATE LIMIT (with Retry-After), never as a
+ * 404: Anthropic-shaped clients (Claude Code) retry 429s with backoff but
+ * treat 404 as fatal — a cooldown answered as 404 turns a ~5-minute rate
+ * window into an operator-visible outage (live 2026-10-03/04, z.ai
+ * account-scoped shaping benching every pool key within 87s).
+ */
+export class ProviderCooldownError extends ProxyError {
+  readonly retryAfterMs: number | undefined;
+
+  constructor(providers: readonly string[], retryAfterMs?: number) {
+    const names = providers.map((p) => `"${p}"`).join(", ");
+    const seconds =
+      retryAfterMs !== undefined ? Math.max(1, Math.ceil(retryAfterMs / 1000)) : undefined;
+    const window = seconds !== undefined ? `; earliest key reinstates in ~${seconds}s` : "";
+    super(
+      429,
+      "rate_limit_error",
+      `Provider ${names} rate-limited: all credential-pool keys are in 429 cooldown${window} — safe to retry with backoff`,
+    );
+    this.retryAfterMs = retryAfterMs;
+  }
+
+  override responseHeaders(): Record<string, string> | undefined {
+    if (this.retryAfterMs === undefined) return undefined;
+    return { "Retry-After": String(Math.max(1, Math.ceil(this.retryAfterMs / 1000))) };
+  }
+}
+
 /** 502 — the upstream provider returned an error we could not translate. */
 export class UpstreamError extends ProxyError {
   /** Raw upstream body, preserved unmodified for relay (DESIGN §9.1). */
   readonly upstreamBody: string | undefined;
   /** Route/model context for logs (never rendered to the client body). */
   readonly context: Record<string, unknown> | undefined;
+  /**
+   * Stable slug naming a KNOWN upstream rejection class (see
+   * `relay.ts::classifyUpstreamError`), e.g. `reasoning_disabled_unsupported`
+   * for a client `thinking: {type:"disabled"}` against a reasoning endpoint
+   * that cannot disable reasoning. Logged with the error line so operators can
+   * filter/alert on the class instead of grepping free-form upstream text.
+   * Never rendered in the client body.
+   */
+  readonly upstreamErrorClass: string | undefined;
 
   constructor(
     status: number,
     message: string,
-    options?: { upstreamBody?: string; context?: Record<string, unknown>; cause?: unknown },
+    options?: {
+      upstreamBody?: string;
+      context?: Record<string, unknown>;
+      upstreamErrorClass?: string;
+      cause?: unknown;
+    },
   ) {
     super(status, "api_error", message, { cause: options?.cause });
     this.upstreamBody = options?.upstreamBody;
     this.context = options?.context;
+    this.upstreamErrorClass = options?.upstreamErrorClass;
   }
 }
 
