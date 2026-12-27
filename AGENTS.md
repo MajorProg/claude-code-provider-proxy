@@ -326,6 +326,27 @@ when wiring or debugging a provider.
   the cached subset; the Anthropic face reports `input_tokens` EXCLUDING cached
   reads (subtracted at the emitter, streaming and JSON alike). Converse /
   passthrough are already exclusive and unchanged.
+- **Reasoning-effort controls:** the inbound proxy extension
+  `ccpp_reasoning_effort` (ladder `low|medium|high|xhigh|max`; invalid values
+  logged + ignored) is ALWAYS stripped from outbound bodies. On Path M/zaiWire
+  it maps to z.ai `reasoning_effort` as before. On Path P targets with
+  `passthroughOutputConfig: true` (Meta) it maps to `output_config.effort`;
+  precedence is client `output_config.effort` > `ccpp_reasoning_effort` >
+  thinking-disabled→`low` rewrite (`mapThinkingDisabledToLow`) >
+  `defaultOutputConfigEffort` (new optional provider field, same condition;
+  a misplaced value earns a load warning). Providers without the flag are
+  unchanged (`ccpp_reasoning_effort` simply stripped).
+- **Token optimization (`tokenOptimization` config block, opt-in, default
+  off):** threshold-triggered deterministic context pruning
+  (`src/paths/context-optimizer.ts`) on the message path only (never
+  `count_tokens`; turn capture still records the original). Below
+  `compactAboveTokens` (cheap estimate: JSON bytes/4 over the whole body) the
+  body is forwarded untouched so the ~200k-token prompt-cache prefix stays
+  stable. Above it: old assistant turns (all but the last
+  `keepRecentAssistantTurns`) lose `thinking`/`redacted_thinking` blocks, and
+  oversized old `tool_result` contents are replaced by a deterministic
+  `[ccpp-pruned <bytes> bytes sha256:<8>]` head+tail placeholder (string or
+  text-block-array shape preserved; tool_use pairing never touched; idempotent).
 - **Discovery always uses bearer.** External-provider `/models` discovery sends
   `Authorization: Bearer` regardless of the provider's message-path `auth` —
   some providers reject `x-api-key` on `/models` (`401`), but the OpenAI

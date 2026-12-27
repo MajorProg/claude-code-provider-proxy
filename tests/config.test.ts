@@ -1017,4 +1017,187 @@ describe("loadConfig — misplaced per-type provider fields warn (non-fatal)", (
     const cfg = await loadConfig(path, {});
     expect(cfg.loadWarnings).toBeUndefined();
   });
+
+  test("defaultOutputConfigEffort without passthroughOutputConfig warns", async () => {
+    writeProviders(`"meta": {
+      "type": "anthropic",
+      "credential": "k",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "defaultOutputConfigEffort": "high",
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    }`);
+    const cfg = await loadConfig(path, {});
+    const warnings = cfg.loadWarnings ?? [];
+    expect(warnings.some((w) => w.includes("providers.meta.defaultOutputConfigEffort"))).toBe(true);
+    expect(warnings.some((w) => w.includes("passthroughOutputConfig"))).toBe(true);
+  });
+
+  test('defaultOutputConfigEffort on a type "openai" provider warns', async () => {
+    writeProviders(`"oa": {
+      "type": "openai",
+      "credential": "k",
+      "auth": "bearer",
+      "baseUrl": "https://api.example.com/v1",
+      "passthroughOutputConfig": true,
+      "defaultOutputConfigEffort": "low",
+      "modelsUrl": "https://api.example.com/v1/models"
+    }`);
+    const cfg = await loadConfig(path, {});
+    expect(
+      (cfg.loadWarnings ?? []).some((w) => w.includes("providers.oa.defaultOutputConfigEffort")),
+    ).toBe(true);
+  });
+
+  test("defaultOutputConfigEffort with passthroughOutputConfig on anthropic produces no warning", async () => {
+    writeProviders(`"meta": {
+      "type": "anthropic",
+      "credential": "k",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.meta.ai",
+      "countTokens": true,
+      "passthroughOutputConfig": true,
+      "defaultOutputConfigEffort": "xhigh",
+      "modelsUrl": "https://api.meta.ai/v1/models"
+    }`);
+    const cfg = await loadConfig(path, {});
+    expect(cfg.loadWarnings).toBeUndefined();
+    expect(cfg.providers.external.meta?.defaultOutputConfigEffort).toBe("xhigh");
+  });
+});
+
+function rawWithProvider(provider: Record<string, unknown>): Record<string, unknown> {
+  const raw = structuredClone(VALID_RAW) as { providers: Record<string, unknown> };
+  raw.providers = { p: provider };
+  return raw;
+}
+
+const META_LIKE_PROVIDER = {
+  type: "anthropic",
+  credential: "k",
+  auth: "x-api-key",
+  baseUrl: "https://api.meta.ai",
+  countTokens: true,
+  passthroughOutputConfig: true,
+  modelsUrl: "https://api.meta.ai/v1/models",
+};
+
+describe("validateConfig — defaultOutputConfigEffort", () => {
+  test("accepts each ladder value and preserves it", () => {
+    for (const effort of ["low", "medium", "high", "xhigh", "max"] as const) {
+      const cfg = validateConfig(
+        rawWithProvider({ ...META_LIKE_PROVIDER, defaultOutputConfigEffort: effort }),
+      );
+      expect(cfg.providers.external.p?.defaultOutputConfigEffort).toBe(effort);
+    }
+  });
+
+  test("absent field stays absent on the validated provider", () => {
+    const cfg = validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER }));
+    expect(cfg.providers.external.p?.defaultOutputConfigEffort).toBeUndefined();
+  });
+
+  test("rejects values outside the ladder (incl. minimal) and non-strings", () => {
+    for (const bad of ["minimal", "ultra", "", 3, true, null]) {
+      expect(() =>
+        validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER, defaultOutputConfigEffort: bad })),
+      ).toThrow(ConfigError);
+    }
+  });
+});
+
+describe("validateConfig — tokenOptimization", () => {
+  test("absent block stays absent (disabled by omission)", () => {
+    const cfg = validateConfig(structuredClone(VALID_RAW));
+    expect(cfg.tokenOptimization).toBeUndefined();
+  });
+
+  test("enabled block fills unspecified fields with the documented defaults", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      tokenOptimization: { enabled: true },
+    });
+    expect(cfg.tokenOptimization).toEqual({
+      enabled: true,
+      compactAboveTokens: 150_000,
+      keepRecentAssistantTurns: 2,
+      pruneOldToolResults: true,
+      maxOldToolResultChars: 2_000,
+      stripOldThinking: true,
+    });
+  });
+
+  test("honors explicit values (including zero keep / zero cap)", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      tokenOptimization: {
+        enabled: true,
+        compactAboveTokens: 10,
+        keepRecentAssistantTurns: 0,
+        pruneOldToolResults: false,
+        maxOldToolResultChars: 0,
+        stripOldThinking: false,
+      },
+    });
+    expect(cfg.tokenOptimization).toEqual({
+      enabled: true,
+      compactAboveTokens: 10,
+      keepRecentAssistantTurns: 0,
+      pruneOldToolResults: false,
+      maxOldToolResultChars: 0,
+      stripOldThinking: false,
+    });
+  });
+
+  test("rejects wrong types, non-integers, and out-of-range numbers", () => {
+    const badBlocks: unknown[] = [
+      "yes",
+      { enabled: "true" },
+      { compactAboveTokens: 0 },
+      { compactAboveTokens: -5 },
+      { compactAboveTokens: 1.5 },
+      { compactAboveTokens: "150000" },
+      { keepRecentAssistantTurns: -1 },
+      { keepRecentAssistantTurns: 2.5 },
+      { maxOldToolResultChars: -1 },
+      { pruneOldToolResults: 1 },
+      { stripOldThinking: "no" },
+    ];
+    for (const block of badBlocks) {
+      expect(() =>
+        validateConfig({ ...structuredClone(VALID_RAW), tokenOptimization: block }),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  test("serialize round-trips the block and the provider effort default", () => {
+    const cfg = validateConfig({
+      ...rawWithProvider({ ...META_LIKE_PROVIDER, defaultOutputConfigEffort: "high" }),
+      tokenOptimization: { enabled: true, compactAboveTokens: 42 },
+    });
+    const out = serializeConfig(cfg);
+    expect(out.tokenOptimization).toEqual({
+      enabled: true,
+      compactAboveTokens: 42,
+      keepRecentAssistantTurns: 2,
+      pruneOldToolResults: true,
+      maxOldToolResultChars: 2_000,
+      stripOldThinking: true,
+    });
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    expect(providers.p?.defaultOutputConfigEffort).toBe("high");
+    // And the serialized form re-validates to the same values.
+    const again = validateConfig(out);
+    expect(again.tokenOptimization).toEqual(cfg.tokenOptimization);
+    expect(again.providers.external.p?.defaultOutputConfigEffort).toBe("high");
+  });
+
+  test("serialize omits both fields when unset", () => {
+    const cfg = validateConfig(rawWithProvider({ ...META_LIKE_PROVIDER }));
+    const out = serializeConfig(cfg);
+    expect("tokenOptimization" in out).toBe(false);
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    expect("defaultOutputConfigEffort" in (providers.p ?? {})).toBe(false);
+  });
 });
