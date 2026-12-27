@@ -9,14 +9,14 @@
  */
 import { afterEach, describe, expect, test } from "bun:test";
 import { UpstreamError } from "../src/errors.ts";
-import { UpstreamRedirectError, postJson } from "../src/http/upstream.ts";
+import { postJson, UpstreamRedirectError } from "../src/http/upstream.ts";
 import { handlePassthroughMessages } from "../src/paths/passthrough.ts";
 import type { RouteTarget } from "../src/router.ts";
-import { EventStreamDecoder, converseStreamToAnthropicSse } from "../src/stream/converse-events.ts";
+import { converseStreamToAnthropicSse, EventStreamDecoder } from "../src/stream/converse-events.ts";
 import {
-  SseLineParser,
   deltaContentToText,
   openAiStreamToAnthropicSse,
+  SseLineParser,
 } from "../src/stream/openai-sse.ts";
 
 /** Restore the real fetch after every test that stubs the network boundary. */

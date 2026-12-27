@@ -13,8 +13,8 @@ import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import {
   Catalog,
   CatalogManager,
-  type DiscoveredModel,
   createHttpDiscoveryClient,
+  type DiscoveredModel,
 } from "../src/model/catalog.ts";
 import { route } from "../src/router.ts";
 import { awsCreds, describeLive } from "./helpers/live.ts";

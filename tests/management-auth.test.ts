@@ -15,7 +15,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 const KEY = "ccpp-test-inbound-key";
 

@@ -11,14 +11,14 @@
  * byte-for-byte. No intermediate representation is involved.
  */
 import { BadRequestError } from "../errors.ts";
-import { type HeaderReader, buildAnthropicHeaders, postJson } from "../http/upstream.ts";
+import { buildAnthropicHeaders, type HeaderReader, postJson } from "../http/upstream.ts";
 import { logger } from "../logging/logger.ts";
 import type { RouteTarget } from "../router.ts";
 import { keepAliveTee } from "../stream/keepalive-tee.ts";
 import {
+  assertUpstreamOk,
   type JsonObject,
   PASSTHROUGH_RELAY_HEADERS,
-  assertUpstreamOk,
   relayHeadersFrom,
 } from "./relay.ts";
 

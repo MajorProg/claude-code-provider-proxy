@@ -18,7 +18,7 @@ import { join } from "node:path";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { renderProvidersPageHtml } from "../src/http/providers-page.ts";
 import { buildRegistrySnapshot, renderRegistryHtml } from "../src/http/registry-page.ts";
-import { ZipLimitError, buildZip } from "../src/http/zip.ts";
+import { buildZip, ZipLimitError } from "../src/http/zip.ts";
 import { Catalog, type DiscoveredModel, type SourceStatus } from "../src/model/catalog.ts";
 
 /** A real config (through the real validator) with two external providers: zai

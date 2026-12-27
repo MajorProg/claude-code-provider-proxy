@@ -23,12 +23,12 @@ import { normalizeForIrPaths, systemFieldToText } from "../src/paths/normalize.t
 import { assertUpstreamOk, readBodyWithLimit } from "../src/paths/relay.ts";
 import type { RouteTarget } from "../src/router.ts";
 import { AnthropicSseEmitter } from "../src/stream/anthropic-sse.ts";
-import { EventStreamDecoder, converseStreamToAnthropicSse } from "../src/stream/converse-events.ts";
+import { converseStreamToAnthropicSse, EventStreamDecoder } from "../src/stream/converse-events.ts";
 import { keepAliveTee } from "../src/stream/keepalive-tee.ts";
 import {
-  SseLineParser,
   deltaContentToText,
   openAiStreamToAnthropicSse,
+  SseLineParser,
 } from "../src/stream/openai-sse.ts";
 import { readFixtureBase64, readFixtureText } from "./helpers/fetch-mock.ts";
 

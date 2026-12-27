@@ -22,15 +22,14 @@
  * JSON body, and on the documented invariant that the minted token never
  * appears.
  */
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mock } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import type { GenerateTokenOptions } from "../src/auth/bedrock-token.ts";
 import * as bedrockToken from "../src/auth/bedrock-token.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { CredentialCooldownStore } from "../src/failover.ts";
 import type { LogStore } from "../src/logging/log-store.ts";
 import { Catalog } from "../src/model/catalog.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 const KEY = "ccpp-server-auth-error-paths-key";
 const BASE = "http://localhost";

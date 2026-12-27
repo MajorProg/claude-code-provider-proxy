@@ -20,16 +20,16 @@ import { ConfigError, ModelNotFoundError, ProviderDisabledError } from "../src/e
 import { CredentialCooldownStore } from "../src/failover.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import {
+  buildRegionCatalog,
   Catalog,
   CatalogManager,
-  type DiscoveredModel,
-  SourceBackoff,
-  buildRegionCatalog,
   createHttpDiscoveryClient,
+  type DiscoveredModel,
   discoverExternalCatalog,
+  SourceBackoff,
 } from "../src/model/catalog.ts";
 import { route } from "../src/router.ts";
-import { type FetchMock, type MockResponseSpec, installFetchMock } from "./helpers/fetch-mock.ts";
+import { type FetchMock, installFetchMock, type MockResponseSpec } from "./helpers/fetch-mock.ts";
 
 let mock: FetchMock | undefined;
 let tmpDirs: string[] = [];

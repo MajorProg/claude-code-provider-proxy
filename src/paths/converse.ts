@@ -27,9 +27,9 @@ import type { RouteTarget } from "../router.ts";
 import { converseStreamToAnthropicSse } from "../stream/converse-events.ts";
 import { normalizeForIrPaths, normalizeToolSchema } from "./normalize.ts";
 import {
-  type JsonObject,
   assertUpstreamOk,
   irToAnthropicResponse,
+  type JsonObject,
   normalizeImageSource,
   parseUpstreamJson,
   toolResultContentToString,

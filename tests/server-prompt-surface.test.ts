@@ -21,7 +21,7 @@ import { join } from "node:path";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { LogStore } from "../src/logging/log-store.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-surface-key";

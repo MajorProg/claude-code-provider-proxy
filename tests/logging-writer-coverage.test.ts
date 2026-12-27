@@ -29,11 +29,11 @@ import { IndexDb } from "../src/logging/index-db.ts";
 import type { TurnRecord, WriterConfig, WriterJob } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import {
+  createWriter,
   InlineWriter,
   WorkerWriter,
   type WriterRequest,
   type WriterResponse,
-  createWriter,
 } from "../src/logging/writer.ts";
 
 /** Bun's synchronous zstd API is absent from @types/bun — narrow it like src does. */

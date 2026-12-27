@@ -13,8 +13,9 @@
  * The config is the ONLY place region/provider specifics live. Source code
  * contains lookups, never hardcoded catalogs (DESIGN §7).
  */
-import { copyFileSync, statSync } from "node:fs";
+
 import type { Stats } from "node:fs";
+import { copyFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { ConfigError } from "./errors.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";

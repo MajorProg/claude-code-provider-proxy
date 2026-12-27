@@ -10,9 +10,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  INBOUND_KEY_PLACEHOLDER,
   generateAuthToken,
   getEnvValue,
+  INBOUND_KEY_PLACEHOLDER,
   isInboundKeyUnset,
   setEnvValue,
 } from "../src/cli/env.ts";

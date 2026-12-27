@@ -28,8 +28,8 @@
  * the constructor (which opens the database) or in explicit method calls.
  */
 
-import { Database } from "bun:sqlite";
 import type { Statement } from "bun:sqlite";
+import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,

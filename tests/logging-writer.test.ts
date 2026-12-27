@@ -30,7 +30,7 @@ import type {
   WriterJob,
 } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
-import { InlineWriter, WorkerWriter, createWriter } from "../src/logging/writer.ts";
+import { createWriter, InlineWriter, WorkerWriter } from "../src/logging/writer.ts";
 
 /** Bun's synchronous zstd API is absent from @types/bun — narrow it like src does. */
 const zstd = Bun as unknown as { zstdDecompressSync(input: Uint8Array): Uint8Array };

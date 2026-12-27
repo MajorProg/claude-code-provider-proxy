@@ -20,10 +20,10 @@ import { logger } from "../src/logging/logger.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
 import {
-  EXPORT_YIELD_INTERVAL,
-  type Runtime,
   createFetchHandler,
+  EXPORT_YIELD_INTERVAL,
   errorResponse,
+  type Runtime,
 } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 

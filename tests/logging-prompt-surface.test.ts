@@ -16,8 +16,8 @@
  */
 import { describe, expect, test } from "bun:test";
 import {
-  INSTRUCTION_ENVELOPE_TAGS,
   computePromptSurface,
+  INSTRUCTION_ENVELOPE_TAGS,
   promptVersionOf,
 } from "../src/logging/prompt-surface.ts";
 

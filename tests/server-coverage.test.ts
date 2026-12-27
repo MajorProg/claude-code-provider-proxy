@@ -19,7 +19,7 @@ import { LogStore } from "../src/logging/log-store.ts";
 import type { TurnMeta, TurnRecord } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
-import { type Runtime, buildRuntime, createFetchHandler, errorResponse } from "../src/server.ts";
+import { buildRuntime, createFetchHandler, errorResponse, type Runtime } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-server-coverage-key";

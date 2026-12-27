@@ -16,11 +16,11 @@ import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import { validateConfig } from "../src/config.ts";
 import { ModelNotFoundError } from "../src/errors.ts";
 import {
+  buildRegionCatalog,
   Catalog,
+  createHttpDiscoveryClient,
   type DiscoveredModel,
   type DiscoveryClient,
-  buildRegionCatalog,
-  createHttpDiscoveryClient,
   discoverCatalog,
   discoverExternalCatalog,
   resolveInvocationId,

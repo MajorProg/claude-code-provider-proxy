@@ -19,7 +19,7 @@ import {
   isContextTooLong,
 } from "../src/failover.ts";
 import { Catalog } from "../src/model/catalog.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 import { type FetchMock, installFetchMock } from "./helpers/fetch-mock.ts";
 
 const KEY = "ccpp-failover-key";

@@ -11,7 +11,7 @@ import { describe, expect, test } from "bun:test";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { CredentialCooldownStore } from "../src/failover.ts";
 import { Catalog } from "../src/model/catalog.ts";
-import { type Runtime, createFetchHandler } from "../src/server.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 const KEY = "ccpp-providers-status-key";
 

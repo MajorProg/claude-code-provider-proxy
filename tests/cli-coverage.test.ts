@@ -35,12 +35,12 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
 import type { NetworkInterfaceInfoIPv4 } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type NetworkInterfaceMap, deriveBindIp, verifyBindIp } from "../src/cli/bind-ip.ts";
+import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "../src/cli/bind-ip.ts";
 import { buildClaudeEnv, writeClaudeSettings } from "../src/cli/claude.ts";
-import { type DepsHost, checkBun, checkDocker, ensureClaudeCode } from "../src/cli/deps.ts";
+import { checkBun, checkDocker, type DepsHost, ensureClaudeCode } from "../src/cli/deps.ts";
 import { getEnvValue, readEnvFile } from "../src/cli/env.ts";
 import {
   type CliEnv,

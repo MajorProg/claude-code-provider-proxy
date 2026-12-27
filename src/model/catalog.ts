@@ -12,13 +12,13 @@ import { credentialState } from "../auth/bedrock-mode.ts";
  *   - Mantle models:               GET {mantle}/v1/models
  */
 import {
+  assertSafeExternalOrigin,
+  awsRegionForKey,
   type CredentialPoolEntry,
+  hostForRegion,
   type ProfilePreference,
   type ProxyConfig,
   type RegionKey,
-  assertSafeExternalOrigin,
-  awsRegionForKey,
-  hostForRegion,
 } from "../config.ts";
 import { ConfigError, ModelNotFoundError } from "../errors.ts";
 import { errorMessage, logger } from "../logging/logger.ts";

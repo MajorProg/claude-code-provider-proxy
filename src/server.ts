@@ -26,9 +26,9 @@ import { authenticateInbound } from "./auth/inbound.ts";
 import { BEDROCK_DEV_SENTINELS } from "./auth/token-provider.ts";
 import {
   type CredentialPoolEntry,
-  type ProxyConfig,
   externalProviderOrigin,
   loadConfigResilient,
+  type ProxyConfig,
   saveConfig,
   serializeConfig,
   validateConfig,
@@ -48,14 +48,14 @@ import { renderLogViewerHtml } from "./http/log-viewer-page.ts";
 import { renderProvidersPageHtml } from "./http/providers-page.ts";
 import { buildRegistrySnapshot, renderRegistryHtml } from "./http/registry-page.ts";
 import { preconnectOrigin } from "./http/upstream.ts";
-import { ZipLimitError, buildZip } from "./http/zip.ts";
+import { buildZip, ZipLimitError } from "./http/zip.ts";
 import { type CaptureContext, captureTurn, summarizeTools } from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
 import { computePromptSurface } from "./logging/prompt-surface.ts";
 import {
-  type RequestServingInfo,
   currentRequestContext,
+  type RequestServingInfo,
   requestContext,
   servingKeyToken,
   updateRequestContext,
@@ -65,19 +65,19 @@ import { formatCanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
 import {
   type Catalog,
   CatalogManager,
-  type RegionTokenProvider,
   createHttpDiscoveryClient,
+  type RegionTokenProvider,
 } from "./model/catalog.ts";
 import { handleConverseMessages } from "./paths/converse.ts";
 import { handleMantleMessages } from "./paths/mantle.ts";
 import { handlePassthroughCountTokens, handlePassthroughMessages } from "./paths/passthrough.ts";
 import {
-  type JsonObject,
   assertInboundLimits,
+  type JsonObject,
   parseJsonObject,
   readBodyWithLimit,
 } from "./paths/relay.ts";
-import { VIRTUAL_PROVIDER, type route, virtualTierStatuses } from "./router.ts";
+import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
 

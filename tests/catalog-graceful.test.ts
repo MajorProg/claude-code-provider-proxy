@@ -14,11 +14,11 @@ import {
   Catalog,
   CatalogManager,
   type DiscoveryClient,
-  SourceBackoff,
   discoverCatalog,
   discoverExternalCatalog,
+  SourceBackoff,
 } from "../src/model/catalog.ts";
-import { type FetchMock, type MockResponseSpec, installFetchMock } from "./helpers/fetch-mock.ts";
+import { type FetchMock, installFetchMock, type MockResponseSpec } from "./helpers/fetch-mock.ts";
 
 let mock: FetchMock | undefined;
 
