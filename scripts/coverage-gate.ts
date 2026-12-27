@@ -109,28 +109,25 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/server.ts",
-    lines: "173,598,599,644,723,1656-1761,1766-1772",
-    funcs: 3,
+    lines:
+      "847,892,974,1459-1461,2247,2251-2253,2255,2257-2263,2265-2271,2274-2287,2290," +
+      "2299-2313,2315-2316,2319,2324-2328,2330-2333,2336-2337,2341,2343-2345,2351,2353-2356",
+    funcs: 4,
     reason:
-      "Lines 173 and 598 are bun lcov TERMINATOR ARTIFACTS, not code: 173 is the bare `);` " +
-      "closing the Response.json(...) ternary whose line 172 executed 78x, and 598 is the " +
-      "`}` closing the ZipLimitError catch whose throw on line 597 executed 43x — a line " +
-      "carrying only a terminator cannot be reached independently, so no test can cover it. " +
-      "Line 599 is zipResponse's rethrow of a non-ZipLimitError from buildZip: buildZip's " +
-      "only typed failure is ZipLimitError, so this arm is a defensive pass-through for a " +
-      "programming error in the ZIP builder, not reachable with real inputs. " +
-      "Line 644 is unreachable BY CONSTRUCTION: the enclosing branch needs mode.enabled with " +
-      "the dev sentinel, which requires AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY present " +
-      "(bedrock-mode.ts:71), and config validation guarantees primaryRegion matches a " +
-      "regions entry (config.ts:843) — so all three terms of the throw condition are always " +
-      'false. Line 723 is a defense-in-depth guard in the count_tokens exec ("Filtered ' +
-      'above; kept for the type checker"): the model list is filtered to countTokensPath- ' +
-      "capable targets before dispatch, so the throw is unreachable. Lines 1656-1772 are " +
-      "main() and the import.meta.main boot guard — the server's process entrypoint; main " +
-      "is not exported and binds a port, so it is reachable only as a child process " +
-      "(exercised behaviourally in server-coverage.test.ts), which carries no in-process " +
-      "line coverage. The 3 permitted uncovered functions are precisely main(), the nested " +
-      "reloadRuntime(), and the boot guard's .catch arrow — all inside this line range.",
+      "Line-scoped defensive/child-only guards only: line 847 rethrows a non-ZipLimitError from " +
+      "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
+      "error); line 892 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
+      "AWS_SECRET_ACCESS_KEY are present; line 974 is the count_tokens exec defense-in-depth " +
+      "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
+      "1459-1461 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2247-2356 are main(), the nested " +
+      "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
+      "entrypoint is reachable only as a child process (exercised behaviourally in " +
+      "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 " +
+      "permitted uncovered functions are precisely those child-only functions inside this range; " +
+      "every other line of server.ts is exercised in-process and gated by the new self-check " +
+      "that fails on allowlisted lines that become covered.",
   },
   {
     file: "src/paths/converse.ts",
@@ -151,7 +148,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/logging/index-db.ts",
-    lines: "1206-1207",
+    lines: "1221-1222",
     reason:
       "Statement.finalize() failure guard in IndexDb.close(): clean cached statements on a " +
       "live handle finalize without throwing, and close() is idempotent (#closed), so the " +
