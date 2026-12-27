@@ -6,7 +6,16 @@
  * operate on a temp project root.
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -94,6 +103,21 @@ describe("ensureConfigFiles", () => {
     // The directory and its contents must be untouched.
     expect(existsSync(join(paths.config, "stray.txt"))).toBe(true);
   });
+
+  test("tightens .env permissions to 0600 after copying the example", () => {
+    if (process.platform === "win32") return;
+    chmodSync(paths.envExample, 0o644);
+    ensureConfigFiles(paths);
+    expect(statSync(paths.env).mode & 0o777).toBe(0o600);
+  });
+
+  test("tightens an existing world-readable .env to 0600", () => {
+    if (process.platform === "win32") return;
+    writeFileSync(paths.env, "PROXY_INBOUND_KEY=ccpp_existing_real_token\n");
+    chmodSync(paths.env, 0o644);
+    ensureConfigFiles(paths);
+    expect(statSync(paths.env).mode & 0o777).toBe(0o600);
+  });
 });
 
 describe("ensureAuthToken", () => {
@@ -117,5 +141,21 @@ describe("ensureAuthToken", () => {
     const rotated = ensureAuthToken(paths, true);
     expect(rotated).not.toBe("ccpp_existing_real_token_value");
     expect(rotated.startsWith("ccpp_")).toBe(true);
+  });
+
+  test("re-tightens an existing real-key .env to 0600 without rotating", () => {
+    if (process.platform === "win32") return;
+    writeFileSync(paths.env, "PROXY_INBOUND_KEY=ccpp_existing_real_token_value\n");
+    chmodSync(paths.env, 0o644);
+    const token = ensureAuthToken(paths, false);
+    expect(token).toBe("ccpp_existing_real_token_value");
+    expect(statSync(paths.env).mode & 0o777).toBe(0o600);
+  });
+
+  test("replaces a quoted placeholder key (dotenv parsing) with a generated token", () => {
+    writeFileSync(paths.env, 'PROXY_INBOUND_KEY="change-me-to-a-strong-random-string"\n');
+    const token = ensureAuthToken(paths, false);
+    expect(token.startsWith("ccpp_")).toBe(true);
+    expect(getEnvValue(paths.env, "PROXY_INBOUND_KEY")).toBe(token);
   });
 });

@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { authenticateInbound, extractInboundCredential } from "../src/auth/inbound.ts";
+import {
+  authenticateInbound,
+  extractInboundCredential,
+  INBOUND_KEY_PLACEHOLDER,
+  isPlaceholderInboundKey,
+} from "../src/auth/inbound.ts";
 import { UnauthorizedError } from "../src/errors.ts";
 
 const KEYS = ["secret-one", "secret-two"];
@@ -7,6 +12,17 @@ const KEYS = ["secret-one", "secret-two"];
 function h(init: Record<string, string>) {
   return new Request("http://localhost/", { headers: init }).headers;
 }
+
+describe("INBOUND_KEY_PLACEHOLDER / isPlaceholderInboundKey", () => {
+  test("matches the shipped placeholder exactly (ignoring outer whitespace)", () => {
+    expect(INBOUND_KEY_PLACEHOLDER).toBe("change-me-to-a-strong-random-string");
+    expect(isPlaceholderInboundKey(INBOUND_KEY_PLACEHOLDER)).toBe(true);
+    expect(isPlaceholderInboundKey(` ${INBOUND_KEY_PLACEHOLDER} `)).toBe(true);
+    expect(isPlaceholderInboundKey("ccpp_real")).toBe(false);
+    expect(isPlaceholderInboundKey("")).toBe(false);
+    expect(isPlaceholderInboundKey(undefined)).toBe(false);
+  });
+});
 
 describe("extractInboundCredential", () => {
   test("reads Bearer token from Authorization", () => {

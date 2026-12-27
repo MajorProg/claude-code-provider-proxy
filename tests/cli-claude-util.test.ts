@@ -67,6 +67,25 @@ describe("backupClaudeSettings", () => {
       expect(mode).toBe(0o600);
     }
   });
+
+  test("colliding backups within the same timestamp get unique names (no overwrite)", () => {
+    const file = join(dir, "settings.json");
+    const fixedNow = new Date(2026, 7, 28, 17, 5, 6);
+    writeFileSync(file, '{"v":1}');
+    const first = backupClaudeSettings(file, fixedNow);
+    writeFileSync(file, '{"v":2}');
+    const second = backupClaudeSettings(file, fixedNow);
+    writeFileSync(file, '{"v":3}');
+    const third = backupClaudeSettings(file, fixedNow);
+    expect(first).toBe(`${file}.backup-20260828T170506`);
+    expect(second).toBe(`${file}.backup-20260828T170506-2`);
+    expect(third).toBe(`${file}.backup-20260828T170506-3`);
+    if (first && second && third) {
+      expect(readFileSync(first, "utf8")).toBe('{"v":1}');
+      expect(readFileSync(second, "utf8")).toBe('{"v":2}');
+      expect(readFileSync(third, "utf8")).toBe('{"v":3}');
+    }
+  });
 });
 
 describe("currentPlatform / isWindows", () => {
@@ -217,5 +236,41 @@ describe("buildClaudeEnv (pure env-block seam)", () => {
     expect("ANTHROPIC_DEFAULT_OPUS_MODEL_SUPPORTED_CAPABILITIES" in env).toBe(false);
     expect("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME" in env).toBe(false);
     expect(env.KEEP_ME).toBe("yes");
+  });
+
+  test("drops ALL stale optional managed keys from prevEnv when cleared in .env", () => {
+    const env = buildClaudeEnv(baseInput, {
+      ANTHROPIC_SMALL_FAST_MODEL: "stale-fast",
+      CLAUDE_CODE_MAX_CONTEXT_TOKENS: "999999",
+      ANTHROPIC_CUSTOM_MODEL_OPTION: "stale-custom",
+      ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: "Stale name",
+      ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: "Stale desc",
+      KEEP_ME: "yes",
+    });
+    expect("ANTHROPIC_SMALL_FAST_MODEL" in env).toBe(false);
+    expect("CLAUDE_CODE_MAX_CONTEXT_TOKENS" in env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION" in env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME" in env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION" in env).toBe(false);
+    expect(env.KEEP_ME).toBe("yes");
+  });
+
+  test("optional managed keys are still emitted when set (and legacy SMALL_FAST when flagged)", () => {
+    const env = buildClaudeEnv(
+      {
+        ...baseInput,
+        legacySmallFast: true,
+        maxContextTokens: "1000000",
+        customModelOption: "custom-id",
+        customModelOptionName: "Custom",
+        customModelOptionDescription: "Desc",
+      },
+      { ANTHROPIC_SMALL_FAST_MODEL: "stale-fast", CLAUDE_CODE_MAX_CONTEXT_TOKENS: "1" },
+    );
+    expect(env.ANTHROPIC_SMALL_FAST_MODEL).toBe(baseInput.fastModel);
+    expect(env.CLAUDE_CODE_MAX_CONTEXT_TOKENS).toBe("1000000");
+    expect(env.ANTHROPIC_CUSTOM_MODEL_OPTION).toBe("custom-id");
+    expect(env.ANTHROPIC_CUSTOM_MODEL_OPTION_NAME).toBe("Custom");
+    expect(env.ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION).toBe("Desc");
   });
 });

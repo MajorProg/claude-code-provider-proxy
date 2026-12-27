@@ -5,15 +5,21 @@
  * it only rewrites the single key requested (or appends it if absent). This
  * keeps the human-authored .env.example structure intact after `setup`.
  *
+ * Parsing is dotenv-compatible: `export ` prefixes, surrounding whitespace and
+ * `KEY = value` spacing are tolerated, double/single-quoted values are unwrapped
+ * (double quotes honor common backslash escapes), and inline comments after an
+ * unquoted value are stripped. The shipped `.env` formats continue to parse
+ * exactly as before.
+ *
  * Token chain (all three carry the SAME generated secret):
  *   .env PROXY_INBOUND_KEY
  *     -> config.local.jsonc inboundAuth.keys via ${PROXY_INBOUND_KEY}
  *     -> ~/.claude/settings.json ANTHROPIC_AUTH_TOKEN
  */
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { INBOUND_KEY_PLACEHOLDER, isPlaceholderInboundKey } from "../auth/inbound.ts";
 
-/** Placeholder shipped in .env.example; treated as "not yet set". */
-export const INBOUND_KEY_PLACEHOLDER = "change-me-to-a-strong-random-string";
+export { INBOUND_KEY_PLACEHOLDER };
 
 /**
  * Generate a cryptographically strong proxy auth token.
@@ -28,14 +34,76 @@ export function generateAuthToken(): string {
   return `ccpp_${b64url}`;
 }
 
+/** Parse a double-quoted value body: unwrap escapes (dotenv semantics). */
+function unescapeDoubleQuoted(body: string): string {
+  return body.replace(/\\(.)/g, (_match, ch: string) => {
+    switch (ch) {
+      case "n":
+        return "\n";
+      case "r":
+        return "\r";
+      case "t":
+        return "\t";
+      case '"':
+        return '"';
+      case "\\":
+        return "\\";
+      default:
+        // Unknown escape: keep both characters verbatim.
+        return `\\${ch}`;
+    }
+  });
+}
+
+/** Find the closing quote for a quoted value, honoring backslash escapes. */
+function findClosingDoubleQuote(rest: string): number {
+  for (let i = 1; i < rest.length; i++) {
+    const ch = rest[i] as string;
+    if (ch === "\\") {
+      i++; // skip the escaped character
+      continue;
+    }
+    if (ch === '"') return i;
+  }
+  return -1;
+}
+
+/** Parse the raw text after `KEY=` into the value a dotenv loader would see. */
+function parseEnvValue(raw: string): string {
+  const rest = raw.trimStart();
+  if (rest.startsWith('"')) {
+    const end = findClosingDoubleQuote(rest);
+    if (end !== -1) return unescapeDoubleQuoted(rest.slice(1, end));
+  } else if (rest.startsWith("'")) {
+    const end = rest.indexOf("'", 1);
+    if (end !== -1) return rest.slice(1, end);
+  }
+  // Unquoted: trim, then strip an inline comment (`#` at start or after whitespace).
+  const trimmed = rest.trimEnd();
+  if (trimmed.startsWith("#")) return "";
+  const comment = /(^|\s)#/.exec(trimmed);
+  const value = comment ? trimmed.slice(0, comment.index) : trimmed;
+  return value.trimEnd();
+}
+
+/** Match one `.env` assignment line (`export KEY = value` allowed). */
+function parseEnvLine(line: string): { key: string; value: string; prefix: string } | null {
+  const m = /^(\s*(?:export\s+)?)([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$/.exec(line);
+  if (!m) return null;
+  const prefix = m[1] as string;
+  const key = m[2] as string;
+  const raw = m[3] as string;
+  return { key, value: parseEnvValue(raw), prefix };
+}
+
 /** Read a single key's value from a .env file (last occurrence wins). */
 export function getEnvValue(envPath: string, key: string): string | undefined {
   if (!existsSync(envPath)) return undefined;
   const text = readFileSync(envPath, "utf8");
   let value: string | undefined;
   for (const line of text.split(/\r?\n/)) {
-    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (m && m[1] === key) value = m[2];
+    const parsed = parseEnvLine(line);
+    if (parsed && parsed.key === key) value = parsed.value;
   }
   return value;
 }
@@ -49,35 +117,55 @@ export function readEnvFile(envPath: string): Record<string, string> {
   if (!existsSync(envPath)) return {};
   const out: Record<string, string> = {};
   for (const line of readFileSync(envPath, "utf8").split(/\r?\n/)) {
-    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    const key = m?.[1];
-    const value = m?.[2];
-    if (key !== undefined && value !== undefined) out[key] = value;
+    const parsed = parseEnvLine(line);
+    if (parsed) out[parsed.key] = parsed.value;
   }
   return out;
+}
+
+/** Serialize a value for a `.env` assignment, quoting when needed. */
+function formatEnvValue(value: string): string {
+  if (value === "") return "";
+  // Safe unquoted values contain no whitespace, comment character, quotes, or
+  // backslash (all of which the parser treats specially).
+  if (/^[^\s#"'\\]+$/.test(value)) return value;
+  const escaped = value
+    .replace(/\\/g, "\\\\")
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t");
+  return `"${escaped}"`;
 }
 
 /**
  * Set a single key in a .env file, preserving comments/order/other keys.
  * Rewrites the last matching line, or appends the key if it does not exist.
+ * Values containing newlines are rejected (they cannot be represented on one
+ * assignment line); all other values are quoted/escaped so they round-trip.
  */
 export function setEnvValue(envPath: string, key: string, value: string): void {
+  if (/[\r\n]/.test(value)) {
+    throw new Error(`Refusing to write ${key}: value must not contain newlines`);
+  }
   const text = existsSync(envPath) ? readFileSync(envPath, "utf8") : "";
   const lines = text.split(/\r?\n/);
-  // Match `key=` by prefix (no RegExp) — avoids any metachar issues if `key`
-  // ever contained regex-special characters.
-  const prefix = `${key}=`;
+  const formatted = formatEnvValue(value);
   let lastIdx = -1;
+  let lastPrefix = "";
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line?.startsWith(prefix)) lastIdx = i;
+    const parsed = parseEnvLine(lines[i] ?? "");
+    if (parsed && parsed.key === key) {
+      lastIdx = i;
+      lastPrefix = parsed.prefix;
+    }
   }
   if (lastIdx >= 0) {
-    lines[lastIdx] = `${key}=${value}`;
+    lines[lastIdx] = `${lastPrefix}${key}=${formatted}`;
   } else {
     // Append, keeping a single trailing newline.
     if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
-    lines.push(`${key}=${value}`);
+    lines.push(`${key}=${formatted}`);
   }
   let out = lines.join("\n");
   if (!out.endsWith("\n")) out += "\n";
@@ -97,5 +185,5 @@ export function setEnvValue(envPath: string, key: string, value: string): void {
 
 /** True if the inbound key is unset, empty, or still the shipped placeholder. */
 export function isInboundKeyUnset(value: string | undefined): boolean {
-  return value === undefined || value.trim() === "" || value === INBOUND_KEY_PLACEHOLDER;
+  return value === undefined || value.trim() === "" || isPlaceholderInboundKey(value);
 }

@@ -7,7 +7,7 @@
  * interpolated into config.local.jsonc via ${PROXY_INBOUND_KEY}, and is written
  * into Claude Code's settings by the claude module.
  */
-import { copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { generateAuthToken, getEnvValue, isInboundKeyUnset, setEnvValue } from "./env.ts";
 import { ok, warn } from "./util.ts";
@@ -72,6 +72,9 @@ export function ensureConfigFiles(paths: BootstrapPaths): { createdEnv: boolean 
     createdEnv = true;
     warn(".env not found — created from .env.example.");
   }
+  // .env holds PROXY_INBOUND_KEY + provider credentials. Tighten both a freshly
+  // copied file (the example may be world-readable) and an existing one.
+  chmodSync(paths.env, 0o600);
   if (!existsSync(paths.config)) {
     if (!existsSync(paths.configExample)) {
       throw new Error(`config.example.jsonc not found at ${paths.configExample}`);
@@ -101,5 +104,6 @@ export function ensureAuthToken(paths: BootstrapPaths, rotate: boolean): string 
     );
     return token;
   }
+  chmodSync(paths.env, 0o600);
   return current as string;
 }

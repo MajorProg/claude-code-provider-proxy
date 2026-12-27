@@ -38,6 +38,7 @@ import { networkInterfaces as osNetworkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
+import { isPlaceholderInboundKey } from "../auth/inbound.ts";
 import { loadConfig, type ProxyConfig } from "../config.ts";
 import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "./bind-ip.ts";
 import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
@@ -130,6 +131,12 @@ export interface CliEnv extends DepsHost {
    * timer promptly when `signal` aborts); a test stub resolves immediately.
    */
   sleep(ms: number, signal?: AbortSignal): Promise<void>;
+  /** Local-mode pid liveness probe (process.kill(pid, 0)). */
+  pidAlive(pid: number): boolean;
+  /** Local-mode process command line for identity verification (null if unknown). */
+  processCommandLine(pid: number): string | null;
+  /** Synchronous delay used while waiting for a local process to exit. */
+  sleepSync(ms: number): void;
 }
 
 /** The real boundary: every method shells out / signals the real OS. */
@@ -186,6 +193,11 @@ export const realCliEnv: CliEnv = {
       }, ms);
       signal.addEventListener("abort", onAbort, { once: true });
     }),
+  pidAlive: (pid) => pidAlive(pid),
+  processCommandLine: (pid) => processCommandLineFor(pid),
+  sleepSync: (ms) => {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  },
 };
 
 /** Project root = two levels up from src/cli/index.ts. */
@@ -225,24 +237,48 @@ export function resolveMode(explicit: Mode | undefined, io: CliEnv = realCliEnv)
   return io.commandExists("docker") ? "docker" : "local";
 }
 
-function compose(root: string, args: string[], io: CliEnv = realCliEnv): number {
+function compose(
+  root: string,
+  args: string[],
+  io: CliEnv = realCliEnv,
+  allowInterrupt = false,
+): number {
   // Prefer the `docker compose` plugin; fall back to legacy `docker-compose`.
   const hasPlugin = io.runCapture("docker", ["compose", "version"]) !== null;
-  if (hasPlugin) return io.runInherit("docker", ["compose", ...args], root);
-  const hasLegacy = io.commandExists("docker-compose");
-  if (hasLegacy) return io.runInherit("docker-compose", args, root);
-  die("neither 'docker compose' nor 'docker-compose' is available.");
+  let code: number;
+  if (hasPlugin) {
+    code = io.runInherit("docker", ["compose", ...args], root);
+  } else if (io.commandExists("docker-compose")) {
+    code = io.runInherit("docker-compose", args, root);
+  } else {
+    die("neither 'docker compose' nor 'docker-compose' is available.");
+  }
+  if (code !== 0 && !(allowInterrupt && code === 130)) {
+    die(`docker compose ${args.join(" ")} failed with exit code ${code}.`);
+  }
+  return code;
+}
+
+/** Validate a TCP port string: decimal integer in 1..65535 (returns canonical form). */
+function normalizePort(raw: string | undefined): string | null {
+  const trimmed = raw?.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+  const n = Number(trimmed);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) return null;
+  return String(n);
 }
 
 export function portValue(envPath: string): string {
-  return getEnvValue(envPath, "PORT") || DEFAULT_PORT;
+  // Never interpolate an unvalidated PORT into a URL/host position (e.g.
+  // `PORT=8787@evil.com` would otherwise change the fallback URL's host).
+  return normalizePort(getEnvValue(envPath, "PORT")) ?? DEFAULT_PORT;
 }
 
 /**
  * Validate + normalize a Claude Code base URL (pure): trims whitespace, requires
- * a parseable `http://`/`https://` URL with a host, and strips trailing `/`
- * (keeps the rest exact — the URL parser is only a validator, not a rewriter).
- * Returns `null` for empty/invalid input.
+ * a parseable `http://`/`https://` URL with a host and no embedded credentials,
+ * and strips trailing slashes from the PATHNAME only so query/fragment bytes
+ * survive untouched. Returns `null` for empty/invalid input.
  */
 export function normalizeClaudeBaseUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -254,7 +290,11 @@ export function normalizeClaudeBaseUrl(raw: string): string | null {
     return null;
   }
   if ((url.protocol !== "http:" && url.protocol !== "https:") || url.hostname === "") return null;
-  return trimmed.replace(/\/+$/, "");
+  if (url.username !== "" || url.password !== "") return null;
+  const pathname = url.pathname.replace(/\/+$/, "");
+  // Build from the parsed parts so an empty pathname does not re-gain a "/"
+  // and the query/fragment are preserved verbatim.
+  return `${url.protocol}//${url.host}${pathname}${url.search}${url.hash}`;
 }
 
 /**
@@ -414,8 +454,12 @@ function claudeSettingsInput(
 // --- BIND_IP resolution (shared by up/status/doctor) ----------------------
 /**
  * Ensure .env has a safe BIND_IP. If unset, auto-derive and persist it; if set,
- * verify it and warn (don't block) on a stale/virtual/absent value. Returns the
- * effective BIND_IP, or null if none could be established.
+ * verify it. Unsafe values (non-private such as 0.0.0.0/public, or an address
+ * on a VPN/virtual interface) are REFUSED with a fatal error rather than
+ * exported — the port must never be published on 0.0.0.0 or a virtual NIC.
+ * A private address merely absent from the current interface list still warns
+ * (stale-but-private) and is returned. Returns the effective BIND_IP, or null
+ * if none could be established.
  */
 export function resolveBindIp(envPath: string, io: CliEnv = realCliEnv): string | null {
   const current = getEnvValue(envPath, "BIND_IP");
@@ -423,7 +467,19 @@ export function resolveBindIp(envPath: string, io: CliEnv = realCliEnv): string 
     const value = current.trim();
     const v = verifyBindIp(value, io.networkInterfaces);
     if (!v.ok) {
-      warn(`BIND_IP=${current} looks unsafe (${v.reason}); keeping it but verify your network.`);
+      if (v.reason === "not-private") {
+        die(
+          `Refusing unsafe BIND_IP=${value}: must be a private RFC-1918 LAN IPv4 (10/8, 172.16/12, 192.168/16), never 0.0.0.0 or a public address. Fix BIND_IP in .env.`,
+        );
+      }
+      if (v.reason === "virtual") {
+        die(
+          `Refusing unsafe BIND_IP=${value}: address is on a VPN/virtual interface. Set BIND_IP to a physical LAN IPv4 in .env.`,
+        );
+      }
+      warn(
+        `BIND_IP=${value} is not assigned to any local interface; keeping it but verify your network.`,
+      );
     }
     // Mirror into this process's env so a child spawned later in the SAME run
     // (e.g. `docker compose`) sees it even if it was only just written to .env.
@@ -474,12 +530,87 @@ export function pidAlive(pid: number): boolean {
   }
 }
 
-function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): void {
+/**
+ * Read a process's command line for identity verification (exported with
+ * injectable platform/capture seams so every branch is hermetic-testable).
+ * Returns null when the platform probe fails or yields no output.
+ */
+export function processCommandLineFor(
+  pid: number,
+  platform: NodeJS.Platform = process.platform,
+  capture: (cmd: string, args: string[]) => string | null = runCapture,
+): string | null {
+  try {
+    const out =
+      platform === "win32"
+        ? capture("powershell", [
+            "-NoProfile",
+            "-Command",
+            `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`,
+          ])
+        : capture("ps", ["-p", String(pid), "-o", "command="]);
+    return out !== null && out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+/** True when a process command line is our spawned local proxy server. */
+export function isProxyCommandLine(commandLine: string | null): boolean {
+  return commandLine !== null && /src[\\/]server\.ts/i.test(commandLine);
+}
+
+/** Poll interval / bounded wait budget for a local process to exit. */
+const EXIT_POLL_MS = 50;
+const EXIT_POLL_ATTEMPTS = 100; // 100 * 50ms = 5s
+
+/** Wait (bounded) until `pid` exits; returns true when it is gone. */
+function waitForExit(pid: number, io: CliEnv): boolean {
+  for (let i = 0; i < EXIT_POLL_ATTEMPTS; i++) {
+    if (!io.pidAlive(pid)) return true;
+    if (i < EXIT_POLL_ATTEMPTS - 1) io.sleepSync(EXIT_POLL_MS);
+  }
+  return !io.pidAlive(pid);
+}
+
+/** Readiness poll budget for a freshly spawned local server (50 * 100ms = 5s). */
+const READY_POLL_MS = 100;
+const READY_POLL_ATTEMPTS = 50;
+
+/**
+ * Wait until the freshly spawned local server is alive AND answering its
+ * public /status.json. Returns false (early) if the child exits, or after the
+ * bounded poll budget if it never becomes reachable.
+ */
+async function waitForLocalReady(
+  pid: number,
+  host: string,
+  port: string,
+  io: CliEnv,
+): Promise<boolean> {
+  const url = `http://${host}:${port}/status.json`;
+  for (let i = 0; i < READY_POLL_ATTEMPTS; i++) {
+    if (!io.pidAlive(pid)) return false;
+    try {
+      if ((await io.pollStatus(url)) !== undefined) return true;
+    } catch {
+      // Server not accepting connections yet — keep polling until the deadline.
+    }
+    if (i < READY_POLL_ATTEMPTS - 1) await io.sleep(READY_POLL_MS);
+  }
+  return false;
+}
+
+async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): Promise<void> {
   const { pid: pidFile, log, logDir } = localPaths(root);
   const existing = readPid(pidFile);
-  if (existing && pidAlive(existing)) {
-    warn(`Proxy already running locally (pid ${existing}).`);
-    return;
+  if (existing && io.pidAlive(existing)) {
+    if (isProxyCommandLine(io.processCommandLine(existing))) {
+      warn(`Proxy already running locally (pid ${existing}).`);
+      return;
+    }
+    // PID reuse: the recorded pid now belongs to some unrelated process.
+    warn(`Stale pid file points at unrelated pid ${existing}; starting a fresh proxy.`);
   }
   mkdirSync(logDir, { recursive: true });
 
@@ -489,11 +620,9 @@ function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): void {
   const host = bind ?? "127.0.0.1";
 
   // Load .env values into the child environment (interpolated by config load).
+  // Uses the same dotenv-compatible parser as the rest of the CLI.
   const childEnv: Record<string, string> = { ...(process.env as Record<string, string>) };
-  for (const line of existsSync(envPath) ? readFileSync(envPath, "utf8").split(/\r?\n/) : []) {
-    const m = line.match(/^([A-Za-z_][A-Za-z0-9_]*)=(.*)$/);
-    if (m?.[1] && m[2] !== undefined) childEnv[m[1]] = m[2];
-  }
+  Object.assign(childEnv, readEnvFile(envPath));
   childEnv.HOST = host;
   childEnv.PORT = port;
   childEnv.CONFIG_PATH = join(root, "config.local.jsonc");
@@ -513,6 +642,21 @@ function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): void {
   if (!pid) die("Failed to start local proxy process.");
   writeFileSync(pidFile, `${pid}\n`, "utf8");
 
+  const ready = await waitForLocalReady(pid, host, port, io);
+  if (!ready) {
+    // Don't report success for a process that died or never opened the port;
+    // clean up the failed child + pid file so a retry starts cleanly.
+    try {
+      io.kill(pid);
+    } catch {
+      // Already exited / not signalable — nothing left to clean up.
+    }
+    rmSync(pidFile, { force: true });
+    die(
+      `Local proxy failed to start (pid ${pid} did not become ready on ${host}:${port}). See ${log}.`,
+    );
+  }
+
   ok(`Proxy running locally (pid ${pid}, bound to ${host}:${port}).`);
   info(`  Registry (local): http://127.0.0.1:${port}/`);
   if (bind) info(`  Registry (LAN):   http://${bind}:${port}/`);
@@ -526,27 +670,38 @@ function localDown(root: string, io: CliEnv = realCliEnv): void {
     warn("No local proxy pid file found; nothing to stop.");
     return;
   }
-  if (pidAlive(pid)) {
-    try {
-      io.kill(pid);
-      ok(`Stopped local proxy (pid ${pid}).`);
-      rmSync(pidFile, { force: true });
-    } catch (e) {
-      // Kill failed (e.g. EPERM): the process may still be running. Keep the
-      // pid file so it stays trackable rather than orphaning it.
-      warn(`Could not signal pid ${pid}: ${e instanceof Error ? e.message : String(e)}`);
-    }
-  } else {
+  if (!io.pidAlive(pid)) {
     warn(`Local proxy pid ${pid} not running; clearing stale pid file.`);
     rmSync(pidFile, { force: true });
+    return;
+  }
+  if (!isProxyCommandLine(io.processCommandLine(pid))) {
+    // Never signal a PID that has been reused by an unrelated process.
+    warn(`Local proxy pid ${pid} belongs to a different process; clearing stale pid file.`);
+    rmSync(pidFile, { force: true });
+    return;
+  }
+  try {
+    io.kill(pid);
+  } catch (e) {
+    // Kill failed (e.g. EPERM): the process may still be running. Keep the
+    // pid file so it stays trackable rather than orphaning it.
+    warn(`Could not signal pid ${pid}: ${e instanceof Error ? e.message : String(e)}`);
+    return;
+  }
+  if (waitForExit(pid, io)) {
+    ok(`Stopped local proxy (pid ${pid}).`);
+    rmSync(pidFile, { force: true });
+  } else {
+    warn(`Local proxy pid ${pid} did not exit after signal; keeping pid file.`);
   }
 }
 
-function localStatus(root: string, envPath: string): void {
+function localStatus(root: string, envPath: string, io: CliEnv = realCliEnv): void {
   const { pid: pidFile, log } = localPaths(root);
   const pid = readPid(pidFile);
   const port = portValue(envPath);
-  if (pid && pidAlive(pid)) {
+  if (pid && io.pidAlive(pid) && isProxyCommandLine(io.processCommandLine(pid))) {
     ok(`Local proxy running (pid ${pid}).`);
     info(`  Registry (local): http://127.0.0.1:${port}/`);
     info(`  Logs:             ${log}`);
@@ -567,26 +722,36 @@ export function cmdSetup(
   checkBun(io);
   if (mode === "docker") checkDocker(true, io);
 
-  info(`${bold("[2/4]")} Bootstrapping config…`);
+  // Validate inputs BEFORE any mutation: an invalid --base-url / CLAUDE_BASE_URL
+  // or missing ANTHROPIC_MODEL must not rotate the token or write .env/config.
   const paths = bootstrapPaths(root);
+  const envSource = existsSync(paths.env) ? paths.env : paths.envExample;
+  if (!existsSync(envSource)) {
+    die(`.env.example not found at ${paths.envExample}`);
+  }
+  const models = claudeModels(envSource);
+  const resolvedBaseUrl = resolveClaudeBaseUrl(baseUrl, envSource);
+
+  info(`${bold("[2/4]")} Bootstrapping config…`);
   const { createdEnv } = ensureConfigFiles(paths);
   const token = ensureAuthToken(paths, rotate);
   resolveBindIp(paths.env, io);
 
   info(`${bold("[3/4]")} Installing + configuring Claude Code…`);
-  ensureClaudeCode(io);
-  const models = claudeModels(paths.env);
-  writeClaudeSettings(
-    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token),
-    io.claudeSettingsFile,
-  );
+  if (!ensureClaudeCode(io)) {
+    die("Claude Code is not installed and could not be installed automatically.");
+  }
+  writeClaudeSettings(claudeSettingsInput(models, resolvedBaseUrl, token), io.claudeSettingsFile);
 
   if (mode === "docker") {
     info(`${bold("[4/4]")} Building Docker image…`);
     compose(root, ["build"], io);
   } else {
     info(`${bold("[4/4]")} Local mode — no image build needed.`);
-    if (io.commandExists("bun")) io.runInherit("bun", ["install"], root);
+    if (io.commandExists("bun")) {
+      const code = io.runInherit("bun", ["install"], root);
+      if (code !== 0) die(`bun install failed with exit code ${code}.`);
+    }
   }
 
   ok("Setup complete.");
@@ -603,11 +768,14 @@ export function cmdSetup(
   info(`Next: ${bold(`bun run cli up --${mode}`)}`);
 }
 
-export function cmdUp(root: string, mode: Mode, io: CliEnv = realCliEnv): void {
+export async function cmdUp(root: string, mode: Mode, io: CliEnv = realCliEnv): Promise<void> {
   const paths = bootstrapPaths(root);
   ensureConfigFiles(paths);
+  // Replace a missing/placeholder PROXY_INBOUND_KEY before starting, so the
+  // shipped placeholder can never be accepted as a live credential.
+  ensureAuthToken(paths, false);
   if (mode === "local") {
-    localUp(root, paths.env, io);
+    await localUp(root, paths.env, io);
     return;
   }
   checkDocker(true, io);
@@ -634,7 +802,7 @@ export function cmdDown(root: string, mode: Mode, io: CliEnv = realCliEnv): void
 export function cmdStatus(root: string, mode: Mode, io: CliEnv = realCliEnv): void {
   const envPath = join(root, ".env");
   if (mode === "local") {
-    localStatus(root, envPath);
+    localStatus(root, envPath, io);
     return;
   }
   checkDocker(true, io);
@@ -649,9 +817,18 @@ export function tailLogCommand(
   log: string,
   p: NodeJS.Platform = process.platform,
 ): [string, string[]] {
-  return p === "win32"
-    ? ["powershell", ["-Command", `Get-Content -Wait -Tail 50 "${log}"`]]
-    : ["tail", ["-f", log]];
+  if (p === "win32") {
+    // Single-quote the path for PowerShell (only `'` needs doubling inside a
+    // single-quoted literal) and use -LiteralPath so wildcard characters in the
+    // path are not expanded. No interpolation into a double-quoted/executable
+    // context, so a hostile path cannot inject PowerShell commands.
+    const literal = log.replace(/'/g, "''");
+    return [
+      "powershell",
+      ["-NoProfile", "-Command", `Get-Content -Wait -Tail 50 -LiteralPath '${literal}'`],
+    ];
+  }
+  return ["tail", ["-f", log]];
 }
 
 export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void {
@@ -662,24 +839,33 @@ export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void
       return;
     }
     const [cmd, args] = tailLogCommand(log);
-    io.runInherit(cmd, args);
+    const code = io.runInherit(cmd, args);
+    // 130 = SIGINT (user pressed Ctrl-C on the follow) — a normal way to stop.
+    if (code !== 0 && code !== 130) die(`log tail failed with exit code ${code}.`);
     return;
   }
   checkDocker(true, io);
-  compose(root, ["logs", "-f", "proxy"], io);
+  compose(root, ["logs", "-f", "proxy"], io, true);
 }
 
 export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv, baseUrl?: string): void {
   const paths = bootstrapPaths(root);
   ensureConfigFiles(paths);
   const token = getEnvValue(paths.env, "PROXY_INBOUND_KEY");
-  if (!token || token.trim() === "") {
+  if (token === undefined || token.trim() === "") {
     die("PROXY_INBOUND_KEY not set in .env. Run setup first (it generates one).");
   }
-  ensureClaudeCode(io);
+  if (isPlaceholderInboundKey(token)) {
+    die(
+      "PROXY_INBOUND_KEY is still the shipped placeholder in .env. Run setup (or up) to generate a real token.",
+    );
+  }
+  if (!ensureClaudeCode(io)) {
+    die("Claude Code is not installed and could not be installed automatically.");
+  }
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token),
+    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token.trim()),
     io.claudeSettingsFile,
   );
 }
@@ -1043,7 +1229,7 @@ export async function main(
       break;
     case "up":
     case "start":
-      cmdUp(root, mode, io);
+      await cmdUp(root, mode, io);
       break;
     case "down":
     case "stop":
@@ -1051,7 +1237,7 @@ export async function main(
       break;
     case "restart":
       cmdDown(root, mode, io);
-      cmdUp(root, mode, io);
+      await cmdUp(root, mode, io);
       break;
     case "status":
       cmdStatus(root, mode, io);

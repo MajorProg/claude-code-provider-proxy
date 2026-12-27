@@ -215,6 +215,11 @@ describe("util: process wrappers", () => {
     expect(runInherit(BOGUS_BIN, [])).toBe(1); // res.error set => 1
   });
 
+  test("runInherit maps a signal-terminated child to 130 (SIGINT convention)", () => {
+    if (isWindows()) return;
+    expect(runInherit("sh", ["-c", "kill -TERM $$"])).toBe(130);
+  });
+
   test("runCapture trims stdout, returns null on non-zero, null on spawn failure", () => {
     if (isWindows()) return;
     expect(runCapture("sh", ["-c", "printf '  hi  '"])).toBe("hi");
@@ -558,10 +563,17 @@ function makeIo(over: Partial<CliEnv> = {}): StubIo {
     // command tests behave exactly as before); the bind-ip suite overrides it
     // with a synthetic host — including a VPN-only one with no LAN address.
     networkInterfaces: realCliEnv.networkInterfaces,
-    // Ping-watcher seams: default to a no-op watch so the other command tests
-    // never enter the loop. The ping suite overrides these.
-    pollStatus: () => Promise.resolve(undefined),
+    // Ping-watcher / readiness seams: default to a healthy status answer so the
+    // other command tests never enter the watch loop or fail readiness. The ping
+    // suite overrides these with its scripted sequence.
+    pollStatus: () => Promise.resolve({ servingAccount: null }),
     sleep: () => Promise.resolve(),
+    // Local pid lifecycle seams: the current test process and the stubbed
+    // spawned pid (4242) are alive until signalled; the command line matches
+    // the proxy server shape.
+    pidAlive: (pid) => (pid === process.pid || pid === 4242) && !killed.includes(pid),
+    processCommandLine: () => "bun run src/server.ts",
+    sleepSync: () => {},
     captures,
     inherits,
     spawns,
@@ -814,6 +826,60 @@ describe("claude: writeClaudeSettings", () => {
     writeClaudeSettings(CLAUDE_INPUT, file);
     expect(statSync(file).mode & 0o777).toBe(0o600);
   });
+
+  test("recovers from non-object JSON (null/array/string) with a backup kept", () => {
+    for (const [i, raw] of ["null", "[]", '"hello"', "42"].entries()) {
+      const file = join(dir, `settings-nonobject-${i}.json`);
+      writeFileSync(file, raw);
+      const { stdout, result } = captureOutput(() => writeClaudeSettings(CLAUDE_INPUT, file));
+      expect(result.backup).not.toBeNull();
+      expect(stdout).toContain("not a JSON object; starting fresh (backup kept).");
+      const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+        env: Record<string, unknown>;
+      };
+      expect(parsed.env.ANTHROPIC_BASE_URL).toBe(CLAUDE_INPUT.baseUrl);
+    }
+  });
+
+  test("recovers from a non-object env block, preserving other top-level keys", () => {
+    const file = join(dir, "settings-badenv.json");
+    writeFileSync(file, JSON.stringify({ theme: "dark", env: ["not", "an", "object"] }));
+    const { stdout, result } = captureOutput(() => writeClaudeSettings(CLAUDE_INPUT, file));
+    expect(result.backup).not.toBeNull();
+    expect(stdout).toContain("env is not a JSON object; starting fresh (backup kept).");
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as {
+      theme: string;
+      env: Record<string, unknown>;
+    };
+    expect(parsed.theme).toBe("dark");
+    expect(parsed.env.ANTHROPIC_BASE_URL).toBe(CLAUDE_INPUT.baseUrl);
+    expect(parsed.env.ANTHROPIC_AUTH_TOKEN).toBe(CLAUDE_INPUT.authToken);
+  });
+
+  test("clears stale optional managed vars from an existing settings file", () => {
+    const file = join(dir, "settings-stale.json");
+    writeFileSync(
+      file,
+      JSON.stringify({
+        env: {
+          KEEP_ME: "yes",
+          ANTHROPIC_SMALL_FAST_MODEL: "old-fast",
+          CLAUDE_CODE_MAX_CONTEXT_TOKENS: "99",
+          ANTHROPIC_CUSTOM_MODEL_OPTION: "old-custom",
+          ANTHROPIC_CUSTOM_MODEL_OPTION_NAME: "Old name",
+          ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION: "Old desc",
+        },
+      }),
+    );
+    captureOutput(() => writeClaudeSettings(CLAUDE_INPUT, file));
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as { env: Record<string, unknown> };
+    expect(parsed.env.KEEP_ME).toBe("yes");
+    expect("ANTHROPIC_SMALL_FAST_MODEL" in parsed.env).toBe(false);
+    expect("CLAUDE_CODE_MAX_CONTEXT_TOKENS" in parsed.env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION" in parsed.env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME" in parsed.env).toBe(false);
+    expect("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION" in parsed.env).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -861,9 +927,9 @@ describe("index: command bodies (injected boundary)", () => {
     seedProject(dir);
   });
 
-  test("cmdUp --local spawns the server, writes the pid, and prints both URLs", () => {
+  test("cmdUp --local spawns the server, writes the pid, and prints both URLs", async () => {
     const io = makeIo();
-    const { stdout } = captureOutput(() => cmdUp(dir, "local", io));
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
 
     expect(io.spawns).toHaveLength(1);
     const spawn = io.spawns[0];
@@ -872,17 +938,22 @@ describe("index: command bodies (injected boundary)", () => {
     expect(spawn?.opts.env.HOST).toBe("10.0.0.5");
     expect(spawn?.opts.env.PORT).toBe("8787");
     expect(spawn?.opts.env.CONFIG_PATH).toBe(join(dir, "config.local.jsonc"));
+    // `up` replaced the shipped placeholder with a generated token before spawn.
+    expect(spawn?.opts.env.PROXY_INBOUND_KEY?.startsWith("ccpp_")).toBe(true);
+    expect(getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY")).toBe(
+      spawn?.opts.env.PROXY_INBOUND_KEY,
+    );
     expect(readFileSync(join(dir, "logs", "proxy.pid"), "utf8")).toBe("4242\n");
     expect(stdout).toContain("Proxy running locally (pid 4242, bound to 10.0.0.5:8787).");
     expect(stdout).toContain("Registry (local): http://127.0.0.1:8787/");
     expect(stdout).toContain("Registry (LAN):   http://10.0.0.5:8787/");
   });
 
-  test("cmdUp --local refuses to double-start when a live pid is recorded", () => {
+  test("cmdUp --local refuses to double-start when a live pid is recorded", async () => {
     mkdirSync(join(dir, "logs"), { recursive: true });
     writeFileSync(join(dir, "logs", "proxy.pid"), `${process.pid}\n`);
     const io = makeIo();
-    const { stdout } = captureOutput(() => cmdUp(dir, "local", io));
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
     expect(stdout).toContain(`Proxy already running locally (pid ${process.pid}).`);
     expect(io.spawns).toHaveLength(0);
   });
@@ -922,23 +993,23 @@ describe("index: command bodies (injected boundary)", () => {
     expect(existsSync(pidFile)).toBe(false);
   });
 
-  test("cmdUp --docker composes up and prints the LAN + local URLs", () => {
+  test("cmdUp --docker composes up and prints the LAN + local URLs", async () => {
     const io = dockerIo();
-    const { stdout } = captureOutput(() => cmdUp(dir, "docker", io));
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "docker", io));
     expect(stdout).toContain(
       "Running in Docker (bound to 10.0.0.5 + 127.0.0.1 only — not 0.0.0.0).",
     );
     expect(stdout).toContain("Registry (LAN):   http://10.0.0.5:8787/");
   });
 
-  test("cmdUp --docker falls back to legacy docker-compose when the plugin is absent", () => {
+  test("cmdUp --docker falls back to legacy docker-compose when the plugin is absent", async () => {
     // `docker info` succeeds (daemon up) but `docker compose version` fails, so
     // compose() must fall through to the docker-compose binary.
     const io = makeIo({
       commandExists: (c) => c === "docker" || c === "docker-compose",
       runCapture: (_cmd, args) => (args[0] === "compose" ? null : "Server: Docker Engine"),
     });
-    const { stdout } = captureOutput(() => cmdUp(dir, "docker", io));
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "docker", io));
     expect(stdout).toContain("Running in Docker");
     expect(io.inherits.some((r) => r.cmd === "docker-compose" && r.args[0] === "up")).toBe(true);
   });
@@ -973,10 +1044,19 @@ describe("index: command bodies (injected boundary)", () => {
   test("tailLogCommand picks powershell on Windows and tail elsewhere", () => {
     expect(tailLogCommand("C:\\x\\proxy.log", "win32")).toEqual([
       "powershell",
-      ["-Command", 'Get-Content -Wait -Tail 50 "C:\\x\\proxy.log"'],
+      ["-NoProfile", "-Command", "Get-Content -Wait -Tail 50 -LiteralPath 'C:\\x\\proxy.log'"],
     ]);
     expect(tailLogCommand("/tmp/proxy.log", "darwin")).toEqual(["tail", ["-f", "/tmp/proxy.log"]]);
     expect(tailLogCommand("/tmp/proxy.log", "linux")).toEqual(["tail", ["-f", "/tmp/proxy.log"]]);
+  });
+
+  test("tailLogCommand escapes single quotes so a path cannot inject PowerShell", () => {
+    const [, args] = tailLogCommand("C:\\weird'$(rm -rf)\\proxy.log", "win32");
+    // The script is a single-quoted literal with every `'` doubled; `$` and `(`
+    // are inert inside single quotes.
+    expect(args[2]).toBe(
+      "Get-Content -Wait -Tail 50 -LiteralPath 'C:\\weird''$(rm -rf)\\proxy.log'",
+    );
   });
 
   test("currentPlatform maps all three host buckets", () => {
@@ -1517,6 +1597,13 @@ describe("index: additional command branches", () => {
     // rejected by process.kill (a stub returning undefined would not throw).
     expect(() => realCliEnv.kill(2 ** 40)).toThrow();
   });
+
+  test("realCliEnv local lifecycle probes delegate to the OS", () => {
+    expect(realCliEnv.pidAlive(process.pid)).toBe(true);
+    expect(realCliEnv.sleepSync(1)).toBeUndefined();
+    const cmd = realCliEnv.processCommandLine(process.pid);
+    expect(cmd === null || typeof cmd === "string").toBe(true);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -1872,5 +1959,356 @@ describe("index: resolveSoundPlayer default probe", () => {
     } else {
       expect(resolved).toEqual({ cmd: firstAvailable[0], baseArgs: firstAvailable[1] });
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// index: hard-fail BIND_IP, validation-before-mutation, exit propagation,
+// placeholder auth key, and local PID lifecycle identity/wait/readiness checks
+// ---------------------------------------------------------------------------
+
+describe("index: CLI hardening (validation, propagation, lifecycle)", () => {
+  const savedBindIp = process.env.BIND_IP;
+  afterEach(() => {
+    if (savedBindIp === undefined) Reflect.deleteProperty(process.env, "BIND_IP");
+    else process.env.BIND_IP = savedBindIp;
+  });
+  beforeEach(() => {
+    seedProject(dir);
+  });
+
+  const v4 = (address: string, internal = false): NetworkInterfaceInfoIPv4 => ({
+    address,
+    netmask: "255.255.255.0",
+    family: "IPv4",
+    mac: "00:00:00:00:00:00",
+    internal,
+    cidr: `${address}/24`,
+  });
+  const VPN_ONLY: NetworkInterfaceMap = {
+    lo0: [v4("127.0.0.1", true)],
+    utun3: [v4("10.8.0.2")],
+  };
+
+  test("resolveBindIp refuses 0.0.0.0 and public addresses instead of exporting them", () => {
+    const envPath = join(dir, ".env");
+    for (const bad of ["0.0.0.0", "8.8.8.8", "172.15.0.1", "garbage"]) {
+      writeFileSync(envPath, `BIND_IP=${bad}\n`);
+      Reflect.deleteProperty(process.env, "BIND_IP");
+      const { code, stderr } = runTrappingExit(() => resolveBindIp(envPath, makeIo()));
+      expect(code).toBe(1);
+      expect(stderr).toContain(`Refusing unsafe BIND_IP=${bad}`);
+      expect(process.env.BIND_IP).toBeUndefined();
+    }
+  });
+
+  test("resolveBindIp refuses a private address on a VPN/virtual interface", () => {
+    const envPath = join(dir, ".env");
+    writeFileSync(envPath, "BIND_IP=10.8.0.2\n");
+    Reflect.deleteProperty(process.env, "BIND_IP");
+    const io = makeIo({ networkInterfaces: () => VPN_ONLY });
+    const { code, stderr } = runTrappingExit(() => resolveBindIp(envPath, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Refusing unsafe BIND_IP=10.8.0.2");
+    expect(stderr).toContain("VPN/virtual interface");
+    expect(process.env.BIND_IP).toBeUndefined();
+  });
+
+  test("cmdConfigClaude rejects the shipped placeholder inbound key", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=change-me-to-a-strong-random-string",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "claude-settings.json");
+    const io = makeIo({ commandExists: () => true, claudeSettingsFile: settings });
+    const { code, stderr } = runTrappingExit(() => cmdConfigClaude(dir, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("still the shipped placeholder");
+    expect(existsSync(settings)).toBe(false);
+  });
+
+  test("cmdUp generates a token when .env holds the placeholder (docker path)", async () => {
+    const io = dockerIo();
+    await captureOutputAsync(() => cmdUp(dir, "docker", io));
+    const token = getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY");
+    expect(token?.startsWith("ccpp_")).toBe(true);
+    expect(token).not.toBe("change-me-to-a-strong-random-string");
+  });
+
+  test("cmdSetup validates --base-url BEFORE rotate/mutation", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_original",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "s.json");
+    const io = makeIo({ commandExists: (c) => c === "claude", claudeSettingsFile: settings });
+    const { code, stderr } = runTrappingExit(() =>
+      cmdSetup(dir, "local", true, io, "not a valid url"),
+    );
+    expect(code).toBe(1);
+    expect(stderr).toContain("Invalid --base-url");
+    expect(getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY")).toBe("ccpp_original");
+    expect(existsSync(settings)).toBe(false);
+  });
+
+  test("cmdSetup validates CLAUDE_BASE_URL from .env BEFORE rotate", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_original",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "CLAUDE_BASE_URL=ftp://bad.example",
+        "BIND_IP=10.0.0.5",
+        "",
+      ].join("\n"),
+    );
+    const io = makeIo({
+      commandExists: (c) => c === "claude",
+      claudeSettingsFile: join(dir, "s.json"),
+    });
+    const { code, stderr } = runTrappingExit(() => cmdSetup(dir, "local", true, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Invalid CLAUDE_BASE_URL in .env");
+    expect(getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY")).toBe("ccpp_original");
+  });
+
+  test("cmdSetup validates ANTHROPIC_MODEL BEFORE rotate", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      ["PROXY_INBOUND_KEY=ccpp_original", "BIND_IP=10.0.0.5", ""].join("\n"),
+    );
+    const io = makeIo({
+      commandExists: (c) => c === "claude",
+      claudeSettingsFile: join(dir, "s.json"),
+    });
+    const { code, stderr } = runTrappingExit(() => cmdSetup(dir, "local", true, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("ANTHROPIC_MODEL missing in .env");
+    expect(getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY")).toBe("ccpp_original");
+  });
+
+  test("cmdSetup dies clearly when neither .env nor .env.example exists", () => {
+    rmSync(join(dir, ".env.example"));
+    const io = makeIo({ commandExists: (c) => c === "claude" });
+    const { code, stderr } = runTrappingExit(() => cmdSetup(dir, "local", false, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain(".env.example not found at");
+  });
+
+  test("cmdSetup fails with a clear error when Claude Code cannot be installed", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_existing",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "s.json");
+    const io = makeIo({ commandExists: () => false, claudeSettingsFile: settings });
+    const { code, stderr } = runTrappingExit(() => cmdSetup(dir, "local", false, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Claude Code is not installed and could not be installed");
+    expect(existsSync(settings)).toBe(false);
+  });
+
+  test("cmdConfigClaude fails with a clear error when Claude Code cannot be installed", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_existing",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "",
+      ].join("\n"),
+    );
+    const settings = join(dir, "s.json");
+    const io = makeIo({ commandExists: () => false, claudeSettingsFile: settings });
+    const { code, stderr } = runTrappingExit(() => cmdConfigClaude(dir, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Claude Code is not installed and could not be installed");
+    expect(existsSync(settings)).toBe(false);
+  });
+
+  test("cmdSetup fails when `bun install` exits non-zero", () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_existing",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "",
+      ].join("\n"),
+    );
+    const io = makeIo({
+      commandExists: (c) => c === "claude" || c === "bun",
+      runInherit: () => 5,
+      claudeSettingsFile: join(dir, "s.json"),
+    });
+    const { code, stderr } = runTrappingExit(() => cmdSetup(dir, "local", false, io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("bun install failed with exit code 5.");
+  });
+
+  test("cmdUp --docker propagates a docker compose failure as a non-zero exit", async () => {
+    const io = dockerIo({ runInherit: () => 7 });
+    const { code, stderr } = await runTrappingExitAsync(() => cmdUp(dir, "docker", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("docker compose up -d --build failed with exit code 7.");
+  });
+
+  test("cmdDown --docker propagates a docker compose failure", () => {
+    const io = dockerIo({ runInherit: () => 3 });
+    const { code, stderr } = runTrappingExit(() => cmdDown(dir, "docker", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("docker compose down --remove-orphans failed with exit code 3.");
+  });
+
+  test("cmdLogs --local propagates a failing tail and tolerates Ctrl-C (130)", () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    writeFileSync(join(dir, "logs", "proxy.local.log"), "boot\n");
+    const fail = runTrappingExit(() => cmdLogs(dir, "local", makeIo({ runInherit: () => 2 })));
+    expect(fail.code).toBe(1);
+    expect(fail.stderr).toContain("log tail failed with exit code 2.");
+    const interrupt = runTrappingExit(() =>
+      cmdLogs(dir, "local", makeIo({ runInherit: () => 130 })),
+    );
+    expect(interrupt.code).toBeUndefined();
+  });
+
+  test("cmdLogs --docker tolerates compose logs Ctrl-C (130)", () => {
+    const io = dockerIo({ runInherit: () => 130 });
+    const { code } = runTrappingExit(() => cmdLogs(dir, "docker", io));
+    expect(code).toBeUndefined();
+  });
+
+  test("localUp treats a recycled PID belonging to another process as stale and spawns", async () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const pidFile = join(dir, "logs", "proxy.pid");
+    writeFileSync(pidFile, `${process.pid}\n`);
+    const io = makeIo({ processCommandLine: () => "node unrelated.js" });
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(stdout).toContain(`Stale pid file points at unrelated pid ${process.pid}`);
+    expect(io.spawns).toHaveLength(1);
+    expect(readFileSync(pidFile, "utf8")).toBe("4242\n");
+  });
+
+  test("localStatus reports not running when the pid belongs to another process", () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    writeFileSync(join(dir, "logs", "proxy.pid"), `${process.pid}\n`);
+    const io = makeIo({ processCommandLine: () => "node unrelated.js" });
+    const { stdout } = captureOutput(() => cmdStatus(dir, "local", io));
+    expect(stdout).toContain("Local proxy not running.");
+  });
+
+  test("localDown never kills a recycled PID belonging to another process", () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const pidFile = join(dir, "logs", "proxy.pid");
+    writeFileSync(pidFile, `${process.pid}\n`);
+    const io = makeIo({ processCommandLine: () => "node unrelated.js" });
+    const { stdout } = captureOutput(() => cmdDown(dir, "local", io));
+    expect(stdout).toContain(`belongs to a different process; clearing stale pid file.`);
+    expect(io.killed).toEqual([]);
+    expect(existsSync(pidFile)).toBe(false);
+  });
+
+  test("localDown waits for the process to exit before reporting stopped", () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const pidFile = join(dir, "logs", "proxy.pid");
+    writeFileSync(pidFile, `${process.pid}\n`);
+    let checks = 0;
+    let sleeps = 0;
+    const io = makeIo({
+      pidAlive: (pid) => {
+        if (pid !== process.pid) return false;
+        checks++;
+        return checks < 3; // alive for the pre-check + first wait poll
+      },
+      sleepSync: () => {
+        sleeps++;
+      },
+    });
+    const { stdout } = captureOutput(() => cmdDown(dir, "local", io));
+    expect(io.killed).toEqual([process.pid]);
+    expect(sleeps).toBe(1);
+    expect(stdout).toContain(`Stopped local proxy (pid ${process.pid}).`);
+    expect(existsSync(pidFile)).toBe(false);
+  });
+
+  test("localDown keeps the pid file and warns when the process does not exit in time", () => {
+    mkdirSync(join(dir, "logs"), { recursive: true });
+    const pidFile = join(dir, "logs", "proxy.pid");
+    writeFileSync(pidFile, `${process.pid}\n`);
+    let sleeps = 0;
+    const io = makeIo({
+      pidAlive: () => true,
+      sleepSync: () => {
+        sleeps++;
+      },
+    });
+    const { stdout } = captureOutput(() => cmdDown(dir, "local", io));
+    expect(stdout).toContain("did not exit after signal; keeping pid file.");
+    expect(existsSync(pidFile)).toBe(true);
+    expect(sleeps).toBe(99); // EXIT_POLL_ATTEMPTS - 1
+  });
+
+  test("localUp dies when spawnDetached returns no pid", async () => {
+    const io = makeIo({ spawnDetached: () => undefined });
+    const { code, stderr } = await runTrappingExitAsync(() => cmdUp(dir, "local", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Failed to start local proxy process.");
+    expect(existsSync(join(dir, "logs", "proxy.pid"))).toBe(false);
+  });
+
+  test("localUp dies and cleans up when the spawned server exits before readiness", async () => {
+    const pidFile = join(dir, "logs", "proxy.pid");
+    // 4242 (the stub spawn pid) is not alive; only the test process is.
+    const io = makeIo({ pidAlive: (pid) => pid === process.pid });
+    const { code, stderr } = await runTrappingExitAsync(() => cmdUp(dir, "local", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("Local proxy failed to start (pid 4242 did not become ready");
+    expect(io.killed).toEqual([4242]);
+    expect(existsSync(pidFile)).toBe(false);
+  });
+
+  test("localUp tolerates an early poll failure and succeeds once ready", async () => {
+    let polls = 0;
+    const io = makeIo({
+      pollStatus: () => {
+        polls++;
+        if (polls === 1) return Promise.reject(new Error("ECONNREFUSED"));
+        return Promise.resolve({ servingAccount: null });
+      },
+    });
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(polls).toBe(2);
+    expect(stdout).toContain("Proxy running locally (pid 4242");
+  });
+
+  test("localUp dies when the spawned server never becomes ready (kill failure tolerated)", async () => {
+    let polls = 0;
+    const io = makeIo({
+      pidAlive: (pid) => pid === process.pid || pid === 4242,
+      pollStatus: () => {
+        polls++;
+        return Promise.resolve(undefined);
+      },
+      kill: () => {
+        throw new Error("ESRCH");
+      },
+    });
+    const { code, stderr } = await runTrappingExitAsync(() => cmdUp(dir, "local", io));
+    expect(code).toBe(1);
+    expect(stderr).toContain("did not become ready");
+    expect(polls).toBe(50);
   });
 });
