@@ -55,12 +55,12 @@ function makeConfig(): ProxyConfig {
 
 /** Minimal Runtime stub: empty catalog, disabled log store. */
 function makeRuntime(config: ProxyConfig): Runtime {
-  const emptyCatalog = { models: [] as never[] };
+  const emptyCatalog = { models: [] as never[], sources: [] as never[] };
   const runtime = {
     config,
     tokenProvider: async () => "unused-in-these-tests",
     catalogManager: { current: () => emptyCatalog, stop: () => {} },
-    logStore: { isEnabled: () => false },
+    logStore: { isEnabled: () => false, captureActive: () => false },
   };
   // Structural stub — only the members touched by the routes under test exist.
   return runtime as unknown as Runtime;
@@ -71,7 +71,7 @@ function handler() {
   const runtime = makeRuntime(config);
   return createFetchHandler(
     () => runtime,
-    async () => {},
+    async () => undefined,
   );
 }
 
@@ -84,6 +84,7 @@ function req(method: string, path: string, withKey: boolean): Request {
 const MANAGEMENT_GET = [
   "/api/config",
   "/api/config/status",
+  "/api/providers/status",
   "/api/config/auth",
   "/api/logs/system",
   "/api/logs/sessions",
@@ -128,7 +129,12 @@ describe("management surface requires the inbound key", () => {
 
   test("management GETs are reachable (not 401) with a valid key", async () => {
     const h = handler();
-    for (const path of ["/api/config", "/api/config/status", "/api/config/auth"]) {
+    for (const path of [
+      "/api/config",
+      "/api/config/status",
+      "/api/providers/status",
+      "/api/config/auth",
+    ]) {
       const res = await h(req("GET", path, true));
       expect(res.status).not.toBe(401);
     }

@@ -12,9 +12,11 @@ import { credentialState } from "../auth/bedrock-mode.ts";
  *   - Mantle models:               GET {mantle}/v1/models
  */
 import {
+  type CredentialPoolEntry,
   type ProfilePreference,
   type ProxyConfig,
   type RegionKey,
+  assertSafeExternalOrigin,
   awsRegionForKey,
   hostForRegion,
 } from "../config.ts";
@@ -24,6 +26,59 @@ import { type Backend, isAnthropic } from "./canonical-id.ts";
 
 /** Timeout for a single discovery HTTP request (bounds startup/refresh hangs). */
 const DISCOVERY_TIMEOUT_MS = 15_000;
+
+/**
+ * PC9: ± jitter applied to each refresh period so multiple proxy instances (and
+ * successive refreshes) don't stampede every discovery source in a synchronized
+ * burst. A period of `base` becomes a uniform random in `[base·(1-r), base·(1+r)]`.
+ */
+const REFRESH_JITTER_RATIO = 0.15;
+
+/**
+ * PC9: per-source failure cooldown. A source that errors during discovery is
+ * skipped for a growing cooldown (base·2^consecutiveFailures, capped) before it
+ * is re-attempted, so a flapping/broken source is not re-hit at full cost every
+ * refresh cycle. Cleared on the first success.
+ */
+const SOURCE_COOLDOWN_BASE_MS = 60_000; // 1 min after the first failure
+const SOURCE_COOLDOWN_CAP_MS = 30 * 60_000; // capped at 30 min
+
+/** Compute a jittered interval in ms (PC9). Exported for deterministic testing. */
+export function jitteredInterval(baseMs: number, rand: () => number = Math.random): number {
+  const spread = baseMs * REFRESH_JITTER_RATIO;
+  return baseMs - spread + rand() * (2 * spread);
+}
+
+/**
+ * Tracks consecutive discovery failures per source and derives a cooldown
+ * window (PC9). `shouldSkip(source, now)` returns true while a failed source is
+ * still cooling down; `recordSuccess`/`recordFailure` update the state.
+ */
+export class SourceBackoff {
+  private readonly failures = new Map<string, { count: number; nextAttemptMs: number }>();
+
+  shouldSkip(source: string, nowMs: number = Date.now()): boolean {
+    const s = this.failures.get(source);
+    return s !== undefined && nowMs < s.nextAttemptMs;
+  }
+
+  recordSuccess(source: string): void {
+    this.failures.delete(source);
+  }
+
+  recordFailure(source: string, nowMs: number = Date.now()): void {
+    const prev = this.failures.get(source);
+    const count = (prev?.count ?? 0) + 1;
+    const cooldown = Math.min(SOURCE_COOLDOWN_BASE_MS * 2 ** (count - 1), SOURCE_COOLDOWN_CAP_MS);
+    this.failures.set(source, { count, nextAttemptMs: nowMs + cooldown });
+  }
+
+  /** The cooldown window (ms) a source with `count` consecutive failures gets. */
+  static cooldownMs(count: number): number {
+    if (count <= 0) return 0;
+    return Math.min(SOURCE_COOLDOWN_BASE_MS * 2 ** (count - 1), SOURCE_COOLDOWN_CAP_MS);
+  }
+}
 
 /**
  * Outcome of one discovery source — either a Bedrock region
@@ -43,8 +98,12 @@ export interface DiscoveredModel {
   /** Provider id: "bedrock" or an external provider key (e.g. "deepseek"). */
   readonly provider: string;
   readonly awsRegion: string;
-  /** Region/profile family. "global" for single-endpoint external providers. */
-  readonly regionKey: RegionKey | "global";
+  /**
+   * Region/profile family. For Bedrock: "us" | "eu" | "global".
+   * For external providers: "global" (single-endpoint) or region code
+   * (multi-regional providers like Alibaba: "ap-southeast-1", "eu-central-1").
+   */
+  readonly regionKey: string;
   readonly backend: Backend;
   readonly nativeModelId: string;
   readonly isAnthropic: boolean;
@@ -122,6 +181,13 @@ export function createHttpDiscoveryClient(
     const res = await fetch(url, {
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      // A3: a CREDENTIALED discovery fetch never follows a provider-issued
+      // redirect. The control-plane host is operator-configured, but a 3xx
+      // Location is not — following it could aim the authoritative Bearer token
+      // at a link-local/RFC-1918/metadata host. "manual" surfaces the 3xx; the
+      // !res.ok branch below turns it into a per-source discovery error (never
+      // fatal to boot). Mirrors src/http/upstream.ts.
+      redirect: "manual",
     });
     if (!res.ok) {
       const body = await res.text().catch(() => "");
@@ -217,6 +283,67 @@ export function buildRegionCatalog(
   return out;
 }
 
+/** Pool entries usable for discovery: non-empty and non-placeholder. */
+function usablePool(pool: readonly CredentialPoolEntry[]): CredentialPoolEntry[] {
+  return pool.filter((e) => {
+    const state = credentialState(e.credential);
+    return state !== "empty" && state !== "placeholder";
+  });
+}
+
+type PoolDiscoveryResult =
+  | { ok: true; data: { id?: string }[]; keyLabel?: string }
+  | { ok: false; status: number; attempted: number };
+
+/**
+ * Fetch a /models discovery endpoint walking a credential pool in order: the
+ * first key the endpoint accepts wins. Only 401/403 (key rejected) advance to
+ * the next key — any other non-ok status is key-independent (bad path, 404,
+ * 5xx) and stops the walk. Network errors PROPAGATE to the caller's catch (a
+ * dead host is key-independent too). Bearer-only by /models convention.
+ */
+async function fetchModelsWithPool(
+  url: string,
+  pool: readonly CredentialPoolEntry[],
+  sourceId: string,
+): Promise<PoolDiscoveryResult> {
+  let lastStatus = 0;
+  let attempted = 0;
+  for (const entry of pool) {
+    attempted++;
+    const res = await fetch(url, {
+      headers: { authorization: `Bearer ${entry.credential}` },
+      signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      // A3: a credentialed /models fetch never follows a redirect (same policy
+      // as {@link createHttpDiscoveryClient}). A 3xx is neither 401 nor 403, so
+      // it stops the credential-pool walk and surfaces as a source error rather
+      // than being followed with the key attached.
+      redirect: "manual",
+    });
+    if (res.ok) {
+      const body = (await res.json()) as { data?: { id?: string }[] };
+      return { ok: true, data: body.data ?? [], ...(entry.label ? { keyLabel: entry.label } : {}) };
+    }
+    lastStatus = res.status;
+    if (res.status !== 401 && res.status !== 403) {
+      return { ok: false, status: res.status, attempted };
+    }
+    logger.warn("discovery key rejected, advancing credential pool", {
+      source: sourceId,
+      status: res.status,
+      keyLabel: entry.label,
+    });
+  }
+  return { ok: false, status: lastStatus, attempted };
+}
+
+/** SourceStatus detail for a failed pool discovery (keeps the classic wording). */
+function discoveryErrorDetail(result: { status: number; attempted: number }): string {
+  return `discovery returned HTTP ${result.status}${
+    result.attempted > 1 ? ` after ${result.attempted} pool key(s)` : ""
+  }`;
+}
+
 /**
  * Discover external (non-Bedrock) provider models at runtime by fetching each
  * provider's configured `modelsUrl` (an OpenAI-style `/models` endpoint). NO
@@ -224,12 +351,15 @@ export function buildRegionCatalog(
  * like Bedrock discovery. Each model becomes a single `global`-prefix entry
  * addressable as `<provider>.<backend>.global.<nativeModelId>`.
  *
- * A provider whose credential is unset/placeholder is skipped WITHOUT a
- * network call (`skipped` status) — that is the "configured but inactive"
+ * A provider whose credential pool is empty/placeholder-only is skipped WITHOUT
+ * a network call (`skipped` status) — that is the "configured but inactive"
  * state of `"${VAR:-}"` defaults. A provider whose discovery fails gets an
  * `error` status; neither ever fails the caller (best-effort).
  */
-export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
+export async function discoverExternalCatalog(
+  config: ProxyConfig,
+  backoff?: SourceBackoff,
+): Promise<{
   models: DiscoveredModel[];
   statuses: SourceStatus[];
 }> {
@@ -239,8 +369,130 @@ export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
   await Promise.all(
     entries.map(async ([providerKey, provider]) => {
       const backend: Backend = provider.type === "anthropic" ? "anthropic" : "openai";
-      const credState = credentialState(provider.credential);
-      if (credState === "empty" || credState === "placeholder") {
+
+      // Multi-region provider: discover from each configured region
+      if (provider.regions) {
+        await Promise.all(
+          Object.entries(provider.regions).map(async ([regionCode, region]) => {
+            const sourceId = `${providerKey}:${regionCode}`;
+
+            // Missing-info region (unset env ref) — skipped with its reason,
+            // never blocking sibling regions or the boot.
+            if (region.inactiveReason) {
+              logger.warn("region inactive, skipping discovery", {
+                provider: providerKey,
+                region: regionCode,
+                reason: region.inactiveReason,
+              });
+              statuses.push({
+                source: sourceId,
+                state: "skipped",
+                detail: region.inactiveReason,
+              });
+              return;
+            }
+
+            const pool = usablePool(region.credentials ?? provider.credentials);
+            if (pool.length === 0) {
+              logger.warn("region credential unset, skipping discovery", {
+                provider: providerKey,
+                region: regionCode,
+              });
+              statuses.push({
+                source: sourceId,
+                state: "skipped",
+                detail: "credential unset or placeholder for region",
+              });
+              return;
+            }
+
+            if (backoff?.shouldSkip(sourceId)) {
+              statuses.push({
+                source: sourceId,
+                state: "skipped",
+                detail: "cooling down after discovery failure (PC9 backoff)",
+              });
+              return;
+            }
+
+            try {
+              assertSafeExternalOrigin(region.modelsUrl);
+              const result = await fetchModelsWithPool(region.modelsUrl, pool, sourceId);
+
+              if (!result.ok) {
+                // Workspace hosts may 404 on /api/v1/models (Singapore does)
+                // Log but don't fail - other regions may work
+                logger.warn("region discovery returned non-ok", {
+                  provider: providerKey,
+                  region: regionCode,
+                  status: result.status,
+                });
+                backoff?.recordFailure(sourceId);
+                statuses.push({
+                  source: sourceId,
+                  state: "error",
+                  detail: discoveryErrorDetail(result),
+                });
+                return;
+              }
+
+              const data = result.data;
+              for (const m of data) {
+                if (!m.id) continue;
+                const nativeModelId = m.id.startsWith("models/")
+                  ? m.id.slice("models/".length)
+                  : m.id;
+
+                out.push({
+                  provider: providerKey,
+                  awsRegion: "",
+                  regionKey: regionCode, // ← Region code instead of "global"
+                  backend,
+                  nativeModelId,
+                  isAnthropic: provider.type === "anthropic",
+                  supportsOnDemand: true,
+                  profiles: [],
+                  streaming: true,
+                });
+              }
+
+              backoff?.recordSuccess(sourceId);
+              statuses.push({ source: sourceId, state: "ok" });
+            } catch (err) {
+              logger.error("region discovery failed", {
+                provider: providerKey,
+                region: regionCode,
+                message: errorMessage(err),
+              });
+              backoff?.recordFailure(sourceId);
+              statuses.push({
+                source: sourceId,
+                state: "error",
+                detail: errorMessage(err),
+              });
+            }
+          }),
+        );
+        return; // Exit early - multi-region handling complete
+      }
+
+      // Single-endpoint provider (existing logic). Missing-info provider
+      // (unset env ref left baseUrl/modelsUrl/workspaceId empty) — skipped
+      // with its reason, zero network calls, boot unaffected.
+      if (provider.inactiveReason) {
+        logger.warn("external provider inactive, skipping discovery", {
+          provider: providerKey,
+          reason: provider.inactiveReason,
+        });
+        statuses.push({
+          source: providerKey,
+          state: "skipped",
+          detail: provider.inactiveReason,
+        });
+        return;
+      }
+      const pool = usablePool(provider.credentials);
+      if (pool.length === 0) {
         logger.warn("external provider credential unset, skipping discovery", {
           provider: providerKey,
         });
@@ -251,33 +503,44 @@ export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
         });
         return;
       }
-      // The modelsUrl is an OpenAI-style /models endpoint, which by convention
-      // authenticates with a bearer token — even for providers whose message
-      // path uses x-api-key (e.g. Alibaba's compatible-mode /models rejects
-      // x-api-key with 401 but accepts bearer; DeepSeek accepts both). Bearer is
-      // the safe universal choice for discovery, independent of message auth.
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${provider.credential}`,
-      };
-      try {
-        const res = await fetch(provider.modelsUrl, {
-          headers,
-          signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
+      // PC9: a source that keeps failing is put on a growing cooldown so we
+      // don't re-hit a broken/flapping endpoint at full cost every refresh.
+      if (backoff?.shouldSkip(providerKey)) {
+        statuses.push({
+          source: providerKey,
+          state: "skipped",
+          detail: "cooling down after a recent discovery failure (PC9 backoff)",
         });
-        if (!res.ok) {
+        return;
+      }
+      try {
+        // SEC-9: block a credentialed discovery fetch to an internal/metadata
+        // host (the modelsUrl is operator-configured and may differ from the
+        // message-path origin, so it is guarded independently).
+        assertSafeExternalOrigin(provider.modelsUrl);
+        // The modelsUrl is an OpenAI-style /models endpoint, which by convention
+        // authenticates with a bearer token — even for providers whose message
+        // path uses x-api-key (e.g. Alibaba's compatible-mode /models rejects
+        // x-api-key with 401 but accepts bearer; DeepSeek accepts both). Bearer
+        // is the safe universal choice for discovery, independent of message
+        // auth. The pool is walked in order: an auth-rejected key advances to
+        // the next (VIRTUAL_MODELS.md) so a dead primary key can't blank the
+        // catalog; non-auth failures are key-independent and stop the walk.
+        const result = await fetchModelsWithPool(provider.modelsUrl, pool, providerKey);
+        if (!result.ok) {
           logger.error("provider discovery returned non-ok, skipping", {
             provider: providerKey,
-            status: res.status,
+            status: result.status,
           });
+          backoff?.recordFailure(providerKey);
           statuses.push({
             source: providerKey,
             state: "error",
-            detail: `discovery returned HTTP ${res.status}`,
+            detail: discoveryErrorDetail(result),
           });
           return;
         }
-        const data = (await res.json()) as { data?: { id?: string }[] };
-        for (const m of data.data ?? []) {
+        for (const m of result.data) {
           if (!m.id) continue;
           // Some OpenAI-compatible /models endpoints namespace ids (e.g. Gemini
           // returns "models/gemini-3.6-flash" but chat/completions wants the
@@ -295,6 +558,7 @@ export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
             streaming: true,
           });
         }
+        backoff?.recordSuccess(providerKey);
         statuses.push({ source: providerKey, state: "ok" });
       } catch (err) {
         // A provider dropping out of discovery is a capability-loss event
@@ -303,6 +567,7 @@ export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
           provider: providerKey,
           message: errorMessage(err),
         });
+        backoff?.recordFailure(providerKey);
         statuses.push({
           source: providerKey,
           state: "error",
@@ -315,11 +580,7 @@ export async function discoverExternalCatalog(config: ProxyConfig): Promise<{
 }
 
 /** Key used to look up a discovered model. */
-function catalogKey(
-  regionKey: RegionKey | "global",
-  backend: Backend,
-  nativeModelId: string,
-): string {
+function catalogKey(regionKey: string, backend: Backend, nativeModelId: string): string {
   return `${regionKey}|${backend}|${nativeModelId}`;
 }
 
@@ -342,11 +603,7 @@ export class Catalog {
     }
   }
 
-  get(
-    regionKey: RegionKey | "global",
-    backend: Backend,
-    nativeModelId: string,
-  ): DiscoveredModel | undefined {
+  get(regionKey: string, backend: Backend, nativeModelId: string): DiscoveredModel | undefined {
     return this.byKey.get(catalogKey(regionKey, backend, nativeModelId));
   }
 }
@@ -393,6 +650,7 @@ export function resolveInvocationId(model: DiscoveredModel, preference: ProfileP
 export async function discoverCatalog(
   config: ProxyConfig,
   client: DiscoveryClient | null,
+  backoff?: SourceBackoff,
 ): Promise<Catalog> {
   const sources: SourceStatus[] = [];
   const all: DiscoveredModel[] = [];
@@ -439,7 +697,7 @@ export async function discoverCatalog(
 
   // Discover external (non-Bedrock) provider models at runtime from each
   // provider's configured discovery endpoint (DESIGN §7 — no hardcoded ids).
-  const external = await discoverExternalCatalog(config);
+  const external = await discoverExternalCatalog(config, backoff);
   all.push(...external.models);
   sources.push(...external.statuses);
   return new Catalog(all, sources);
@@ -451,11 +709,13 @@ export async function discoverCatalog(
  */
 export class CatalogManager {
   private catalog: Catalog;
-  private timer: ReturnType<typeof setInterval> | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
   /** In-flight refresh, if any (single-flight guard). */
   private refreshing: Promise<void> | undefined;
   /** Set by stop(); a late-resolving refresh must not write into a dead manager. */
   private stopped = false;
+  /** PC9: per-source discovery cooldown state, persistent across refreshes. */
+  private readonly backoff = new SourceBackoff();
 
   private constructor(
     initial: Catalog,
@@ -482,10 +742,17 @@ export class CatalogManager {
   }
 
   private scheduleRefresh(): void {
-    const ms = this.config.refreshIntervalMinutes * 60_000;
-    this.timer = setInterval(() => {
-      void this.refresh();
-    }, ms);
+    // PC9: jittered self-rescheduling timer (not a fixed setInterval) so
+    // multiple proxy instances — and successive refreshes — do not fire in a
+    // synchronized burst against every discovery source at once. Each period is
+    // the configured interval ± REFRESH_JITTER_RATIO.
+    const baseMs = this.config.refreshIntervalMinutes * 60_000;
+    const next = jitteredInterval(baseMs);
+    this.timer = setTimeout(() => {
+      void this.refresh().finally(() => {
+        if (!this.stopped) this.scheduleRefresh();
+      });
+    }, next);
     // Do not keep the process alive solely for refresh.
     if (typeof this.timer === "object" && this.timer && "unref" in this.timer) {
       (this.timer as { unref: () => void }).unref();
@@ -503,7 +770,7 @@ export class CatalogManager {
     if (this.refreshing) return this.refreshing;
     this.refreshing = (async () => {
       try {
-        const next = await discoverCatalog(this.config, this.client);
+        const next = await discoverCatalog(this.config, this.client, this.backoff);
         if (!this.stopped) this.catalog = next;
       } catch (err) {
         // Refresh failure is a staleness/capability risk (catalog stops
@@ -521,7 +788,7 @@ export class CatalogManager {
 
   stop(): void {
     this.stopped = true;
-    if (this.timer) clearInterval(this.timer);
+    if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
   }
 }

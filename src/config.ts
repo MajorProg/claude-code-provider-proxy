@@ -3,12 +3,21 @@
  *
  * - Loads a JSONC config file (comments allowed).
  * - Interpolates ${ENV_VAR} references from the environment.
- * - Validates the shape and fails fast on any invalid value.
+ * - Validates the shape. STRUCTURAL errors (wrong types, bad enum values,
+ *   non-https URLs) fail fast; MISSING ENVIRONMENT INFO degrades instead: a
+ *   bare `${VAR}` whose env var is unset resolves empty (recorded as a load
+ *   warning), an empty credential/URL deactivates that provider or region with
+ *   a reason, and a missing inbound key mints an ephemeral one. Booting with
+ *   zero providers must never crash the server.
  *
  * The config is the ONLY place region/provider specifics live. Source code
  * contains lookups, never hardcoded catalogs (DESIGN §7).
  */
+import { copyFileSync, statSync } from "node:fs";
+import type { Stats } from "node:fs";
+import { dirname, join } from "node:path";
 import { ConfigError } from "./errors.ts";
+import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
 
 export type RegionKey = "us" | "eu";
 export type ProfilePreference = "global" | "regional" | "auto";
@@ -54,6 +63,155 @@ export const DEFAULT_BEDROCK_HOSTS: Readonly<{
 export type ProviderAuthStyle = "x-api-key" | "bearer";
 
 /**
+ * One entry of a provider's credential pool (docs/VIRTUAL_MODELS.md). `label` is
+ * operator metadata for logs/UI/cost attribution — never used for matching and
+ * never a secret. Entries with an empty credential are filtered at validation;
+ * placeholder (`REPLACE_ME`) entries survive validation and are filtered at
+ * routing time (preserving the distinct "placeholder" error path).
+ */
+export interface CredentialPoolEntry {
+  readonly credential: string;
+  readonly label?: string;
+  /**
+   * Optional human-readable account/plan name (e.g. "Chimera Developer 2") —
+   * display-only metadata for the Providers UI; never used for matching,
+   * logging identity (that's `label`), or the cooldown store.
+   */
+  readonly name?: string;
+}
+
+/**
+ * Normalize a raw `credentials` array (unknown shape) into a pool: keep record
+ * entries with a non-empty string credential; non-records / empty credentials
+ * are dropped (missing-info tolerance); labels and names kept verbatim when
+ * non-empty strings. Shared by the provider and region validators.
+ */
+function validateCredentialPool(raw: unknown): CredentialPoolEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const pool: CredentialPoolEntry[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    const credential = entry.credential;
+    if (typeof credential !== "string" || credential === "") continue;
+    const label = entry.label;
+    const name = entry.name;
+    pool.push({
+      credential,
+      ...(typeof label === "string" && label !== "" ? { label } : {}),
+      ...(typeof name === "string" && name !== "" ? { name } : {}),
+    });
+  }
+  return pool;
+}
+
+/** The pool a flat `credential: "x"` normalizes to. */
+const DEFAULT_POOL_LABEL = "default";
+
+/**
+ * Model-id regex sources (JS RegExp syntax, matched as written) marking z.ai
+ * model families. Kept as SOURCE strings so the frozen config round-trips
+ * through serialization; compiled at use time (see paths/mantle.ts).
+ */
+export interface ZaiWireConfig {
+  /** Forced-thinking models — a `thinking:{type:"disabled"}` request cannot be
+   *  honored there and is dropped (logged once per model). */
+  readonly forcedThinkingModels: readonly string[];
+  /** Models that accept the z.ai `reasoning_effort` request field. */
+  readonly reasoningEffortModels: readonly string[];
+}
+
+/**
+ * Validate a zaiWire model-regex list: absent → []; otherwise an array of
+ * strings that each compile as a RegExp (a typo fails fast as a ConfigError).
+ */
+function validateModelRegexList(raw: unknown, path: string): readonly string[] {
+  if (raw === undefined) return [];
+  assert(Array.isArray(raw), `${path} must be an array of regex strings`);
+  const out: string[] = [];
+  for (const entry of raw) {
+    assert(
+      typeof entry === "string" && entry.length > 0,
+      `${path} entries must be non-empty strings`,
+    );
+    try {
+      new RegExp(entry);
+    } catch (err) {
+      throw new ConfigError(`${path} entry "${entry}" is not a valid RegExp`, { cause: err });
+    }
+    out.push(entry);
+  }
+  return out;
+}
+
+/** Validate the optional `zaiWire` block on an external provider. */
+function validateZaiWire(raw: unknown, path: string): ZaiWireConfig {
+  assert(isRecord(raw), `${path} must be an object`);
+  return {
+    forcedThinkingModels: validateModelRegexList(
+      raw.forcedThinkingModels,
+      `${path}.forcedThinkingModels`,
+    ),
+    reasoningEffortModels: validateModelRegexList(
+      raw.reasoningEffortModels,
+      `${path}.reasoningEffortModels`,
+    ),
+  };
+}
+
+/**
+ * Regional endpoint configuration for multi-region external providers.
+ * When present, the provider supports routing via region codes in the canonical ID
+ * (e.g., "alibaba.anthropic.ap-southeast-1.qwen3-max"). Each region has its own
+ * host template, credential, and discovery endpoint.
+ *
+ * An inactive region (see `inactiveReason`) is skipped at discovery and routed
+ * with a clean 404 — it never blocks the provider's other regions or the boot.
+ */
+export interface ExternalProviderRegion {
+  /**
+   * Computed at validation time: when set, the region is INACTIVE (its config
+   * references env vars that are unset — e.g. an empty `workspaceId` after
+   * `${WORKSPACE_ID}` resolved empty). Never trusted from input or serialized;
+   * discovery surfaces it as a `skipped` SourceStatus.
+   */
+  readonly inactiveReason?: string;
+  /**
+   * Host template with `{workspaceId}` and `{region}` placeholders.
+   * Example: "dashscope-intl.aliyuncs.com" or "{workspaceId}.{region}.maas.aliyuncs.com"
+   */
+  readonly hostTemplate?: string;
+  /** Path appended after the templated host (e.g. `/apps/anthropic`). */
+  readonly basePath?: string;
+  /** Value substituted for `{workspaceId}` in `hostTemplate`. */
+  readonly workspaceId?: string;
+  /** Value substituted for `{region}` in `hostTemplate` (e.g. `eu-central-1`). */
+  readonly region?: string;
+  /**
+   * Region-specific credential pool. ABSENT = inherit the provider's pool at
+   * routing/discovery time; PRESENT-but-empty (after filtering) marks the
+   * region inactive. A flat `credential:` normalizes to a one-entry pool.
+   */
+  readonly credentials?: readonly CredentialPoolEntry[];
+  /**
+   * DERIVED convenience (= `credentials[0]?.credential ?? ""` when the region
+   * owns a pool) so `region.credential ?? provider.credential` reads keep
+   * working. Never trusted from input.
+   */
+  readonly credential?: string;
+  /**
+   * Discovery endpoint for this region (an OpenAI-style `/models` URL).
+   * Model IDs are fetched from here at runtime.
+   */
+  readonly modelsUrl: string;
+  /**
+   * Billing mode: "token-plan" (free dev tier) vs "payg" (production).
+   * Used for UI hints and error messages. Workspace-dedicated endpoints
+   * are PAYG-only; shared international endpoints support Token Plans.
+   */
+  readonly billingMode?: "token-plan" | "payg";
+}
+
+/**
  * A non-Bedrock, provider-hosted endpoint reached over one of the existing
  * translation paths:
  *   - type "anthropic" -> native Anthropic Messages (passthrough path)
@@ -64,10 +222,25 @@ export type ProviderAuthStyle = "x-api-key" | "bearer";
  * (e.g. `"${ZAI_API_KEY:-}"` before the env var is set) — an empty or
  * placeholder credential means the provider is skipped at discovery time with
  * a warning until the key is set.
+ *
+ * Multi-region providers set a `regions` map with per-region configuration.
  */
 export interface ExternalProviderConfig {
   readonly type: "anthropic" | "openai";
+  /**
+   * DERIVED convenience (= `credentials[0]?.credential ?? ""`): the primary
+   * pool credential. Kept so existing single-key reads compile; never trusted
+   * from input — the pool below is the source of truth.
+   */
   readonly credential: string;
+  /**
+   * Ordered credential pool (docs/VIRTUAL_MODELS.md): request-time failover walks
+   * it in config order (next key before next model). Always present after
+   * validation, possibly EMPTY (= provider inactive). An input `credentials`
+   * array wins over a flat `credential:`; the flat form normalizes to a
+   * one-entry pool labeled "default".
+   */
+  readonly credentials: readonly CredentialPoolEntry[];
   readonly auth: ProviderAuthStyle;
   /**
    * Base URL WITHOUT a trailing `/v1/messages` or `/chat/completions`.
@@ -94,12 +267,92 @@ export interface ExternalProviderConfig {
    */
   readonly countTokens: boolean;
   /**
+   * Opt-in OpenAI strict function-calling (TC3). When true, tool `input_schema`
+   * is tightened to the strict dialect (`additionalProperties:false` + full
+   * `required` at each object; unsupported keywords stripped) before being sent
+   * as `function.parameters`. Only meaningful for type "openai". Defaults false
+   * — Bedrock Mantle and lenient providers keep the schema verbatim (live-
+   * verified lenient), so tightening is applied ONLY where the target demands it.
+   */
+  readonly strictTools?: boolean;
+  /**
+   * Opt-in capability: the upstream Anthropic-compatible endpoint ACCEPTS the
+   * top-level `output_config` request field (e.g. Meta Model API, where
+   * `output_config.effort` selects the reasoning effort). Path P strips
+   * `output_config` by default because most passthrough targets (Bedrock,
+   * DeepSeek, z.ai, Mistral, …) reject it with a 400; set this only for a
+   * provider where the field is live-verified. Defaults false. Only meaningful
+   * for `type: "anthropic"`.
+   */
+  readonly passthroughOutputConfig?: boolean;
+  /**
+   * Opt-in workaround for reasoning models whose Anthropic-compatible endpoint
+   * cannot disable reasoning: a client `thinking: {type: "disabled"}` is
+   * rewritten to `output_config.effort: "low"` (the thinking field is
+   * dropped) instead of reaching the upstream and failing with a 400. The
+   * client's explicit `output_config.effort` is kept when present. Defaults
+   * false. Only meaningful for `type: "anthropic"` together with
+   * `passthroughOutputConfig`.
+   */
+  readonly mapThinkingDisabledToLow?: boolean;
+  /**
+   * True when every key in this provider's pool belongs to the SAME upstream
+   * account (e.g. one z.ai plan with several API keys). When set, a 429 whose
+   * body proves an account-level block (a parsed quota-reset stamp — z.ai
+   * 1308/1310/1316-1321 — or the Fair-Usage 1313 signature) benches the WHOLE
+   * pool at once instead of one 429 per key. Leave unset for pools spanning
+   * multiple accounts: a per-key 429 there really is per-key.
+   */
+  readonly accountScoped?: boolean;
+  /**
+   * z.ai OpenAI-wire controls (only meaningful for `type: "openai"` providers
+   * whose endpoint is api.z.ai — see AGENTS.md "Verified provider facts").
+   * When present, the mantle translator gains the z.ai-specific request fields:
+   * Preserved Thinking (assistant `reasoning_content` replay +
+   * `thinking:{type:"enabled",clear_thinking:false}` activation), the inbound
+   * `ccpp_reasoning_effort` extension mapped to z.ai `reasoning_effort`, and a
+   * forwarded `request_id`. The model regex lists are OPERATOR-side research
+   * (which model families are forced-thinking / effort-capable) — model
+   * specifics live in config, never in source.
+   */
+  readonly zaiWire?: ZaiWireConfig;
+  /**
    * Discovery endpoint (an OpenAI-style `/models` URL). Model IDs are fetched
    * from here at runtime — NO model ids are ever hardcoded in source or config
    * (DESIGN §7). This is a discovery endpoint, exactly like Bedrock's control
    * host. Discovery authenticates with a bearer token by convention.
    */
   readonly modelsUrl: string;
+  /**
+   * Optional regional endpoint configuration. When present, the provider
+   * supports multi-regional routing via region codes in the canonical ID
+   * (e.g., "alibaba.anthropic.ap-southeast-1.qwen3-max"). Each region has
+   * its own host template, credential, and discovery endpoint.
+   *
+   * Example: alibaba with Singapore (Token Plan) and EU (PAYG) regions:
+   * {
+   *   "ap-southeast-1": {
+   *     "hostTemplate": "dashscope-intl.aliyuncs.com",
+   *     "modelsUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+   *     "billingMode": "token-plan"
+   *   },
+   *   "eu-central-1": {
+   *     "hostTemplate": "{workspaceId}.eu-central-1.maas.aliyuncs.com",
+   *     "workspaceId": "${WORKSPACE_ID_EU}",
+   *     "credential": "${API_KEY_EU}",
+   *     "billingMode": "payg"
+   *   }
+   * }
+   */
+  readonly regions?: Record<string, ExternalProviderRegion>;
+  /**
+   * Computed at validation time: when set, the provider is INACTIVE (missing
+   * info — e.g. an empty `modelsUrl`/`workspaceId` after an unset env ref
+   * resolved empty). Discovery skips it with a `skipped` SourceStatus carrying
+   * this reason; routing returns a clean 404. Never trusted from input, never
+   * serialized; STRUCTURAL errors (bad types/schemes) stay fatal instead.
+   */
+  readonly inactiveReason?: string;
 }
 
 /**
@@ -108,6 +361,12 @@ export interface ExternalProviderConfig {
  * flat baseUrl.
  */
 export function externalProviderOrigin(p: ExternalProviderConfig): string {
+  const origin = externalProviderOriginRaw(p);
+  assertSafeExternalOrigin(origin);
+  return origin;
+}
+
+function externalProviderOriginRaw(p: ExternalProviderConfig): string {
   if (p.hostTemplate) {
     const host = p.hostTemplate
       .replaceAll("{workspaceId}", p.workspaceId ?? "")
@@ -117,20 +376,245 @@ export function externalProviderOrigin(p: ExternalProviderConfig): string {
   return p.baseUrl;
 }
 
+/**
+ * SSRF guard (SEC-9): reject an external-provider origin whose host resolves to
+ * a private, link-local, loopback, or cloud-metadata address. Both runtime
+ * discovery and the message-path handlers fetch this origin **with a provider
+ * credential attached**, so an operator-set `baseUrl`/`hostTemplate` pointing at
+ * `https://169.254.169.254` (IMDS) or an RFC-1918 host would otherwise be a
+ * credentialed SSRF on the hot path. `isSecureExternalUrl` only enforces the
+ * scheme; this enforces the host.
+ *
+ * Loopback over plain http is still allowed by `isSecureExternalUrl` for local
+ * dev against a mock; that narrow case is permitted here too (explicit
+ * localhost), but a *credentialed https* origin pointing at an internal IP is
+ * rejected.
+ */
+export function assertSafeExternalOrigin(origin: string): void {
+  let host: string;
+  try {
+    host = new URL(origin).hostname;
+  } catch {
+    throw new ConfigError(`External provider origin is not a valid URL: "${origin}"`);
+  }
+  if (isBlockedHost(host)) {
+    throw new ConfigError(
+      `External provider origin "${origin}" resolves to a blocked internal/metadata host ("${host}")`,
+    );
+  }
+}
+
+/**
+ * True when a hostname is a private/link-local/loopback/metadata target that a
+ * credentialed proxy must not fetch. Matches literal IPv4/IPv6 forms (the SSRF
+ * vectors that don't require DNS); DNS-based rebinding is out of scope for a
+ * config-time check. An explicit "localhost" literal is permitted for local dev.
+ */
+function isBlockedHost(host: string): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, ""); // strip IPv6 brackets
+  if (h === "localhost") return false; // explicit local dev, allowed
+  // Degenerate empty-label host (e.g. ".foo.bar") from an env substitution that
+  // resolved empty inside a hostTemplate — URL parsers accept it, but it can
+  // never be a real endpoint; reject rather than fetch garbage.
+  if (h.startsWith(".")) return true;
+
+  // IPv6 loopback / link-local / unique-local.
+  if (h === "::1") return true;
+  if (h.startsWith("fe80:") || h.startsWith("fe80::")) return true; // link-local
+  if (/^f[cd][0-9a-f]{2}:/.test(h)) return true; // fc00::/7 unique-local
+  // IPv4-mapped IPv6. This function's only caller passes `new URL(origin).hostname`,
+  // and the WHATWG URL parser NORMALIZES the dotted form ::ffff:169.254.169.254 to
+  // the hex form ::ffff:a9fe:a9fe — so only the hex tail can ever arrive here.
+  const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  let v4 = h;
+  if (mappedHex) {
+    const hi = Number.parseInt(mappedHex[1] as string, 16);
+    const lo = Number.parseInt(mappedHex[2] as string, 16);
+    v4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+
+  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(v4);
+  if (!m) return false; // not an IP literal -> allowed (public DNS name)
+  const [a, b] = [Number(m[1]), Number(m[2])];
+  if (a === 127) return true; // loopback 127.0.0.0/8
+  if (a === 10) return true; // RFC-1918 10.0.0.0/8
+  if (a === 169 && b === 254) return true; // link-local / IMDS 169.254.0.0/16
+  if (a === 172 && b >= 16 && b <= 31) return true; // RFC-1918 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // RFC-1918 192.168.0.0/16
+  if (a === 0) return true; // 0.0.0.0/8
+  return false;
+}
+
 export interface LoggingConfig {
   readonly enabled: boolean;
   readonly dir: string;
   readonly systemDir: string;
   readonly sessionDir: string;
+  /**
+   * Wall-clock backstop (ms) on the detached streaming log-capture branch (PC8).
+   * The log branch is a follower — normally cancelled when the client branch
+   * ends — so this only caps a hung upstream whose client branch never ends.
+   * Defaults to {@link DEFAULT_LOG_CAPTURE_TIMEOUT_MS} when absent.
+   */
+  readonly captureTimeoutMs: number;
+  /**
+   * Turn-body compression AT WRITE. When enabled (the default) a body is stored
+   * as a zstd frame (`<seq>-<stamp>.json.zst`); when disabled it is stored as
+   * plain JSON (`<seq>-<stamp>.json`). Readers branch on the stored extension,
+   * so both forms coexist and flipping the switch never strands previously
+   * written bodies. Defaults to {@link DEFAULT_LOG_COMPRESSION} when absent.
+   */
+  readonly compression: LogCompressionConfig;
+  /**
+   * Which capture modules run. Both are master-gated by {@link enabled} and can
+   * be switched independently; defaults in {@link DEFAULT_LOG_CAPTURE}.
+   */
+  readonly capture: LogCaptureConfig;
+  /**
+   * Retention window for turn BODIES, in days. Bodies older than this are
+   * pruned (file deleted, `body_state` set to `pruned`); the index rows are
+   * kept. `0` = keep bodies forever. Defaults to
+   * {@link DEFAULT_LOG_RETENTION_DAYS} when absent.
+   *
+   * This applies to CHAT TURN BODIES ONLY. The prompt library — system prompts,
+   * tool schemas and injected instruction envelopes (`prompt_versions`,
+   * `prompt_version_content`, `prompt_parts`) — is NEVER pruned, deleted or
+   * aged out, at any value of this setting.
+   */
+  readonly retentionDays: number;
+  /**
+   * Per-turn body byte cap. A larger body is written clipped and marked
+   * `truncated`. Defaults to {@link DEFAULT_LOG_MAX_TURN_BYTES} when absent.
+   */
+  readonly maxTurnBytes: number;
+  /**
+   * Global in-flight (queued-but-unwritten) body byte budget. Under pressure the
+   * writer sheds bodies (marked `shed`) while ALWAYS recording metadata; the
+   * client response is never affected. Defaults to
+   * {@link DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES} when absent.
+   */
+  readonly inFlightBudgetBytes: number;
+  /**
+   * Max delay before a batched index commit is flushed. Defaults to
+   * {@link DEFAULT_LOG_INDEX_FLUSH_MS} when absent.
+   */
+  readonly indexFlushMs: number;
+  /**
+   * zstd compression level for turn bodies. Defaults to
+   * {@link DEFAULT_LOG_ZSTD_LEVEL} when absent. Level 3 is the measured sweet
+   * spot (2.95 ms, 3.9x on 1.28 MB); level 19 is 176 ms and is never wanted.
+   */
+  readonly zstdLevel: number;
 }
+
+/** Knobs for at-write turn-body compression. */
+export interface LogCompressionConfig {
+  /** Compress turn bodies at write (zstd). Off stores plain, readable JSON. */
+  readonly enabled: boolean;
+  /**
+   * ACCEPTED-AND-IGNORED. It belonged to the retired background-gzip sweep;
+   * compression now happens at write. Kept in the shape so an existing config
+   * keeps loading and a UI save round-trips it verbatim.
+   */
+  readonly minAgeMinutes: number;
+}
+
+/**
+ * Independent capture modules, both master-gated by `logging.enabled`.
+ *
+ * - `systemPrompts` records the DEDUPED instruction surface (system prompt +
+ *   tool schemas + injected instruction envelopes) into the prompt library. It
+ *   is content-addressed, so N turns under one surface cost one copy.
+ * - `chatTurns` records per-turn records and their body files. A turn body
+ *   carries the WHOLE inbound conversation, so a session of N turns stores
+ *   O(N^2) bytes — this is what makes a busy log tree grow fast, which is why
+ *   it is OFF by default.
+ */
+export interface LogCaptureConfig {
+  readonly systemPrompts: boolean;
+  readonly chatTurns: boolean;
+}
+
+/** Default backstop for the streaming log-capture branch (PC8). */
+export const DEFAULT_LOG_CAPTURE_TIMEOUT_MS = 2 * 60 * 1000;
+
+/** Default compression policy: compress at write. */
+export const DEFAULT_LOG_COMPRESSION: LogCompressionConfig = {
+  enabled: true,
+  minAgeMinutes: 10,
+};
+
+/** Default capture policy: prompt library on, chat turns off. */
+export const DEFAULT_LOG_CAPTURE: LogCaptureConfig = {
+  systemPrompts: true,
+  chatTurns: false,
+};
+
+/** Default turn-body retention window (days); 0 would keep bodies forever. */
+export const DEFAULT_LOG_RETENTION_DAYS = 30;
+
+/** Default per-turn body byte cap (8 MiB). */
+export const DEFAULT_LOG_MAX_TURN_BYTES = 8 * 1024 * 1024;
+
+/** Default global in-flight body byte budget (256 MiB). */
+export const DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES = 256 * 1024 * 1024;
+
+/** Default index batch-flush delay (ms). */
+export const DEFAULT_LOG_INDEX_FLUSH_MS = 250;
+
+/** Default zstd level for turn bodies (measured sweet spot). */
+export const DEFAULT_LOG_ZSTD_LEVEL = 3;
 
 export interface ChatPageConfig {
   readonly enabled: boolean;
 }
 
+/**
+ * Reserved prefix for process-minted inbound keys (`PROXY_INBOUND_KEY` unset).
+ * Distinct from the `ccpp_` prefix used by the CLI's `generateAuthToken`, so
+ * prefix-based handling is unambiguous. Validation treats any entry carrying
+ * this prefix as a runtime artifact — stripped and re-minted, never operator
+ * input — and serialization rewrites it to the bare `${PROXY_INBOUND_KEY}` ref
+ * so an ephemeral key is never persisted.
+ */
+export const EPHEMERAL_INBOUND_KEY_PREFIX = "ccpp-ephemeral-";
+
+/** True when `key` is a process-minted ephemeral inbound key. */
+export function isEphemeralInboundKey(key: string): boolean {
+  return key.startsWith(EPHEMERAL_INBOUND_KEY_PREFIX);
+}
+
+/** Mint a fresh random inbound key: `ccpp-ephemeral-<32 hex>` (16 random bytes). */
+export function generateEphemeralInboundKey(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${EPHEMERAL_INBOUND_KEY_PREFIX}${hex}`;
+}
+
+/**
+ * Inbound auth: keys Claude Code presents (via `Authorization: Bearer` or
+ * `x-api-key`). When `PROXY_INBOUND_KEY` (or an equivalent env ref) resolves
+ * empty, validation mints a single EPHEMERAL key and marks it — auth stays
+ * enforced, the key changes on every restart/reload, and it is never persisted.
+ */
+export interface InboundAuthConfig {
+  readonly keys: readonly string[];
+  /** Present only when `keys` holds a key minted this process. */
+  readonly ephemeralKey?: true;
+}
+
 export interface ProxyConfig {
   readonly server: { readonly host: string; readonly port: number };
-  readonly inboundAuth: { readonly keys: readonly string[] };
+  readonly inboundAuth: InboundAuthConfig;
+  /**
+   * Set (only) by {@link loadConfig} — never by validateConfig (a UI save has
+   * no load-time warnings) and never serialized. Entries are either an env var
+   * NAME whose bare `${VAR}` reference resolved empty, or a self-describing
+   * message for a per-type provider field set on a provider that does not read
+   * it. Surfaced by /status.json, /api/config/status, and doctor.
+   */
+  readonly loadWarnings?: readonly string[];
   readonly primaryRegion: RegionKey;
   readonly profilePreference: ProfilePreference;
   readonly refreshIntervalMinutes: number;
@@ -147,7 +631,55 @@ export interface ProxyConfig {
   };
   readonly logging: LoggingConfig;
   readonly chatPage: ChatPageConfig;
+  /** Inbound request resource caps (SEC-4). Always present (defaults applied). */
+  readonly limits: RequestLimits;
+  /**
+   * Virtual model tiers (docs/VIRTUAL_MODELS.md): tier name → ordered list of real
+   * canonical ids, addressable as `virtual.anthropic.global.<tier>`. Optional;
+   * entries that don't parse as canonical ids (or nest `virtual.` ids) are
+   * dropped at load with a warning. Availability filtering happens at ROUTING
+   * time — this map preserves config order verbatim so a UI save never
+   * shrinks a tier.
+   */
+  readonly virtualModels?: Readonly<Record<string, readonly string[]>>;
+  /**
+   * Total upstream attempts (candidates × pool keys) per request before the
+   * last error is relayed. Always present (default {@link DEFAULT_FAILOVER_ATTEMPTS}).
+   */
+  readonly maxFailoverAttempts: number;
+  /**
+   * Audible terminal alert (BEL + marked log line) when the serving ACCOUNT
+   * changes across requests (failover, cooldown expiry, provider shift) —
+   * see src/logging/serving-alert.ts. Default false.
+   */
+  readonly servingChangePing: boolean;
 }
+
+/**
+ * Default pre-stream failover attempt cap (docs/VIRTUAL_MODELS.md). Sized to
+ * cover the shipped example shape — a 5-key z.ai pool plus the two remaining
+ * tier candidates (7 slots) — so a pool is never silently truncated: the cap
+ * is a safety bound on pathological configs, not a participant limiter.
+ */
+export const DEFAULT_FAILOVER_ATTEMPTS = 8;
+
+/**
+ * Configurable caps on inbound request size dimensions (SEC-4). These bound the
+ * O(n) work every downstream pass (normalize/translate/serialize) does, so a
+ * single crafted request can't exhaust CPU/memory. Defaults are generous —
+ * far above any real Claude Code session — so legitimate traffic is unaffected.
+ */
+export interface RequestLimits {
+  readonly maxMessages: number;
+  readonly maxContentBlocksPerMessage: number;
+  readonly maxTools: number;
+}
+
+export const DEFAULT_REQUEST_LIMITS: RequestLimits = {
+  maxMessages: 100_000,
+  maxContentBlocksPerMessage: 10_000,
+  maxTools: 1_000,
+};
 
 const VALID_REGION_KEYS: readonly RegionKey[] = ["us", "eu"];
 const VALID_PROFILE_PREFERENCES: readonly ProfilePreference[] = ["global", "regional", "auto"];
@@ -225,15 +757,22 @@ const ENV_REF = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
 /**
  * Replace ${ENV_VAR} / ${ENV_VAR:-default} tokens with values from `env`.
  *
- * - Bare ${VAR} fails fast when unset OR empty (DESIGN §10).
- * - ${VAR:-default} substitutes the literal default instead — the default may
- *   be empty, which expresses "configured but inactive until the env var is
- *   set" (empty provider credentials are skipped at discovery time).
+ * - ${VAR:-default} substitutes the literal default when unset/empty — the
+ *   default may be empty, which expresses "configured but inactive until the
+ *   env var is set" (empty provider credentials are skipped at discovery).
+ * - Bare ${VAR} resolves to "" when unset/empty, and the var name is recorded
+ *   in `missing` so the caller can surface a load warning. Missing environment
+ *   info degrades (provider/region inactive, ephemeral inbound key) instead of
+ *   failing the boot; structural config errors still fail fast.
  *
  * Env values are runtime data, so they are escaped for the surrounding JSON
  * string; default text is file-source and inserted verbatim.
  */
-function interpolateEnv(text: string, env: Record<string, string | undefined>): string {
+function interpolateEnv(
+  text: string,
+  env: Record<string, string | undefined>,
+  missing: Set<string>,
+): string {
   return text.replace(ENV_REF, (_match, name: string, fallback: string | undefined) => {
     const value = env[name];
     if (value !== undefined && value !== "") {
@@ -241,7 +780,8 @@ function interpolateEnv(text: string, env: Record<string, string | undefined>): 
       return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     }
     if (fallback !== undefined) return fallback;
-    throw new ConfigError(`Config references unset environment variable: \${${name}}`);
+    missing.add(name);
+    return "";
   });
 }
 
@@ -309,17 +849,27 @@ function validateServer(raw: unknown): { host: string; port: number } {
   return { host, port };
 }
 
-function validateInboundAuth(raw: unknown): { keys: string[] } {
+/**
+ * Validate inbound auth. Entries may legitimately resolve empty (e.g. bare
+ * `${PROXY_INBOUND_KEY}` with the env var unset) — empties are filtered, and
+ * when nothing remains an EPHEMERAL key is minted so `keys` is always non-empty
+ * (every auth call site assumes at least one key) and auth is never bypassed:
+ * `extractInboundCredential` can never produce "" so an empty key matches
+ * nothing. Ephemeral-prefixed entries are runtime artifacts — stripped and
+ * re-minted so a stale one from a GET round-trip never becomes a real key.
+ */
+function validateInboundAuth(raw: unknown): InboundAuthConfig {
   assert(isRecord(raw), "config.inboundAuth must be an object");
-  const keys = raw.keys;
-  assert(
-    Array.isArray(keys) && keys.length > 0,
-    "config.inboundAuth.keys must be a non-empty array",
-  );
-  for (const k of keys) {
-    assertNonEmptyString(k, "config.inboundAuth.keys entry");
+  assert(Array.isArray(raw.keys), "config.inboundAuth.keys must be an array");
+  const kept: string[] = [];
+  for (const k of raw.keys) {
+    assert(typeof k === "string", "config.inboundAuth.keys entry must be a string");
+    if (k.length > 0 && !isEphemeralInboundKey(k)) kept.push(k);
   }
-  return { keys: [...(keys as string[])] };
+  if (kept.length === 0) {
+    return { keys: [generateEphemeralInboundKey()], ephemeralKey: true };
+  }
+  return { keys: kept };
 }
 
 function validateRegions(raw: unknown, primaryRegion: RegionKey): RegionConfig[] {
@@ -370,30 +920,39 @@ function validateBedrockProvider(raw: unknown): BedrockProviderConfig {
 
 const VALID_EXTERNAL_TYPES = ["anthropic", "openai"] as const;
 const VALID_AUTH_STYLES: readonly ProviderAuthStyle[] = ["x-api-key", "bearer"];
+const VALID_BILLING_MODES = ["token-plan", "payg"] as const;
 
-function validateExternalProvider(key: string, raw: unknown): ExternalProviderConfig {
-  const where = `config.providers.${key}`;
+/**
+ * Validate one entry of a provider's `regions` map. Same missing-info policy as
+ * the provider level: structural errors (non-record, non-string modelsUrl, bad
+ * scheme, unknown placeholder, bad billingMode) are fatal; an empty-but-typed
+ * field (e.g. workspaceId/modelsUrl after an unset `${VAR}` resolved empty)
+ * yields a per-region `inactiveReason` so this region is skipped while sibling
+ * regions keep working.
+ */
+function validateExternalProviderRegion(
+  providerKey: string,
+  regionKey: string,
+  raw: unknown,
+): ExternalProviderRegion {
+  const where = `config.providers.${providerKey}.regions.${regionKey}`;
   assert(isRecord(raw), `${where} must be an object`);
-  const ptype = raw.type;
-  assert(
-    VALID_EXTERNAL_TYPES.includes(ptype as (typeof VALID_EXTERNAL_TYPES)[number]),
-    `${where}.type must be one of ${VALID_EXTERNAL_TYPES.join(", ")}`,
-  );
-  const credential = assertString(raw.credential, `${where}.credential`);
-  const auth = raw.auth;
-  assert(
-    VALID_AUTH_STYLES.includes(auth as ProviderAuthStyle),
-    `${where}.auth must be one of ${VALID_AUTH_STYLES.join(", ")}`,
-  );
-  const hasHostTemplate = typeof raw.hostTemplate === "string";
-  if (hasHostTemplate) {
-    const hostTemplate = raw.hostTemplate as string;
-    assertNonEmptyString(
-      raw.workspaceId,
-      `${where}.workspaceId (required when hostTemplate is set)`,
+  let inactiveReason: string | undefined;
+
+  // modelsUrl is the region's discovery endpoint: required, secure — but an
+  // EMPTY string (env ref resolved empty) deactivates just this region.
+  const modelsUrl = assertString(raw.modelsUrl, `${where}.modelsUrl`);
+  if (modelsUrl === "") {
+    inactiveReason = `${where}.modelsUrl is empty (unset env ref?) — region inactive`;
+  } else {
+    assert(
+      isSecureExternalUrl(modelsUrl),
+      `${where}.modelsUrl must be an https:// discovery URL (http:// allowed only for localhost)`,
     );
-    // Every {placeholder} in the template must be a known key AND have a
-    // non-empty value, so the origin never silently substitutes to "" at load.
+  }
+
+  if (typeof raw.hostTemplate === "string") {
+    const hostTemplate = raw.hostTemplate as string;
     const known: Record<string, unknown> = {
       workspaceId: raw.workspaceId,
       region: raw.region,
@@ -404,24 +963,210 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
         placeholder in known,
         `${where}.hostTemplate has unknown placeholder {${placeholder}} (expected {workspaceId} or {region})`,
       );
-      assertNonEmptyString(
-        known[placeholder],
-        `${where}.${placeholder} (required by hostTemplate placeholder {${placeholder}})`,
+      const value = known[placeholder];
+      assert(
+        typeof value === "string",
+        `${where}.${placeholder} must be a string (required by hostTemplate placeholder {${placeholder}})`,
       );
+      if (value === "") {
+        inactiveReason ??= `${where}.${placeholder} is empty (unset env ref?) — cannot build region host`;
+      }
     }
-  } else {
+  }
+
+  // Region credential pool: an explicit `credentials` array (or a flat
+  // `credential`) makes this region OWN a pool; ABSENT = inherit the provider
+  // pool. A present-but-empty pool (unset env refs) deactivates the region.
+  let credentials: readonly CredentialPoolEntry[] | undefined;
+  if (raw.credentials !== undefined || raw.credential !== undefined) {
+    let pool: CredentialPoolEntry[];
+    if (raw.credentials !== undefined) {
+      pool = validateCredentialPool(raw.credentials);
+    } else {
+      const flat = assertString(raw.credential, `${where}.credential`);
+      pool = flat === "" ? [] : [{ credential: flat, label: DEFAULT_POOL_LABEL }];
+    }
+    if (pool.length === 0) {
+      inactiveReason ??= `${where} credential pool is empty (unset env ref?) — region inactive`;
+    }
+    credentials = pool;
+  }
+  if (raw.billingMode !== undefined) {
     assert(
-      typeof raw.baseUrl === "string" && isSecureExternalUrl(raw.baseUrl),
-      `${where}.baseUrl must be an https:// URL (http:// allowed only for localhost)`,
+      VALID_BILLING_MODES.includes(raw.billingMode as (typeof VALID_BILLING_MODES)[number]),
+      `${where}.billingMode must be one of ${VALID_BILLING_MODES.join(", ")}`,
     );
   }
+
+  return {
+    modelsUrl,
+    ...(typeof raw.hostTemplate === "string" ? { hostTemplate: raw.hostTemplate } : {}),
+    ...(typeof raw.basePath === "string" ? { basePath: raw.basePath } : {}),
+    ...(typeof raw.workspaceId === "string" ? { workspaceId: raw.workspaceId } : {}),
+    ...(typeof raw.region === "string" ? { region: raw.region } : {}),
+    ...(credentials !== undefined ? { credentials } : {}),
+    ...(credentials !== undefined && credentials.length > 0
+      ? { credential: (credentials[0] as CredentialPoolEntry).credential }
+      : {}),
+    ...(raw.billingMode !== undefined
+      ? { billingMode: raw.billingMode as "token-plan" | "payg" }
+      : {}),
+    ...(inactiveReason !== undefined ? { inactiveReason } : {}),
+  };
+}
+
+/**
+ * Validate an external provider. Structural errors (bad type/auth enums,
+ * non-string credential, non-secure URL schemes, unknown hostTemplate
+ * placeholders) stay fatal. MISSING INFO (empty workspaceId / modelsUrl /
+ * baseUrl after an unset bare `${VAR}` resolved empty) sets `inactiveReason`
+ * instead — the provider is skipped at discovery with that reason and routed
+ * as a clean 404, never a boot crash. A `regions`-only provider (no baseUrl,
+ * no hostTemplate) is valid: the regions carry the endpoints; provider-level
+ * `modelsUrl` may then be absent.
+ */
+function validateExternalProvider(key: string, raw: unknown): ExternalProviderConfig {
+  const where = `config.providers.${key}`;
+  assert(isRecord(raw), `${where} must be an object`);
+  const ptype = raw.type;
   assert(
-    typeof raw.modelsUrl === "string" && isSecureExternalUrl(raw.modelsUrl),
-    `${where}.modelsUrl must be an https:// discovery URL (http:// allowed only for localhost)`,
+    VALID_EXTERNAL_TYPES.includes(ptype as (typeof VALID_EXTERNAL_TYPES)[number]),
+    `${where}.type must be one of ${VALID_EXTERNAL_TYPES.join(", ")}`,
   );
+  const flatCredential =
+    raw.credential === undefined ? "" : assertString(raw.credential, `${where}.credential`);
+  const auth = raw.auth;
+  assert(
+    VALID_AUTH_STYLES.includes(auth as ProviderAuthStyle),
+    `${where}.auth must be one of ${VALID_AUTH_STYLES.join(", ")}`,
+  );
+
+  // Credential pool: an input `credentials` array wins over the flat form; the
+  // flat form normalizes to a one-entry "default" pool. Empty entries are
+  // filtered; an entirely-empty pool deactivates the provider (appended AFTER
+  // the host/URL reasons below so those stay first).
+  const credentials: readonly CredentialPoolEntry[] =
+    raw.credentials !== undefined
+      ? validateCredentialPool(raw.credentials)
+      : flatCredential === ""
+        ? []
+        : [{ credential: flatCredential, label: DEFAULT_POOL_LABEL }];
+
+  // Regions map: validate + PRESERVE (each region independently skippable).
+  let regions: Record<string, ExternalProviderRegion> | undefined;
+  if (raw.regions !== undefined) {
+    assert(isRecord(raw.regions), `${where}.regions must be an object`);
+    const map: Record<string, ExternalProviderRegion> = {};
+    for (const [regionKey, rawRegion] of Object.entries(raw.regions)) {
+      map[regionKey] = validateExternalProviderRegion(key, regionKey, rawRegion);
+    }
+    regions = map;
+  }
+
+  let inactiveReason: string | undefined;
+  const hasHostTemplate = typeof raw.hostTemplate === "string";
+  if (hasHostTemplate) {
+    const hostTemplate = raw.hostTemplate as string;
+    // workspaceId must be a string; an EMPTY one (unset env ref) deactivates
+    // the provider rather than silently substituting "" into the host.
+    if (typeof raw.workspaceId !== "string") {
+      throw new ConfigError(
+        `${where}.workspaceId must be a string (required when hostTemplate is set)`,
+      );
+    }
+    if (raw.workspaceId === "") {
+      inactiveReason ??= `${where}.workspaceId is empty (unset env ref?) — cannot build provider host`;
+    }
+    // Every {placeholder} in the template must be a known key (typo => fatal)
+    // with a string value; an empty value deactivates the provider.
+    const known: Record<string, unknown> = {
+      workspaceId: raw.workspaceId,
+      region: raw.region,
+    };
+    for (const match of hostTemplate.matchAll(/\{([^}]+)\}/g)) {
+      const placeholder = match[1] as string;
+      assert(
+        placeholder in known,
+        `${where}.hostTemplate has unknown placeholder {${placeholder}} (expected {workspaceId} or {region})`,
+      );
+      const value = known[placeholder];
+      assert(
+        typeof value === "string",
+        `${where}.${placeholder} must be a string (required by hostTemplate placeholder {${placeholder}})`,
+      );
+      if (value === "") {
+        inactiveReason ??= `${where}.${placeholder} is empty (unset env ref?) — cannot build provider host`;
+      }
+    }
+  } else if (raw.baseUrl !== undefined || regions === undefined) {
+    // Flat-endpoint provider (or one whose baseUrl is explicitly present):
+    // a NON-EMPTY baseUrl must be a secure URL (structural); an empty/absent
+    // one is missing info — fatal only for providers with no regions.
+    const baseUrl = assertString(raw.baseUrl, `${where}.baseUrl`);
+    if (baseUrl === "") {
+      if (regions === undefined) {
+        inactiveReason ??= `${where}.baseUrl is empty (unset env ref?) — provider inactive`;
+      }
+    } else {
+      assert(
+        isSecureExternalUrl(baseUrl),
+        `${where}.baseUrl must be an https:// URL (http:// allowed only for localhost)`,
+      );
+    }
+  }
+
+  // Provider-level modelsUrl: required for single-endpoint providers; may be
+  // absent (=> "") for regions-only providers, where each region has its own.
+  let modelsUrl = "";
+  if (raw.modelsUrl !== undefined || regions === undefined) {
+    modelsUrl = assertString(raw.modelsUrl, `${where}.modelsUrl`);
+    if (modelsUrl === "") {
+      inactiveReason ??= `${where}.modelsUrl is empty (unset env ref?) — provider inactive`;
+    } else {
+      assert(
+        isSecureExternalUrl(modelsUrl),
+        `${where}.modelsUrl must be an https:// discovery URL (http:// allowed only for localhost)`,
+      );
+    }
+  }
+
+  // Empty pool = missing info (all env refs unset) — deactivate, never fatal.
+  if (credentials.length === 0) {
+    inactiveReason ??= `${where} credential pool is empty (unset env ref?) — provider inactive`;
+  }
+
+  assert(
+    raw.accountScoped === undefined || typeof raw.accountScoped === "boolean",
+    `${where}.accountScoped must be a boolean`,
+  );
+  // countTokens / strictTools are per-type switches, read only on one translation
+  // path (router.ts: countTokens for type "anthropic", strictTools for type
+  // "openai"). Assert their TYPE the same way accountScoped is, so a quoted
+  // "true" fails fast instead of validating and silently disabling the feature.
+  assert(
+    raw.countTokens === undefined || typeof raw.countTokens === "boolean",
+    `${where}.countTokens must be a boolean`,
+  );
+  assert(
+    raw.strictTools === undefined || typeof raw.strictTools === "boolean",
+    `${where}.strictTools must be a boolean`,
+  );
+  assert(
+    raw.passthroughOutputConfig === undefined || typeof raw.passthroughOutputConfig === "boolean",
+    `${where}.passthroughOutputConfig must be a boolean`,
+  );
+  assert(
+    raw.mapThinkingDisabledToLow === undefined || typeof raw.mapThinkingDisabledToLow === "boolean",
+    `${where}.mapThinkingDisabledToLow must be a boolean`,
+  );
+
+  const zaiWire =
+    raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
+
   return {
     type: ptype as "anthropic" | "openai",
-    credential,
+    credential: credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : "",
+    credentials,
     auth: auth as ProviderAuthStyle,
     baseUrl: typeof raw.baseUrl === "string" ? raw.baseUrl.replace(/\/+$/, "") : "",
     ...(typeof raw.hostTemplate === "string" ? { hostTemplate: raw.hostTemplate } : {}),
@@ -429,7 +1174,14 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(typeof raw.workspaceId === "string" ? { workspaceId: raw.workspaceId } : {}),
     ...(typeof raw.region === "string" ? { region: raw.region } : {}),
     countTokens: raw.countTokens === true,
-    modelsUrl: raw.modelsUrl,
+    ...(raw.strictTools === true ? { strictTools: true } : {}),
+    ...(raw.passthroughOutputConfig === true ? { passthroughOutputConfig: true } : {}),
+    ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
+    ...(raw.accountScoped === true ? { accountScoped: true } : {}),
+    ...(zaiWire !== undefined ? { zaiWire } : {}),
+    modelsUrl,
+    ...(regions !== undefined ? { regions } : {}),
+    ...(inactiveReason !== undefined ? { inactiveReason } : {}),
   };
 }
 
@@ -446,12 +1198,102 @@ function validateExternalProviders(
 
 function validateLogging(raw: unknown): LoggingConfig {
   const rawLogging = isRecord(raw) ? raw : {};
+  const rawTimeout = rawLogging.captureTimeoutMs;
+  const captureTimeoutMs =
+    typeof rawTimeout === "number" && Number.isInteger(rawTimeout) && rawTimeout > 0
+      ? rawTimeout
+      : DEFAULT_LOG_CAPTURE_TIMEOUT_MS;
+  const rawCompression = isRecord(rawLogging.compression) ? rawLogging.compression : {};
+  const rawMinAge = rawCompression.minAgeMinutes;
+  const rawCapture = isRecord(rawLogging.capture) ? rawLogging.capture : {};
+  // Bounded integer option: an absent/invalid value falls back to `dflt`.
+  const intOption = (
+    v: unknown,
+    dflt: number,
+    min: number,
+    max = Number.MAX_SAFE_INTEGER,
+  ): number => (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : dflt);
   return {
     enabled: rawLogging.enabled === true,
     dir: stringOrDefault(rawLogging.dir, "./logs"),
     systemDir: stringOrDefault(rawLogging.systemDir, "system"),
     sessionDir: stringOrDefault(rawLogging.sessionDir, "sessions"),
+    captureTimeoutMs,
+    compression: {
+      enabled: rawCompression.enabled !== false,
+      minAgeMinutes:
+        typeof rawMinAge === "number" && Number.isInteger(rawMinAge) && rawMinAge >= 0
+          ? rawMinAge
+          : DEFAULT_LOG_COMPRESSION.minAgeMinutes,
+    },
+    capture: {
+      systemPrompts:
+        typeof rawCapture.systemPrompts === "boolean"
+          ? rawCapture.systemPrompts
+          : DEFAULT_LOG_CAPTURE.systemPrompts,
+      chatTurns:
+        typeof rawCapture.chatTurns === "boolean"
+          ? rawCapture.chatTurns
+          : DEFAULT_LOG_CAPTURE.chatTurns,
+    },
+    retentionDays: intOption(rawLogging.retentionDays, DEFAULT_LOG_RETENTION_DAYS, 0),
+    maxTurnBytes: intOption(rawLogging.maxTurnBytes, DEFAULT_LOG_MAX_TURN_BYTES, 1),
+    inFlightBudgetBytes: intOption(
+      rawLogging.inFlightBudgetBytes,
+      DEFAULT_LOG_IN_FLIGHT_BUDGET_BYTES,
+      1,
+    ),
+    indexFlushMs: intOption(rawLogging.indexFlushMs, DEFAULT_LOG_INDEX_FLUSH_MS, 1),
+    // zstd levels are 1..22; anything else would throw at compress time.
+    zstdLevel: intOption(rawLogging.zstdLevel, DEFAULT_LOG_ZSTD_LEVEL, 1, 22),
   };
+}
+
+/**
+ * Validate the optional `virtualModels` block (docs/VIRTUAL_MODELS.md). Missing-info
+ * tolerant: an entry is DROPPED (not fatal) when it is not a string, fails
+ * `parseCanonicalId`, or nests a `virtual.` id; a tier left empty is dropped;
+ * an emptied block returns undefined. Config order is preserved verbatim —
+ * availability filtering happens at routing time, never here (a UI save must
+ * not shrink tiers).
+ */
+function validateVirtualModels(
+  raw: unknown,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  if (raw === undefined) return undefined;
+  assert(isRecord(raw), "config.virtualModels must be an object");
+  const out: Record<string, readonly string[]> = {};
+  for (const [tier, entries] of Object.entries(raw)) {
+    assert(Array.isArray(entries), `config.virtualModels["${tier}"] must be an array`);
+    const kept: string[] = [];
+    for (const entry of entries) {
+      if (typeof entry !== "string") continue;
+      let parsed: CanonicalId;
+      try {
+        parsed = parseCanonicalId(entry);
+      } catch {
+        continue;
+      }
+      if (parsed.provider === "virtual") continue; // no nested tiers
+      kept.push(entry);
+    }
+    if (kept.length > 0) out[tier] = kept;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+/**
+ * Validate `maxFailoverAttempts`: absent → default; otherwise a positive
+ * integer (bounded to 16 so a typo can't turn one request into an unbounded
+ * retry storm).
+ */
+function validateMaxFailoverAttempts(raw: unknown): number {
+  if (raw === undefined) return DEFAULT_FAILOVER_ATTEMPTS;
+  assert(
+    typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 16,
+    "config.maxFailoverAttempts must be an integer in [1, 16]",
+  );
+  return raw;
 }
 
 /** Validate a parsed object into a typed, frozen ProxyConfig. */
@@ -496,6 +1338,7 @@ export function validateConfig(raw: unknown): ProxyConfig {
       ? undefined
       : validateBedrockProvider(raw.providers.bedrock);
   const external = validateExternalProviders(raw.providers);
+  const virtualModels = validateVirtualModels(raw.virtualModels);
 
   const config: ProxyConfig = {
     server,
@@ -508,8 +1351,39 @@ export function validateConfig(raw: unknown): ProxyConfig {
     providers: { ...(bedrock ? { bedrock } : {}), external },
     logging: validateLogging(raw.logging),
     chatPage: { enabled: isRecord(raw.chatPage) && raw.chatPage.enabled === true },
+    limits: validateLimits(raw.limits),
+    maxFailoverAttempts: validateMaxFailoverAttempts(raw.maxFailoverAttempts),
+    servingChangePing: raw.servingChangePing === true,
+    ...(virtualModels !== undefined ? { virtualModels } : {}),
   };
   return Object.freeze(config);
+}
+
+/**
+ * Validate the optional `limits` block (SEC-4). Absent block or absent field
+ * falls back to `DEFAULT_REQUEST_LIMITS`. Each provided value must be a positive
+ * integer.
+ */
+function validateLimits(raw: unknown): RequestLimits {
+  if (raw === undefined) return DEFAULT_REQUEST_LIMITS;
+  assert(isRecord(raw), "config.limits must be an object");
+  const pos = (v: unknown, name: string, dflt: number): number => {
+    if (v === undefined) return dflt;
+    assert(
+      typeof v === "number" && Number.isInteger(v) && v > 0,
+      `config.limits.${name} must be a positive integer`,
+    );
+    return v;
+  };
+  return {
+    maxMessages: pos(raw.maxMessages, "maxMessages", DEFAULT_REQUEST_LIMITS.maxMessages),
+    maxContentBlocksPerMessage: pos(
+      raw.maxContentBlocksPerMessage,
+      "maxContentBlocksPerMessage",
+      DEFAULT_REQUEST_LIMITS.maxContentBlocksPerMessage,
+    ),
+    maxTools: pos(raw.maxTools, "maxTools", DEFAULT_REQUEST_LIMITS.maxTools),
+  };
 }
 
 /** Resolve a concrete AWS region for a region key. */
@@ -537,7 +1411,106 @@ export function hostForRegion(template: string, awsRegion: string): string {
 }
 
 /**
- * Load, interpolate, and validate config from a JSONC file.
+ * Shared load body: interpolate → parse → validate. Bare `${VAR}` refs whose
+ * env var is unset/empty resolve to "" and land in `missing` (the caller
+ * decides how to surface them). Structural errors still throw.
+ */
+async function configFromText(
+  rawText: string,
+  env: Record<string, string | undefined>,
+  missing: Set<string>,
+  sourceLabel: string,
+): Promise<ProxyConfig> {
+  const interpolated = interpolateEnv(stripJsonComments(rawText), env, missing);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(interpolated);
+  } catch (err) {
+    throw new ConfigError(`${sourceLabel} is not valid JSON after processing`, { cause: err });
+  }
+  const validated = validateConfig(parsed);
+  warnDroppedVirtualEntries(parsed, validated);
+  // A per-type provider field set on the wrong `type` validates but is NEVER
+  // read (router.ts wires each field per-type) — report each so an operator
+  // does not believe a feature is on when it never runs. Non-fatal: the repo
+  // degrades rather than fails on misplaced info.
+  const misplaced = misplacedProviderFieldWarnings(validated);
+  for (const w of misplaced) console.warn(`config: ${w}`);
+  const warnings = [...(missing.size > 0 ? [...missing].sort() : []), ...misplaced];
+  if (missing.size > 0) {
+    const names = [...missing].sort().join(", ");
+    console.warn(`config: unset env var(s) resolved empty: ${names}`);
+  }
+  if (warnings.length > 0) {
+    return Object.freeze({ ...validated, loadWarnings: warnings });
+  }
+  return validated;
+}
+
+/**
+ * Report provider fields that are read by exactly one provider `type` and were
+ * set on a provider of a different type — they validate but are silently
+ * ignored (see `router.ts`: `countTokens` is wired only for type "anthropic";
+ * `strictTools` and `zaiWire` only for type "openai"). Returns one message per
+ * misplaced field naming the field, the provider, and the reason. Emitted as
+ * load warnings (non-fatal) by {@link configFromText}, so they surface in
+ * /status.json, /api/config/status, and doctor.
+ */
+function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
+  const warnings: string[] = [];
+  for (const [key, p] of Object.entries(config.providers.external)) {
+    if (p.type !== "openai" && p.zaiWire !== undefined) {
+      warnings.push(
+        `providers.${key}.zaiWire is set but ignored on a type "${p.type}" provider (zaiWire is only read for type "openai")`,
+      );
+    }
+    if (p.type !== "openai" && p.strictTools === true) {
+      warnings.push(
+        `providers.${key}.strictTools is set but ignored on a type "${p.type}" provider (strictTools is only read for type "openai")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.countTokens === true) {
+      warnings.push(
+        `providers.${key}.countTokens is set but ignored on a type "${p.type}" provider (countTokens is only read for type "anthropic")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.passthroughOutputConfig === true) {
+      warnings.push(
+        `providers.${key}.passthroughOutputConfig is set but ignored on a type "${p.type}" provider (passthroughOutputConfig is only read for type "anthropic")`,
+      );
+    }
+    if (p.type !== "anthropic" && p.mapThinkingDisabledToLow === true) {
+      warnings.push(
+        `providers.${key}.mapThinkingDisabledToLow is set but ignored on a type "${p.type}" provider (mapThinkingDisabledToLow is only read for type "anthropic")`,
+      );
+    }
+  }
+  return warnings;
+}
+
+/**
+ * Warn (load-time only; validateConfig must stay warning-free) about
+ * virtualModels entries dropped by validation — unparseable ids, nested
+ * `virtual.` tiers, non-strings. The root cause of an empty-after-interpolation
+ * entry is already covered by the missing-env warning.
+ */
+function warnDroppedVirtualEntries(parsed: unknown, validated: ProxyConfig): void {
+  if (!isRecord(parsed) || !isRecord(parsed.virtualModels)) return;
+  for (const [tier, entries] of Object.entries(parsed.virtualModels)) {
+    if (!Array.isArray(entries)) continue;
+    const kept = validated.virtualModels?.[tier] ?? [];
+    for (const entry of entries) {
+      if (typeof entry === "string" && !kept.includes(entry)) {
+        console.warn(`config: virtualModels["${tier}"] dropped unusable entry "${entry}"`);
+      }
+    }
+  }
+}
+
+/**
+ * Load, interpolate, and validate config from a JSONC file. Strict: a missing
+ * file throws (callers wanting boot resilience use {@link loadConfigResilient}
+ * instead). Missing env info is non-fatal — see {@link configFromText}.
  * @param path Path to the config file.
  * @param env  Environment used for ${ENV} interpolation (defaults to Bun.env).
  */
@@ -549,15 +1522,96 @@ export async function loadConfig(
   if (!(await file.exists())) {
     throw new ConfigError(`Config file not found: ${path}`);
   }
-  const rawText = await file.text();
-  const interpolated = interpolateEnv(stripJsonComments(rawText), env);
-  let parsed: unknown;
+  return configFromText(await file.text(), env, new Set(), `Config file ${path}`);
+}
+
+/**
+ * Last-resort raw config for {@link loadConfigResilient}: boots a zero-provider
+ * proxy (Bedrock absent ⇒ disabled; no external providers) with logging off
+ * (a read-only filesystem must not add a fatal path) and NO inbound key —
+ * validation mints an ephemeral one. Exported for tests.
+ */
+export const DEFAULT_CONFIG_RAW: Record<string, unknown> = Object.freeze({
+  server: Object.freeze({ host: "127.0.0.1", port: 8787 }),
+  inboundAuth: Object.freeze({ keys: Object.freeze([]) }),
+  primaryRegion: "us",
+  profilePreference: "global",
+  refreshIntervalMinutes: 60,
+  claudeFallbackToMantle: false,
+  regions: Object.freeze([Object.freeze({ key: "us", awsRegion: "us-east-1" })]),
+  providers: Object.freeze({}),
+  logging: Object.freeze({ enabled: false }),
+  chatPage: Object.freeze({ enabled: true }),
+});
+
+/** Which fallback tier {@link loadConfigResilient} served a config from. */
+export type ConfigBootSource = "file" | "copied-example" | "example-memory" | "default";
+
+/** stat() a path without throwing; undefined when absent (or stat itself fails). */
+function statFile(path: string): Stats | undefined {
   try {
-    parsed = JSON.parse(interpolated);
-  } catch (err) {
-    throw new ConfigError("Config file is not valid JSON after processing", { cause: err });
+    return statSync(path);
+  } catch {
+    return undefined;
   }
-  return validateConfig(parsed);
+}
+
+export interface ResilientConfigLoad {
+  readonly config: ProxyConfig;
+  readonly source: ConfigBootSource;
+}
+
+/**
+ * Boot-resilient config load — the server's entry point. Never fails for
+ * missing files or missing environment info; only structural errors in an
+ * EXISTING config file propagate (a broken operator edit should still be loud).
+ *
+ * Tiers, in order: the config file itself → copy config.example.jsonc next to
+ * it (best effort, skipped on read-only fs / directory at the path) → the
+ * example in memory → {@link DEFAULT_CONFIG_RAW} (zero providers).
+ *
+ * A DIRECTORY at `path` is the Docker bind-mount artifact (compose creates one
+ * when the host file is missing) — never written through; reported so the
+ * operator can fix it host-side.
+ */
+export async function loadConfigResilient(
+  path: string,
+  env: Record<string, string | undefined> = Bun.env,
+): Promise<ResilientConfigLoad> {
+  const stat = statFile(path);
+  if (stat?.isFile()) {
+    return { config: await loadConfig(path, env), source: "file" };
+  }
+
+  if (stat?.isDirectory()) {
+    console.warn(
+      `config: ${path} is a directory (Docker bind-mount artifact? delete it on the host and re-create the file) — not writing through it`,
+    );
+  } else {
+    console.warn(`config: ${path} not found`);
+  }
+
+  const examplePath = join(dirname(path), "config.example.jsonc");
+  if (statFile(examplePath)?.isFile()) {
+    const exampleText = await Bun.file(examplePath).text();
+    // Best-effort seed so the next boot (and the CLI) find a real file; a
+    // read-only fs or a directory at `path` just falls back to in-memory.
+    if (!stat) {
+      try {
+        copyFileSync(examplePath, path);
+        console.warn(`config: created ${path} from config.example.jsonc`);
+        return { config: await loadConfig(path, env), source: "copied-example" };
+      } catch {
+        console.warn(`config: could not create ${path} from example — loading example in memory`);
+      }
+    }
+    console.warn("config: loading config.example.jsonc in memory (no file written)");
+    const config = await configFromText(exampleText, env, new Set(), "config.example.jsonc");
+    return { config, source: "example-memory" };
+  }
+
+  console.warn("config: no config file or example found — booting a minimal built-in config");
+  return { config: validateConfig(DEFAULT_CONFIG_RAW), source: "default" };
 }
 
 /**
@@ -626,6 +1680,35 @@ export function serializeConfig(
   const exact = (s: string): string => (refs.length ? restoreExact(s, refs) : s);
   const embed = (s: string): string => (refs.length ? restoreEmbedded(s, refs) : s);
 
+  /**
+   * Pool serialization rule: a one-entry pool with the default (or no) label
+   * AND no display name round-trips as a flat `credential:` — byte-identical
+   * to every existing single-key config, so a UI save churns nothing. A
+   * labeled/named singleton or a multi-entry pool serializes as a
+   * `credentials` array (labels + names preserved, secrets restored to
+   * ${VAR} refs per entry). An empty pool round-trips as `credential: ""`
+   * (the "${VAR:-}" unset form — next boot still loads).
+   */
+  const serializePool = (pool: readonly CredentialPoolEntry[]): Record<string, unknown> => {
+    if (pool.length === 0) return { credential: "" };
+    if (pool.length === 1) {
+      const only = pool[0] as CredentialPoolEntry;
+      if (
+        (only.label === undefined || only.label === DEFAULT_POOL_LABEL) &&
+        only.name === undefined
+      ) {
+        return { credential: exact(only.credential) };
+      }
+    }
+    return {
+      credentials: pool.map((e) => ({
+        credential: exact(e.credential),
+        ...(e.label ? { label: e.label } : {}),
+        ...(e.name ? { name: e.name } : {}),
+      })),
+    };
+  };
+
   // Bedrock is optional: an absent block serializes with no `bedrock` key, and
   // a present-with-empty credential round-trips as "" (never as a strict
   // `${VAR}` ref — buildEnvRefMap skips empty env values, so the next boot of
@@ -643,35 +1726,102 @@ export function serializeConfig(
     };
   }
   for (const [key, p] of Object.entries(config.providers.external)) {
+    // Regions round-trip in full (secrets restored to ${VAR} refs like the
+    // provider level); computed `inactiveReason` is never written.
+    const regions = p.regions
+      ? Object.fromEntries(
+          Object.entries(p.regions).map(([regionKey, r]) => [
+            regionKey,
+            {
+              modelsUrl: embed(r.modelsUrl),
+              ...(r.hostTemplate ? { hostTemplate: r.hostTemplate } : {}),
+              ...(r.basePath ? { basePath: r.basePath } : {}),
+              ...(r.workspaceId !== undefined ? { workspaceId: exact(r.workspaceId) } : {}),
+              ...(r.region !== undefined ? { region: r.region } : {}),
+              // Region-owned pool (absent = inherit the provider pool: emit nothing).
+              ...(r.credentials !== undefined ? serializePool(r.credentials) : {}),
+              ...(r.billingMode ? { billingMode: r.billingMode } : {}),
+            },
+          ]),
+        )
+      : undefined;
     providers[key] = {
       type: p.type,
-      credential: exact(p.credential),
+      ...serializePool(p.credentials),
       auth: p.auth,
-      ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
+      // Fields validation requires for this provider's shape are ALWAYS
+      // emitted — including when they resolved EMPTY (a degraded provider:
+      // unset env ref). Omitting an empty-but-required field would make the
+      // UI round-trip (GET -> POST) trip the absent-field structural assert,
+      // so an operator could not save the config at all. Genuinely absent
+      // fields (no hostTemplate, regions-only shapes) stay omitted.
+      ...((p.baseUrl !== "" || p.regions === undefined) && p.baseUrl !== undefined
+        ? { baseUrl: p.baseUrl }
+        : {}),
       ...(p.hostTemplate ? { hostTemplate: p.hostTemplate } : {}),
       ...(p.basePath ? { basePath: p.basePath } : {}),
-      ...(p.workspaceId ? { workspaceId: exact(p.workspaceId) } : {}),
-      ...(p.region ? { region: p.region } : {}),
+      ...(p.workspaceId !== undefined ? { workspaceId: exact(p.workspaceId) } : {}),
+      ...(p.region !== undefined ? { region: p.region } : {}),
       countTokens: p.countTokens,
-      modelsUrl: embed(p.modelsUrl),
+      ...(p.strictTools ? { strictTools: true } : {}),
+      ...(p.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+      ...(p.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(p.accountScoped ? { accountScoped: true } : {}),
+      // zaiWire regex sources round-trip verbatim (model research, not a secret).
+      ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
+      ...(p.modelsUrl !== "" || p.regions === undefined ? { modelsUrl: embed(p.modelsUrl) } : {}),
+      ...(regions ? { regions } : {}),
     };
   }
   return {
     server: { host: config.server.host, port: config.server.port },
-    inboundAuth: { keys: config.inboundAuth.keys.map((k) => exact(k)) },
+    inboundAuth: {
+      keys: config.inboundAuth.keys.map((k) =>
+        // Save path: an ephemeral key is a process artifact — write the bare
+        // ref so it is never persisted and the next boot re-mints. Display
+        // path (no env): keep the literal so the operator can copy it.
+        env !== undefined && isEphemeralInboundKey(k) ? "${PROXY_INBOUND_KEY}" : exact(k),
+      ),
+    },
     primaryRegion: config.primaryRegion,
     profilePreference: config.profilePreference,
     refreshIntervalMinutes: config.refreshIntervalMinutes,
     claudeFallbackToMantle: config.claudeFallbackToMantle,
     regions: config.regions.map((r) => ({ key: r.key, awsRegion: r.awsRegion })),
     providers,
+    maxFailoverAttempts: config.maxFailoverAttempts,
+    servingChangePing: config.servingChangePing,
+    // Tier lists round-trip verbatim (model ids are not secrets; availability
+    // filtering happens at routing time, never at serialization).
+    ...(config.virtualModels ? { virtualModels: config.virtualModels } : {}),
     logging: {
       enabled: config.logging.enabled,
       dir: config.logging.dir,
       systemDir: config.logging.systemDir,
       sessionDir: config.logging.sessionDir,
+      captureTimeoutMs: config.logging.captureTimeoutMs,
+      compression: {
+        enabled: config.logging.compression.enabled,
+        // Accepted-and-ignored: preserved verbatim so a UI save never drops a
+        // key an on-disk config still carries.
+        minAgeMinutes: config.logging.compression.minAgeMinutes,
+      },
+      capture: {
+        systemPrompts: config.logging.capture.systemPrompts,
+        chatTurns: config.logging.capture.chatTurns,
+      },
+      retentionDays: config.logging.retentionDays,
+      maxTurnBytes: config.logging.maxTurnBytes,
+      inFlightBudgetBytes: config.logging.inFlightBudgetBytes,
+      indexFlushMs: config.logging.indexFlushMs,
+      zstdLevel: config.logging.zstdLevel,
     },
     chatPage: { enabled: config.chatPage.enabled },
+    limits: {
+      maxMessages: config.limits.maxMessages,
+      maxContentBlocksPerMessage: config.limits.maxContentBlocksPerMessage,
+      maxTools: config.limits.maxTools,
+    },
   };
 }
 

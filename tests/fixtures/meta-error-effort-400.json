@@ -1,0 +1,7 @@
+{
+  "error": {
+    "message": "unsupported `output_config.effort` value `bogus`",
+    "type": "invalid_request_error"
+  },
+  "type": "error"
+}

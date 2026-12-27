@@ -11,6 +11,7 @@
  * Only the outbound fetch boundary is mocked; the translation logic is real.
  */
 import { describe, expect, test } from "bun:test";
+import { UpstreamError } from "../src/errors.ts";
 import { handleConverseMessages } from "../src/paths/converse.ts";
 import { handleMantleMessages } from "../src/paths/mantle.ts";
 import {
@@ -18,6 +19,7 @@ import {
   handlePassthroughMessages,
 } from "../src/paths/passthrough.ts";
 import type { RouteTarget } from "../src/router.ts";
+import { errorResponse } from "../src/server.ts";
 import { installFetchMock, readFixtureBase64, readFixtureText } from "./helpers/fetch-mock.ts";
 
 const inbound = { get: (n: string) => (n === "anthropic-version" ? "2023-06-01" : null) };
@@ -65,6 +67,28 @@ function passthroughRoute(): RouteTarget {
     countTokensPath: `${base}/count_tokens`,
     invocationId: "anthropic.claude-sonnet",
     isAnthropic: true,
+  };
+}
+
+/** Meta Model API passthrough target (external Anthropic-compatible). */
+function metaRoute(
+  opts: { passthroughOutputConfig?: boolean; mapThinkingDisabledToLow?: boolean } = {},
+): RouteTarget {
+  const base = "https://api.meta.ai/v1/messages";
+  return {
+    provider: "meta",
+    backend: "anthropic",
+    translationPath: "passthrough",
+    awsRegion: "",
+    origin: "https://api.meta.ai",
+    path: base,
+    streamPath: base,
+    countTokensPath: `${base}/count_tokens`,
+    invocationId: "muse-ember-1.1",
+    isAnthropic: true,
+    externalAnthropic: true,
+    ...(opts.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+    ...(opts.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
   };
 }
 
@@ -143,8 +167,10 @@ describe("Path M (Mantle/OpenAI) fixture round-trips", () => {
       const json = (await res.json()) as Record<string, unknown>;
       expect(json.type).toBe("message");
       const content = json.content as Array<{ type: string; text?: string }>;
-      expect(content[0]?.type).toBe("text");
-      expect(content[0]?.text).toContain("hello fixture");
+      // This fixture was captured from a reasoning model, so a thinking block
+      // (R2) precedes the text block (R4 ordering). Assert on the text block.
+      const textBlock = content.find((b) => b.type === "text");
+      expect(textBlock?.text).toContain("hello fixture");
       expect(json.stop_reason).toBe("end_turn");
       const usage = json.usage as Record<string, number>;
       expect(usage.input_tokens).toBe(13);
@@ -193,6 +219,43 @@ describe("Path M (Mantle/OpenAI) fixture round-trips", () => {
       const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
       expect(sent.stream).toBe(true);
       expect(sent.stream_options).toEqual({ include_usage: true });
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("R1: streaming reasoning -> thinking block emitted FIRST (real fixture)", async () => {
+    const bytes = new TextEncoder().encode(readFixtureText("openai-reasoning-stream.sse"));
+    const mock = installFetchMock({ stream: bytes, chunks: 9 });
+    try {
+      const res = await handleMantleMessages(mantleRoute(), "tok", { ...textReq, stream: true });
+      const sse = await res.text();
+      // A thinking block is opened and fed thinking_delta(s).
+      expect(sse).toContain('"content_block":{"type":"thinking"');
+      expect(sse).toContain('"type":"thinking_delta"');
+      // No fabricated signature for unsigned OpenAI-origin reasoning.
+      expect(sse).not.toContain("signature_delta");
+      // Ordering: the thinking block_start precedes any text block_start.
+      const thinkAt = sse.indexOf('"content_block":{"type":"thinking"');
+      const textAt = sse.indexOf('"content_block":{"type":"text"');
+      expect(thinkAt).toBeGreaterThanOrEqual(0);
+      if (textAt >= 0) expect(thinkAt).toBeLessThan(textAt);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("R2: non-streaming reasoning -> thinking block first (real fixture)", async () => {
+    const mock = installFetchMock({ text: readFixtureText("openai-reasoning-text.json") });
+    try {
+      const res = await handleMantleMessages(mantleRoute(), "tok", textReq);
+      const json = (await res.json()) as Record<string, unknown>;
+      const content = json.content as Array<{ type: string; thinking?: string }>;
+      expect(content[0]?.type).toBe("thinking");
+      expect(typeof content[0]?.thinking).toBe("string");
+      expect((content[0]?.thinking ?? "").length).toBeGreaterThan(0);
+      // Unsigned: no signature key fabricated.
+      expect(content[0] && "signature" in content[0]).toBe(false);
     } finally {
       mock.restore();
     }
@@ -326,6 +389,135 @@ describe("Path P (passthrough) fixture round-trips", () => {
       await expect(
         handlePassthroughMessages(passthroughRoute(), inbound, "tok", textReq),
       ).rejects.toThrow();
+    } finally {
+      mock.restore();
+    }
+  });
+});
+
+/**
+ * Meta Model API `output_config` capability (Path P) — replays REAL captured
+ * upstream responses (scripts/capture-fixtures.ts `CAPTURE_META_ONLY=1`):
+ *   - meta-messages.json                    200 with output_config.effort "max"
+ *   - meta-error-effort-400.json            400 for an invalid effort value
+ *   - meta-error-thinking-disabled-400.json 400 for thinking:{type:"disabled"}
+ */
+describe("Path P output_config capability (Meta Model API fixtures)", () => {
+  test("meta with passthroughOutputConfig: output_config reaches upstream; valid effort -> 200", async () => {
+    const mock = installFetchMock({ text: readFixtureText("meta-messages.json") });
+    try {
+      const res = await handlePassthroughMessages(
+        metaRoute({ passthroughOutputConfig: true }),
+        inbound,
+        "tok",
+        { ...textReq, max_tokens: 1024, output_config: { effort: "max" } },
+      );
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as Record<string, unknown>;
+      expect(json.type).toBe("message");
+      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
+      expect(sent.model).toBe("muse-ember-1.1");
+      expect(sent.output_config).toEqual({ effort: "max" });
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("without the flag (bedrock/other providers): output_config is still stripped", async () => {
+    const mock = installFetchMock({ text: readFixtureText("meta-messages.json") });
+    try {
+      const res = await handlePassthroughMessages(metaRoute(), inbound, "tok", {
+        ...textReq,
+        output_config: { effort: "max" },
+      });
+      expect(res.status).toBe(200);
+      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
+      expect("output_config" in sent).toBe(false);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("bogus effort is forwarded and the upstream 400 is relayed untouched", async () => {
+    const mock = installFetchMock({
+      status: 400,
+      text: readFixtureText("meta-error-effort-400.json"),
+      headers: { "content-type": "application/json" },
+    });
+    try {
+      let caught: unknown;
+      try {
+        await handlePassthroughMessages(
+          metaRoute({ passthroughOutputConfig: true }),
+          inbound,
+          "tok",
+          { ...textReq, output_config: { effort: "bogus" } },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(UpstreamError);
+      const err = caught as UpstreamError;
+      expect(err.status).toBe(400);
+      expect(err.message).toBe("Upstream 400");
+      expect(err.upstreamBody ?? "").toContain("unsupported `output_config.effort` value `bogus`");
+      // The field was NOT stripped — the 400 is Meta's own verdict.
+      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
+      expect(sent.output_config).toEqual({ effort: "bogus" });
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("thinking disabled (mapping off): marked upstream error class, HTTP 400 not 500", async () => {
+    const mock = installFetchMock({
+      status: 400,
+      text: readFixtureText("meta-error-thinking-disabled-400.json"),
+      headers: { "content-type": "application/json" },
+    });
+    try {
+      let caught: unknown;
+      try {
+        await handlePassthroughMessages(
+          metaRoute({ passthroughOutputConfig: true }),
+          inbound,
+          "tok",
+          { ...textReq, thinking: { type: "disabled" } },
+        );
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(UpstreamError);
+      const err = caught as UpstreamError;
+      expect(err.status).toBe(400);
+      expect(err.upstreamErrorClass).toBe("reasoning_disabled_unsupported");
+      expect(err.upstreamBody ?? "").toContain("reasoning_effort 'none' is not supported");
+      // The relayed client response stays a 4xx — never silently a 5xx.
+      const res = errorResponse(err);
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error?: { type?: string } };
+      expect(body.error?.type).toBe("api_error");
+      // thinking was forwarded verbatim (mapping flag absent).
+      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
+      expect(sent.thinking).toEqual({ type: "disabled" });
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("thinking disabled with mapThinkingDisabledToLow: rewritten to effort low, 200", async () => {
+    const mock = installFetchMock({ text: readFixtureText("meta-messages.json") });
+    try {
+      const res = await handlePassthroughMessages(
+        metaRoute({ passthroughOutputConfig: true, mapThinkingDisabledToLow: true }),
+        inbound,
+        "tok",
+        { ...textReq, max_tokens: 1024, thinking: { type: "disabled" } },
+      );
+      expect(res.status).toBe(200);
+      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
+      expect("thinking" in sent).toBe(false);
+      expect(sent.output_config).toEqual({ effort: "low" });
     } finally {
       mock.restore();
     }

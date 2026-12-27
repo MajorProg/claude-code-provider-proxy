@@ -3,7 +3,7 @@
  * the errorMessage helper.
  */
 import { afterEach, describe, expect, test } from "bun:test";
-import { errorMessage, logger, newRequestId } from "../src/logging/logger.ts";
+import { errorMessage, logger, newRequestId, parseLevel } from "../src/logging/logger.ts";
 
 // Capture console output for assertions.
 function capture(fn: () => void): string[] {
@@ -42,6 +42,17 @@ describe("logger", () => {
   test("error level always emits (default level is info)", () => {
     const out = capture(() => logger.error("err-line"));
     expect(out.some((l) => l.includes("err-line"))).toBe(true);
+  });
+});
+
+describe("parseLevel", () => {
+  test("accepts valid levels case-insensitively and falls back to info", () => {
+    expect(parseLevel("DEBUG")).toBe("debug");
+    expect(parseLevel("warn")).toBe("warn");
+    expect(parseLevel("error")).toBe("error");
+    expect(parseLevel("info")).toBe("info");
+    expect(parseLevel(undefined)).toBe("info");
+    expect(parseLevel("verbose")).toBe("info");
   });
 });
 

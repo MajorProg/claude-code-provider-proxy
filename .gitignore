@@ -10,12 +10,16 @@ config.local.json
 config.local.jsonc
 .env
 .env.*
+.env*
 !.env.example
+# NAS access credentials (scratch file, contains secrets)
+.nas
 
 # Logs / temp
 *.log
 /tmp/
 logs/
+logs.archive-*/
 
 # OS
 .DS_Store
