@@ -6,8 +6,10 @@
  * backed up (timestamped) before any change, so a user's prior configuration
  * is never lost.
  *
- * The base URL is always 127.0.0.1: Claude Code runs on the same host as the
- * proxy in both local and Docker run modes.
+ * The base URL defaults to 127.0.0.1 (Claude Code on the same host as the
+ * proxy) but can point at a remote proxy (e.g. a NAS on the LAN) — see
+ * `resolveClaudeBaseUrl` in ./index.ts (--base-url flag > .env
+ * CLAUDE_BASE_URL > http://127.0.0.1:<PORT>).
  *
  * Also pins ANTHROPIC_DEFAULT_SONNET_MODEL / ANTHROPIC_DEFAULT_HAIKU_MODEL /
  * ANTHROPIC_DEFAULT_OPUS_MODEL / ANTHROPIC_DEFAULT_FABLE_MODEL to the same

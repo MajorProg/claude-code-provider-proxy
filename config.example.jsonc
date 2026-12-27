@@ -89,6 +89,16 @@
       // WHOLE pool at once instead of cascading one 429 per key. Leave this
       // OFF for pools that span multiple accounts.
       "accountScoped": false,
+      // Optional context-window guard (external providers only): a model
+      // matching a rule's RegExp pattern is SKIPPED for a request whose
+      // estimated input size exceeds `tokens`. The estimate is a cheap
+      // heuristic — ceil(inbound JSON bytes / 4) × 1.1 — so it overcounts
+      // JSON scaffolding/tool schemas/base64 images and ignores the output
+      // reservation; set `tokens` with headroom. When no candidate fits,
+      // the proxy answers 413 naming the estimate. Absent = no guard.
+      // "contextWindows": [
+      //   { "pattern": "^glm-5\\.3-flash", "tokens": 128000 }
+      // ],
       "auth": "bearer",
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
@@ -170,7 +180,10 @@
     // passthroughOutputConfig forwards it instead of stripping; the reasoning
     // models cannot disable reasoning, so mapThinkingDisabledToLow rewrites
     // a client `thinking:{type:"disabled"}` to `output_config.effort:"low"`.
-    // Inert until META_API_KEY is set.
+    // Optional "defaultOutputConfigEffort" ("low"|"medium"|"high"|"xhigh"|"max")
+    // sets the effort used when the client sends neither output_config.effort
+    // nor the ccpp_reasoning_effort extension (left unset here; upstream default
+    // then applies). Inert until META_API_KEY is set.
     "meta": {
       "type": "anthropic",
       "credential": "${META_API_KEY:-}",
@@ -256,6 +269,25 @@
     "maxTools": 1000
   },
 
+  // Optional threshold-triggered context pruning (tokenOptimization). OFF by
+  // default (omit the block). When enabled, a /v1/messages request whose cheap
+  // size estimate (JSON bytes / 4) exceeds compactAboveTokens has OLD turns
+  // compacted deterministically before dispatch: thinking/redacted_thinking
+  // blocks are stripped from assistant turns older than the last
+  // keepRecentAssistantTurns, and oversized old tool_result bodies are replaced
+  // by a head+tail placeholder ([ccpp-pruned <bytes> bytes sha256:<8>] ...).
+  // Below the threshold the body is forwarded untouched, so the provider
+  // prompt-cache prefix stays stable. Applies to the message path only (never
+  // count_tokens); turn capture still records the original request.
+  "tokenOptimization": {
+    "enabled": false,
+    "compactAboveTokens": 150000,
+    "keepRecentAssistantTurns": 2,
+    "pruneOldToolResults": true,
+    "maxOldToolResultChars": 2000,
+    "stripOldThinking": true
+  },
+
   // Virtual model tiers (docs/VIRTUAL_MODELS.md): quality-tier aliases Claude Code
   // pins its env vars to (see .env.example). Each tier resolves to the FIRST
   // currently-available candidate; on 401/403/429 or connect failure before
@@ -289,6 +321,29 @@
   // (pool keys of candidate 1 + candidates 2..n), or later keys/candidates
   // are never tried.
   "maxFailoverAttempts": 8,
+
+  // Session-sticky candidate affinity (default TRUE — omit to enable):
+  // a session's last successfully served tier candidate is tried FIRST on
+  // its next request (in-memory LRU, 1000 pins, 60 min TTL), with the full
+  // candidate/key failover behind it. This preserves the upstream
+  // prompt-cache prefix across a session — a mid-session provider switch
+  // forces a full conversation re-ingest. Set false to always walk from the
+  // primary candidate. Inert without an x-claude-code-session-id header.
+  "stickySessions": true,
+
+  // Optional A/B experiment weights per tier: tier -> candidate canonical id
+  // -> positive integer weight (0 = never armed). A session's arm is picked
+  // deterministically by hashing (tier, sessionId) over the total weight and
+  // ordered first; failover still spans every candidate behind the arm, and
+  // with stickySessions on the session then sticks to its arm's candidate.
+  // Unknown tiers/candidates and invalid weights are dropped at load with a
+  // warning. Example (currently commented out):
+  // "experiments": {
+  //   "sonnet-like": {
+  //     "deepseek.anthropic.global.deepseek-flash": 1,
+  //     "meta.anthropic.global.muse-ember-1.1": 1
+  //   }
+  // },
 
   // Audible terminal alert when the serving ACCOUNT changes (failover to the
   // next key, cooldown expiry reinstating a key, a tier shifting providers):

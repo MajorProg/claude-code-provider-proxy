@@ -24,7 +24,10 @@ import {
 import { route } from "../src/router.ts";
 import { providerLiveEnabled } from "./helpers/live.ts";
 
-function metaConfig(mapThinkingDisabled: boolean): ProxyConfig {
+function metaConfig(
+  mapThinkingDisabled: boolean,
+  defaultEffort?: "low" | "medium" | "high" | "xhigh" | "max",
+): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: ["test"] },
@@ -50,6 +53,7 @@ function metaConfig(mapThinkingDisabled: boolean): ProxyConfig {
         countTokens: true,
         passthroughOutputConfig: true,
         ...(mapThinkingDisabled ? { mapThinkingDisabledToLow: true } : {}),
+        ...(defaultEffort ? { defaultOutputConfigEffort: defaultEffort } : {}),
         modelsUrl: "https://api.meta.ai/v1/models",
       },
     },
@@ -80,6 +84,17 @@ describe("Meta Model API routing (unit)", () => {
     // Capability flags ride the route (opt-in output_config passthrough + mapping).
     expect(t.passthroughOutputConfig).toBe(true);
     expect(t.mapThinkingDisabledToLow).toBe(true);
+    // No defaultOutputConfigEffort configured on CONFIG -> absent on the route.
+    expect(t.defaultOutputConfigEffort).toBeUndefined();
+  });
+
+  test("defaultOutputConfigEffort rides the route when configured", () => {
+    const t = route(
+      metaConfig(true, "high"),
+      new Catalog([]),
+      parseCanonicalId(`meta.anthropic.global.${LIVE_MODEL}`),
+    );
+    expect(t.defaultOutputConfigEffort).toBe("high");
   });
 
   test("capability flags default off when omitted from the provider config", () => {

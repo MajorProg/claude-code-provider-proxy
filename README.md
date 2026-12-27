@@ -128,6 +128,22 @@ bun run cli <command> [--local|--docker] [--rotate]
 **Mode selection:** pass `--local` or `--docker`. With neither, the CLI uses
 Docker if it's installed, otherwise local.
 
+**Claude Code base URL (`--base-url` / `CLAUDE_BASE_URL`):** by default
+`setup` / `config-claude` write `ANTHROPIC_BASE_URL: http://127.0.0.1:<PORT>`
+(Claude Code on the same host as the proxy). If Claude Code instead talks to a
+remote proxy (e.g. a NAS at `http://192.168.1.90:8787`), point it there —
+persistently via `CLAUDE_BASE_URL` in `.env`, or for a single run via the flag
+— so re-running `config-claude` doesn't overwrite the URL back to localhost:
+
+```bash
+bun run cli config-claude --base-url http://192.168.1.90:8787
+# persistent equivalent: CLAUDE_BASE_URL=http://192.168.1.90:8787  (in .env)
+```
+
+Precedence: `--base-url` flag > `CLAUDE_BASE_URL` in `.env` > the
+`http://127.0.0.1:<PORT>` default. The value must be a valid `http://` or
+`https://` URL (a trailing `/` is stripped).
+
 **Before first launch**, edit `.env`:
 
 - `BEDROCK_API_KEY` — **optional**. Your long-term AWS Bedrock API key

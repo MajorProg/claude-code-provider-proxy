@@ -108,8 +108,10 @@ ids alongside real ones; the registry page shows each tier's current resolution.
 2. For each candidate, its provider's key pool in config order.
 3. Serve the first (candidate × key) combination that succeeds; see failover.
 
-**Always primary first, with a 429 cooldown (implemented).** Every request
-re-walks the list from the top — EXCEPT keys currently in cooldown: a 429
+**Primary first, with two session-scoped exceptions (implemented).** Every
+request re-walks the list from the top — EXCEPT a session's preferred
+candidate (below) is moved to the front, and keys currently in cooldown are
+skipped: a 429
 marks the (provider, key-label) pair degraded — until the quota-reset time
 when the 429 body names one (z.ai 1310 `"Your limit will reset at <UTC
 stamp>"` — parsed via `parseQuotaResetAt`, clamped to 1h so a recharged
@@ -122,6 +124,47 @@ request against a fully-cooled provider gets an actionable 404 ("all keys in
 429 cooldown; retry shortly"). The cooldown TTL is the reinstate mechanism —
 a recovered key returns to primary automatically. 401/403 never start a
 cooldown (those are mis-configured keys, not quota).
+
+### Session-sticky affinity + experiment arms (implemented)
+
+Both key off the inbound `x-claude-code-session-id` header (absent ⇒ the
+plain config order above, byte-identical to the pre-affinity behavior) and
+both only REORDER — the full attempt set (every candidate × key, cooldowns
+applied) always remains behind the preferred candidate.
+
+- **Sticky affinity** (`stickySessions`, default **true**; `false`
+  serializes, absent means true). A bounded in-memory LRU+TTL store
+  (`SessionAffinityStore`, src/session-affinity.ts: 1000 pins, 60 min TTL
+  from the last successful serve, shared across hot-reloads) remembers
+  `(sessionId, tier) → servedModel`. On the next request of that session the
+  pinned candidate's attempts go first — its prompt-cache prefix stays warm,
+  whereas a mid-session provider switch forces a full conversation
+  re-ingest. Recorded on success only; a pin that is no longer configured,
+  no longer routable, or fully cooled is ignored. `count_tokens` neither
+  reads a pin for recording nor records one.
+- **Experiment arms** (`experiments` config: tier → candidate id → positive
+  integer weight). A session's arm is `fnv1a32(tier + sessionId)` bucketed
+  over the tier's total positive weight (`selectExperimentArm`): the same
+  session always lands on the same arm, different sessions split in weight
+  proportion, and the arm candidate is ordered first with normal failover
+  behind it. With sticky on, the first successful serve pins the session to
+  its arm's candidate naturally. Unknown tiers/candidates and
+  negative/non-integer weights are dropped at load with a warning
+  (`droppedExperimentWarnings`); structural type errors fail fast.
+
+### Context-window guard (implemented)
+
+A provider may declare `contextWindows: [{pattern, tokens}]` (external
+providers only, validated RegExp + positive tokens). At route time the
+smallest matching `tokens` rides on the `RouteTarget`
+(`contextWindowTokens`); the failover engine skips a candidate whose window
+is smaller than the request's estimated input size —
+`ceil(inbound JSON bytes / 4) × 1.1` (`estimateInputTokensFromBytes`), a
+deliberately conservative heuristic (it counts JSON scaffolding, tool
+schemas and base64 payloads as text and ignores output reservation — set
+rule tokens with headroom). When NO candidate fits, the request answers
+**413 `request_too_large`** naming the estimate instead of burning a billed
+generation the upstream would reject.
 
 ## Request-time failover (decided)
 

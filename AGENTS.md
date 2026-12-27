@@ -101,6 +101,11 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   builder `buildClaudeEnv` in `src/cli/claude.ts` is the testable seam), never
   in `src/`. `ANTHROPIC_SMALL_FAST_MODEL` is deprecated upstream — kept only as
   a legacy fallback while `.env` still carries it.
+  The Claude Code base URL written by `setup`/`config-claude` resolves
+  `--base-url <url>` flag > `.env` `CLAUDE_BASE_URL` > `http://127.0.0.1:<PORT>`
+  (`resolveClaudeBaseUrl` in `src/cli/index.ts`; validated http(s), trailing
+  `/` stripped) — set the flag/env form when Claude Code talks to a remote
+  proxy (e.g. a NAS) so re-running `config-claude` doesn't reset it to localhost.
 - **Biome** (`biome.json`): 100-char line width — long lines fail lint. `format`
   targets `src/` **and** `tests/`; `lint` targets `src/` only.
 - **tsconfig**: `allowImportingTsExtensions` + `verbatimModuleSyntax` require
@@ -296,7 +301,7 @@ when wiring or debugging a provider.
   sized to cover the shipped 5-key zai pool plus the remaining tier
   candidates; keep it >= the largest tier plan or later keys/candidates are
   never tried),
-  always primary first — except
+  primary first — except a session's preferred candidate (below) and
   keys in the cross-request 429 cooldown (`CredentialCooldownStore` — TTL is
   the quota-reset time parsed from the 429 body when present (z.ai 1308/1310/
   1316-1321 "limit will reset at", clamped to 1h), else 5 min ±45s per-key
@@ -326,6 +331,23 @@ when wiring or debugging a provider.
   `<logging.dir>/cooldown-state.json` (labels + epoch ms only, atomic
   tmp+rename write, loaded at boot; absent/corrupt => warn + fresh — never
   a boot dependency; inside the Docker-mounted ./logs volume).
+  **Session-sticky affinity** (`stickySessions`, default true — only `false`
+  serializes): a bounded in-memory LRU+TTL store (`SessionAffinityStore`,
+  1000 pins, 60 min TTL, survives hot-reloads) pins `(sessionId, tier)` →
+  last successfully served candidate (from the `x-claude-code-session-id`
+  header; absent ⇒ inert) and orders it first next request — a provider
+  switch loses the prompt-cache prefix, so pinning preserves it. Recorded
+  on success only; pure reorder, full failover behind it (count_tokens
+  never records). **Experiment arms** (`experiments`: tier → candidate →
+  positive weight): the arm for `(tier, sessionId)` is a deterministic
+  FNV-1a bucket over the tier's weights, ordered first; sticky then pins
+  the session to its arm naturally. Unknown tiers/candidates/invalid
+  weights drop at load with a warning (structural type errors fail fast).
+  **Context-window guard**: a provider may set `contextWindows`
+  (`[{pattern, tokens}]`, external only) — candidates whose matching window
+  is smaller than the byte-based estimate (`ceil(bytes/4) × 1.1`, a
+  conservative heuristic) are skipped, and when none fits the answer is a
+  clean 413 naming the estimate.
   The serving key's LABEL is logged + stored in
   `TurnRecord.servingKeyLabel` — never the key value. `servingChangePing`
   (config, default off) additionally emits a terminal BEL + marked warn line
@@ -337,6 +359,27 @@ when wiring or debugging a provider.
   the cached subset; the Anthropic face reports `input_tokens` EXCLUDING cached
   reads (subtracted at the emitter, streaming and JSON alike). Converse /
   passthrough are already exclusive and unchanged.
+- **Reasoning-effort controls:** the inbound proxy extension
+  `ccpp_reasoning_effort` (ladder `low|medium|high|xhigh|max`; invalid values
+  logged + ignored) is ALWAYS stripped from outbound bodies. On Path M/zaiWire
+  it maps to z.ai `reasoning_effort` as before. On Path P targets with
+  `passthroughOutputConfig: true` (Meta) it maps to `output_config.effort`;
+  precedence is client `output_config.effort` > `ccpp_reasoning_effort` >
+  thinking-disabled→`low` rewrite (`mapThinkingDisabledToLow`) >
+  `defaultOutputConfigEffort` (new optional provider field, same condition;
+  a misplaced value earns a load warning). Providers without the flag are
+  unchanged (`ccpp_reasoning_effort` simply stripped).
+- **Token optimization (`tokenOptimization` config block, opt-in, default
+  off):** threshold-triggered deterministic context pruning
+  (`src/paths/context-optimizer.ts`) on the message path only (never
+  `count_tokens`; turn capture still records the original). Below
+  `compactAboveTokens` (cheap estimate: JSON bytes/4 over the whole body) the
+  body is forwarded untouched so the ~200k-token prompt-cache prefix stays
+  stable. Above it: old assistant turns (all but the last
+  `keepRecentAssistantTurns`) lose `thinking`/`redacted_thinking` blocks, and
+  oversized old `tool_result` contents are replaced by a deterministic
+  `[ccpp-pruned <bytes> bytes sha256:<8>]` head+tail placeholder (string or
+  text-block-array shape preserved; tool_use pairing never touched; idempotent).
 - **Discovery always uses bearer.** External-provider `/models` discovery sends
   `Authorization: Bearer` regardless of the provider's message-path `auth` —
   some providers reject `x-api-key` on `/models` (`401`), but the OpenAI
