@@ -52,6 +52,7 @@ function metaConfig(
         baseUrl: "https://api.meta.ai",
         countTokens: true,
         passthroughOutputConfig: true,
+        sanitizeUnsupportedServerTools: true,
         ...(mapThinkingDisabled ? { mapThinkingDisabledToLow: true } : {}),
         ...(defaultEffort ? { defaultOutputConfigEffort: defaultEffort } : {}),
         modelsUrl: "https://api.meta.ai/v1/models",
@@ -84,6 +85,7 @@ describe("Meta Model API routing (unit)", () => {
     // Capability flags ride the route (opt-in output_config passthrough + mapping).
     expect(t.passthroughOutputConfig).toBe(true);
     expect(t.mapThinkingDisabledToLow).toBe(true);
+    expect(t.sanitizeUnsupportedServerTools).toBe(true);
     // No defaultOutputConfigEffort configured on CONFIG -> absent on the route.
     expect(t.defaultOutputConfigEffort).toBeUndefined();
   });
@@ -268,6 +270,37 @@ describe.if(providerLiveEnabled("META_API_KEY"))("Meta Model API live (api.meta.
     expect(err.status).toBe(400);
     expect(err.upstreamErrorClass).toBe("reasoning_disabled_unsupported");
   }, 30_000);
+
+  test("web_search server tool with max_uses is sanitized and accepted (live-verified fields)", async () => {
+    const t = route(
+      CONFIG,
+      new Catalog([]),
+      parseCanonicalId(`meta.anthropic.global.${EMBER_MODEL}`),
+    );
+    const res = await handlePassthroughMessages(
+      t,
+      HDR,
+      META_KEY as string,
+      {
+        model: "ignored",
+        max_tokens: 512,
+        messages: [{ role: "user", content: "Reply with exactly one word: OK. Do not search." }],
+        tools: [
+          {
+            type: "web_search_20250305",
+            name: "web_search",
+            max_uses: 3,
+            allowed_domains: ["example.com"],
+            blocked_domains: ["bad.example"],
+          },
+        ],
+      },
+      "x-api-key",
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { type?: string };
+    expect(json.type).toBe("message");
+  }, 60_000);
 
   test("count_tokens returns an input_tokens number", async () => {
     const res = await handlePassthroughCountTokens(

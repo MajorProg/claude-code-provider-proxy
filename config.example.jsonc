@@ -180,6 +180,10 @@
     // passthroughOutputConfig forwards it instead of stripping; the reasoning
     // models cannot disable reasoning, so mapThinkingDisabledToLow rewrites
     // a client `thinking:{type:"disabled"}` to `output_config.effort:"low"`.
+    // sanitizeUnsupportedServerTools strips the web_search fields Meta rejects
+    // (max_uses/allowed_domains/blocked_domains — live-verified 400s) so Claude
+    // Code's WebSearch keeps working, and drops web_fetch_* server tools Meta
+    // rejects in every shape.
     // Optional "defaultOutputConfigEffort" ("low"|"medium"|"high"|"xhigh"|"max")
     // sets the effort used when the client sends neither output_config.effort
     // nor the ccpp_reasoning_effort extension (left unset here; upstream default
@@ -192,6 +196,7 @@
       "countTokens": true,
       "passthroughOutputConfig": true,
       "mapThinkingDisabledToLow": true,
+      "sanitizeUnsupportedServerTools": true,
       "modelsUrl": "https://api.meta.ai/v1/models"
     },
     //

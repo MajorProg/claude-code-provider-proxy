@@ -62,6 +62,12 @@ export interface RouteTarget {
    */
   readonly mapThinkingDisabledToLow?: boolean;
   /**
+   * Path P capability: strip fields Meta-style endpoints reject from
+   * server-side `web_search_*` tools and drop unsupported `web_fetch_*`
+   * server tools (see ExternalProviderConfig.sanitizeUnsupportedServerTools).
+   */
+  readonly sanitizeUnsupportedServerTools?: boolean;
+  /**
    * Path P capability: default `output_config.effort` injected when the client
    * set neither `output_config.effort` nor `ccpp_reasoning_effort`. Only set
    * for external anthropic providers with `passthroughOutputConfig: true`
@@ -238,6 +244,7 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       externalAnthropic: true,
       ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+      ...(provider.sanitizeUnsupportedServerTools ? { sanitizeUnsupportedServerTools: true } : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       ...(provider.passthroughOutputConfig && provider.defaultOutputConfigEffort
         ? { defaultOutputConfigEffort: provider.defaultOutputConfigEffort }

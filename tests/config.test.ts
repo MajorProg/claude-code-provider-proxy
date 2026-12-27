@@ -863,6 +863,13 @@ describe("validateConfig — boolean provider flags fail fast on a non-boolean t
     );
     expect(falsy.providers.external.zai?.passthroughOutputConfig).toBeUndefined();
     expect(falsy.providers.external.zai?.mapThinkingDisabledToLow).toBeUndefined();
+    expect(() => validateConfig(providerRaw({ sanitizeUnsupportedServerTools: "yes" }))).toThrow(
+      /sanitizeUnsupportedServerTools must be a boolean/,
+    );
+    const sanitized = validateConfig(providerRaw({ sanitizeUnsupportedServerTools: true }));
+    expect(sanitized.providers.external.zai?.sanitizeUnsupportedServerTools).toBe(true);
+    const sanitizedFalsy = validateConfig(providerRaw({ sanitizeUnsupportedServerTools: false }));
+    expect(sanitizedFalsy.providers.external.zai?.sanitizeUnsupportedServerTools).toBeUndefined();
   });
 
   test("absent and real booleans still validate (strictTools omitted when falsy)", () => {
@@ -982,12 +989,16 @@ describe("loadConfig — misplaced per-type provider fields warn (non-fatal)", (
       "baseUrl": "https://api.example.com/v1",
       "modelsUrl": "https://api.example.com/v1/models",
       "passthroughOutputConfig": true,
-      "mapThinkingDisabledToLow": true
+      "mapThinkingDisabledToLow": true,
+      "sanitizeUnsupportedServerTools": true
     }`);
     const cfg = await loadConfig(path, {});
     const warnings = cfg.loadWarnings ?? [];
     expect(warnings.some((w) => w.includes("providers.oa.passthroughOutputConfig"))).toBe(true);
     expect(warnings.some((w) => w.includes("providers.oa.mapThinkingDisabledToLow"))).toBe(true);
+    expect(warnings.some((w) => w.includes("providers.oa.sanitizeUnsupportedServerTools"))).toBe(
+      true,
+    );
   });
 
   test('both passthrough flags on type "anthropic" produce no warning', async () => {

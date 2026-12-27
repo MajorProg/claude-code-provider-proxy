@@ -436,6 +436,7 @@ describe("serializeConfig credential pools", () => {
           countTokens: true,
           passthroughOutputConfig: true,
           mapThinkingDisabledToLow: true,
+          sanitizeUnsupportedServerTools: true,
           modelsUrl: "https://api.meta.ai/v1/models",
         },
       },
@@ -443,14 +444,17 @@ describe("serializeConfig credential pools", () => {
     const cfg = validateConfig(base);
     expect(cfg.providers.external.meta?.passthroughOutputConfig).toBe(true);
     expect(cfg.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+    expect(cfg.providers.external.meta?.sanitizeUnsupportedServerTools).toBe(true);
     const out = serializeConfig(cfg, ENV);
     const meta = (out.providers as Record<string, Record<string, unknown>>).meta;
     expect(meta?.passthroughOutputConfig).toBe(true);
     expect(meta?.mapThinkingDisabledToLow).toBe(true);
+    expect(meta?.sanitizeUnsupportedServerTools).toBe(true);
     // Re-validating the serialized output round-trips both flags.
     const again = validateConfig(out);
     expect(again.providers.external.meta?.passthroughOutputConfig).toBe(true);
     expect(again.providers.external.meta?.mapThinkingDisabledToLow).toBe(true);
+    expect(again.providers.external.meta?.sanitizeUnsupportedServerTools).toBe(true);
 
     // Absent flags stay absent (omit-if-false shape).
     const absent = validateConfig({
@@ -470,6 +474,7 @@ describe("serializeConfig credential pools", () => {
     const metaAbsent = (outAbsent.providers as Record<string, Record<string, unknown>>).meta;
     expect("passthroughOutputConfig" in (metaAbsent ?? {})).toBe(false);
     expect("mapThinkingDisabledToLow" in (metaAbsent ?? {})).toBe(false);
+    expect("sanitizeUnsupportedServerTools" in (metaAbsent ?? {})).toBe(false);
   });
 
   test("a labeled or named singleton stays an array; an unlabeled one flattens", () => {
