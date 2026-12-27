@@ -206,5 +206,10 @@ describe("GET /api/logs/analytics", () => {
       days: number;
     };
     expect(junk.days).toBe(7);
+    // An EMPTY days parameter is the default (7), not a clamped 1 (Number("") === 0).
+    const empty = (await (await h(req("/api/logs/analytics?days=", true))).json()) as {
+      days: number;
+    };
+    expect(empty.days).toBe(7);
   });
 });

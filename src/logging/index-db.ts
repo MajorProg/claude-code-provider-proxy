@@ -916,6 +916,21 @@ export class IndexDb {
     return rows.map(toTurnMeta);
   }
 
+  /**
+   * Turn metadata for one session with `requested_at >= sinceIso`, filtered IN
+   * SQL so a range export (today/1h) never scans a session's full history and
+   * decompresses every old body. Same ordering/pagination as {@link listTurns}.
+   */
+  listTurnsSince(sessionId: string, sinceIso: string, opts: ListTurnsOptions = {}): TurnMeta[] {
+    const direction = opts.order === "desc" ? "DESC" : "ASC";
+    const limit = opts.limit ?? -1;
+    const offset = opts.offset ?? 0;
+    const sql = `SELECT ${TURN_COLUMNS} FROM turns
+      WHERE session_id = ? AND requested_at >= ? ORDER BY seq ${direction} LIMIT ? OFFSET ?`;
+    const rows = this.#prep(sql).all(sessionId, sinceIso, limit, offset) as TurnDbRow[];
+    return rows.map(toTurnMeta);
+  }
+
   /** One turn by `(sessionId, seq)`, or null when absent. */
   getTurn(sessionId: string, seq: number): TurnMeta | null {
     const row = this.#prep(SQL_GET_TURN).get(sessionId, seq) as TurnDbRow | null;

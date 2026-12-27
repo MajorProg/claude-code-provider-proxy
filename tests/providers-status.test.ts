@@ -127,7 +127,8 @@ describe("GET /api/providers/status", () => {
     expect("cooldownUntilMs" in (secondary ?? {})).toBe(false);
     expect("last429At" in (secondary ?? {})).toBe(false);
 
-    // A flat single credential contributes one "default"-labeled key.
+    // A flat single credential normalizes to a "default"-labeled pool entry —
+    // the stable identity poolEntryIdentities derives from that label.
     const deepseek = body.providers.find((p) => p.key === "deepseek");
     expect(deepseek?.keys).toEqual([{ label: "default", status: "ok" }]);
 

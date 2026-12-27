@@ -174,13 +174,25 @@ export class CredentialCooldownStore {
    * mutation. Absent/unreadable/corrupt file => start fresh with a warning —
    * persistence is an observability nicety, never a boot dependency.
    */
-  private readonly statePath: string | undefined;
+  private statePath: string | undefined;
   /** True while the last persistence attempt failed (warn once, keep retrying). */
   private persistFailing = false;
 
   constructor(opts: { statePath?: string } = {}) {
     this.statePath = opts.statePath;
     if (this.statePath !== undefined) this.loadFromDisk(this.statePath);
+  }
+
+  /**
+   * Repoint persistence to a new state file (e.g. when `logging.dir` changes on
+   * a hot reload). In-memory cooldowns and quota marks are PRESERVED — only the
+   * file they are next written to changes; the current state is persisted to the
+   * new path immediately. A no-op when the path is unchanged.
+   */
+  setStatePath(statePath: string): void {
+    if (this.statePath === statePath) return;
+    this.statePath = statePath;
+    this.persist();
   }
 
   /** (Re)arm a cooldown entry with its own unref'd expiry timer. */

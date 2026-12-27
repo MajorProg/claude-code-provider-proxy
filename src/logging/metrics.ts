@@ -122,6 +122,10 @@ export class MetricsRegistry {
   readonly #labelKeys = new Set<string>();
   #latencySum = 0;
   #latencyCount = 0;
+  /** Cumulative bytes elided from old context by the token optimizer. */
+  #contextPrunedBytes = 0;
+  /** Number of requests where the token optimizer pruned old context. */
+  #contextPrunedTurns = 0;
 
   /** Zero every counter (tests). */
   reset(): void {
@@ -133,6 +137,8 @@ export class MetricsRegistry {
     this.#labelKeys.clear();
     this.#latencySum = 0;
     this.#latencyCount = 0;
+    this.#contextPrunedBytes = 0;
+    this.#contextPrunedTurns = 0;
   }
 
   /**
@@ -208,6 +214,19 @@ export class MetricsRegistry {
   observeTurn(obs: MetricsObservation): void {
     this.observeRequest(obs);
     this.observeTokens(obs);
+  }
+
+  /**
+   * Record one token-optimizer pruning pass. GLOBAL counters (no labels): the
+   * optimizer runs BEFORE routing resolves the serving provider/model, so the
+   * only honest label would be the requested tier id — which would reintroduce
+   * unbounded client-controlled cardinality. Bytes = bytesBefore - bytesAfter.
+   */
+  observeContextPruned(stats: { bytesBefore: number; bytesAfter: number }): void {
+    const before = nonNegative(stats.bytesBefore);
+    const after = nonNegative(stats.bytesAfter);
+    if (before > after) this.#contextPrunedBytes += before - after;
+    this.#contextPrunedTurns += 1;
   }
 
   /** Render the Prometheus text exposition format (HELP/TYPE + samples). */
@@ -292,6 +311,17 @@ export class MetricsRegistry {
     );
     lines.push("# TYPE ccpp_cooldown_keys gauge");
     lines.push(`ccpp_cooldown_keys ${cooldown}`);
+
+    lines.push(
+      "# HELP ccpp_context_pruned_bytes_total Bytes elided from old context by the token optimizer.",
+    );
+    lines.push("# TYPE ccpp_context_pruned_bytes_total counter");
+    lines.push(`ccpp_context_pruned_bytes_total ${this.#contextPrunedBytes}`);
+    lines.push(
+      "# HELP ccpp_context_pruned_total Requests where the token optimizer pruned old context.",
+    );
+    lines.push("# TYPE ccpp_context_pruned_total counter");
+    lines.push(`ccpp_context_pruned_total ${this.#contextPrunedTurns}`);
 
     return `${lines.join("\n")}\n`;
   }

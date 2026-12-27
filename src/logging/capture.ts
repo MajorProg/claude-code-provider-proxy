@@ -97,11 +97,14 @@ export interface CaptureContext {
   readonly inboundBytes?: number;
   /**
    * The full instruction-surface fingerprint (system + tool schemas + injected
-   * instruction envelopes) this request ran under, when the caller computed it.
-   * Forwarded verbatim onto the {@link TurnRecord} so the turn links to the exact
-   * prompt version; when absent, LogStore falls back to the system-only version.
+   * instruction envelopes) this request ran under. Forwarded verbatim onto the
+   * {@link TurnRecord} so the turn links to the exact prompt version; when
+   * absent, LogStore falls back to the system-only version. Accepts a deferred
+   * thunk so the caller can keep the ~244 KB canonical serialization off the
+   * request/TTFB path — the thunk is only invoked inside the detached capture
+   * task (never synchronously on the response path).
    */
-  readonly promptSurface?: PromptSurface;
+  readonly promptSurface?: PromptSurface | (() => PromptSurface);
   /** Tool-offer trace for the request (offered/dropped tools). Optional. */
   readonly tools?: ToolTrace;
   /**
@@ -247,23 +250,22 @@ function metricsProvider(model: string): string {
 }
 
 /**
- * Record one captured turn into the Prometheus registry. Called once per
- * captured turn at capture completion (stream end included); the server
- * completion hook skips turns that reached capture, so successes count once.
+ * Record one captured turn's TOKEN counters into the Prometheus registry. Called
+ * once per captured turn at capture completion (stream end included). The
+ * request/failover/latency metrics are owned by the SERVER completion hook (the
+ * single owner — see metrics.ts), so a captured success is counted exactly once
+ * across the two seams without a mixed latency definition.
  */
 function observeCapturedTurn(ctx: CaptureContext, turn: TurnRecord): void {
   try {
     const model = turn.modelServed ?? ctx.canonicalModel;
-    metricsRegistry.observeTurn({
+    metricsRegistry.observeTokens({
       provider: metricsProvider(model),
       model,
-      status: 200,
       inputTokens: turn.usage.inputTokens,
       outputTokens: turn.usage.outputTokens,
       cacheReadTokens: turn.cacheReadTokens,
       thinkingTokens: turn.telemetry?.thinkingTokens,
-      latencyMs: turn.latencyMs,
-      failoverAttempts: ctx.failoverAttempts ?? (turn.failover ? 1 : 0),
     });
   } catch {
     // Metrics are best-effort telemetry; never disturb capture.
@@ -661,6 +663,19 @@ export function planContentCapture(
 
 /* ===================== response capture ===================== */
 
+/**
+ * Resolve a {@link CaptureContext.promptSurface} to a concrete
+ * {@link PromptSurface}. A deferred thunk is invoked here — the caller passes a
+ * thunk precisely so this (possibly expensive) canonicalization happens inside
+ * the detached capture task, not on the response path.
+ */
+function resolvePromptSurface(
+  surface: PromptSurface | (() => PromptSurface) | undefined,
+): PromptSurface | undefined {
+  if (surface === undefined) return undefined;
+  return typeof surface === "function" ? surface() : surface;
+}
+
 /** Build and store a turn record from a non-streaming Anthropic response body. */
 async function captureNonStreaming(
   store: LogStore,
@@ -674,6 +689,7 @@ async function captureNonStreaming(
   // survives a shed/truncated body.
   const toolCalls = extractToolCallNames(content);
   const meter = new BodyCapture(budget);
+  const promptSurface = resolvePromptSurface(ctx.promptSurface);
   let stored: unknown[] = [];
   let messages: Pick<TurnRecord, "messages" | "messagesOmitted"> = {
     messages: ctx.messages,
@@ -703,7 +719,7 @@ async function captureNonStreaming(
       streamed: false,
       systemHash,
       ...messages,
-      ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
+      ...(promptSurface ? { promptSurface } : {}),
       ...(ctx.tools ? { tools: ctx.tools } : {}),
       ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
       ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
@@ -961,7 +977,8 @@ export function captureTurn(
   // WAS used for this request, so it still belongs in the prompt library (which
   // is never subject to body retention). Nothing per-turn reaches disk.
   if (!response.ok || !store.capturesTurns()) {
-    if (ctx.promptSurface) store.recordPromptSurface(ctx.promptSurface);
+    const promptSurface = resolvePromptSurface(ctx.promptSurface);
+    if (promptSurface) store.recordPromptSurface(promptSurface);
     return response;
   }
   const contentType = response.headers.get("content-type") ?? "";
@@ -1061,6 +1078,9 @@ function captureStreaming(
     // Admit this capture against the shared budget at stream start (before any
     // await) so a burst of concurrent large streams sheds promptly.
     const acc = new AnthropicStreamAccumulator(budget);
+    // Resolve the (possibly deferred) prompt surface inside the detached task —
+    // never on the response path.
+    const promptSurface = resolvePromptSurface(ctx.promptSurface);
     // `earlyTerminated` marks a GENUINE cut: the capture timeout (hung upstream)
     // or the request-signal abort (client disconnect). It is NOT set by
     // `onClientDone`, which also fires on a normal end-of-stream. A turn cut this
@@ -1137,7 +1157,7 @@ function captureStreaming(
         streamed: true,
         systemHash,
         ...messages,
-        ...(ctx.promptSurface ? { promptSurface: ctx.promptSurface } : {}),
+        ...(promptSurface ? { promptSurface } : {}),
         ...(ctx.tools ? { tools: ctx.tools } : {}),
         ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
         ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),

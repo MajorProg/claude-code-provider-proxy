@@ -188,9 +188,11 @@ describe("captureTurn (non-streaming)", () => {
 
   test("a throwing metrics hook never disturbs capture (best-effort telemetry)", async () => {
     const { store, rec } = stubStore();
-    const registry = metricsRegistry as unknown as { observeTurn: (obs: unknown) => void };
-    const original = registry.observeTurn;
-    registry.observeTurn = () => {
+    // Capture records TOKEN counters (the server hook owns requests); inject the
+    // fault on the exact seam capture calls.
+    const registry = metricsRegistry as unknown as { observeTokens: (obs: unknown) => void };
+    const original = registry.observeTokens;
+    registry.observeTokens = () => {
       throw new Error("metrics boom");
     };
     try {
@@ -209,7 +211,7 @@ describe("captureTurn (non-streaming)", () => {
       // The turn was still recorded; the metrics failure was swallowed.
       expect(rec.turns).toHaveLength(1);
     } finally {
-      registry.observeTurn = original;
+      registry.observeTokens = original;
     }
   });
 });

@@ -137,9 +137,12 @@ describe("describeAuth dev-sigv4 MINT-FAILURE path", () => {
     process.env.AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
   });
   afterEach(() => {
-    // Restore by empty string, never the `delete` operator (noDelete lint).
-    process.env.AWS_ACCESS_KEY_ID = saved.accessKeyId ?? "";
-    process.env.AWS_SECRET_ACCESS_KEY = saved.secretAccessKey ?? "";
+    // Restore EXACTLY: delete when previously unset, else the previous value.
+    if (saved.accessKeyId === undefined) Reflect.deleteProperty(process.env, "AWS_ACCESS_KEY_ID");
+    else process.env.AWS_ACCESS_KEY_ID = saved.accessKeyId;
+    if (saved.secretAccessKey === undefined) {
+      Reflect.deleteProperty(process.env, "AWS_SECRET_ACCESS_KEY");
+    } else process.env.AWS_SECRET_ACCESS_KEY = saved.secretAccessKey;
     mintShouldFail = false;
   });
 

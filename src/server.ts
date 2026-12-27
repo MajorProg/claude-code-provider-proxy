@@ -29,6 +29,7 @@ import { BEDROCK_DEV_SENTINELS } from "./auth/token-provider.ts";
 import {
   type CredentialPoolEntry,
   externalProviderOrigin,
+  type LoggingConfig,
   loadConfigResilient,
   type ProxyConfig,
   saveConfig,
@@ -38,6 +39,7 @@ import {
 import {
   BadRequestError,
   PayloadTooLargeError,
+  ProviderCooldownError,
   ProviderDisabledError,
   ProxyError,
   UnauthorizedError,
@@ -48,13 +50,16 @@ import {
   estimateInputTokensFromBytes,
   executeWithFailover,
   isClientDisconnect,
+  isContextTooLong,
+  isProviderConversionBug,
+  poolEntryIdentities,
 } from "./failover.ts";
 import { renderChatPageHtml } from "./http/chat-page.ts";
 import { renderConfigPageHtml } from "./http/config-page.ts";
 import { renderLogViewerHtml } from "./http/log-viewer-page.ts";
 import { renderProvidersPageHtml } from "./http/providers-page.ts";
 import { buildRegistrySnapshot, renderRegistryHtml } from "./http/registry-page.ts";
-import { preconnectOrigin } from "./http/upstream.ts";
+import { preconnectOrigin, UpstreamRequestError } from "./http/upstream.ts";
 import { buildZip, ZipLimitError } from "./http/zip.ts";
 import {
   type CaptureContext,
@@ -63,9 +68,10 @@ import {
   summarizeTools,
 } from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
+import type { ErrorClass } from "./logging/log-types.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
 import { metricsRegistry } from "./logging/metrics.ts";
-import { computePromptSurface } from "./logging/prompt-surface.ts";
+import { deferredPromptSurface } from "./logging/prompt-surface.ts";
 import {
   currentRequestContext,
   type RequestServingInfo,
@@ -81,7 +87,11 @@ import {
   createHttpDiscoveryClient,
   type RegionTokenProvider,
 } from "./model/catalog.ts";
-import { optimizeContext } from "./paths/context-optimizer.ts";
+import {
+  type CompactionFrontierStore,
+  createCompactionFrontierStore,
+  optimizeContext,
+} from "./paths/context-optimizer.ts";
 import { handleConverseMessages } from "./paths/converse.ts";
 import { handleMantleMessages } from "./paths/mantle.ts";
 import { normalizeMcpContentBlocks } from "./paths/mcp-blocks.ts";
@@ -115,6 +125,40 @@ const PORT = resolvePort();
 // in local mode, or by compose in Docker) wins; otherwise fall back to the
 // config's server.host (see main()); final fallback is loopback.
 const HOST_ENV = Bun.env.HOST;
+
+/** Result of {@link resolveBindHost}: the interface to bind plus a downgrade flag. */
+export interface BindHostResolution {
+  readonly host: string;
+  /**
+   * True when the config asked for `0.0.0.0` (all interfaces) but no explicit
+   * `HOST` env override was set — the bind was downgraded to loopback so an
+   * all-interfaces exposure is never silent.
+   */
+  readonly downgradedAllInterfaces: boolean;
+}
+
+/**
+ * Resolve the effective bind host.
+ *
+ * An explicit, non-empty `HOST` env var always wins (the CLI sets it to the LAN
+ * `${BIND_IP}` in local mode; compose sets it to `0.0.0.0` so the container can
+ * publish on `${BIND_IP}` + loopback). Otherwise a concrete config host is used
+ * as-is. A config of `0.0.0.0` WITHOUT that explicit env override is the one
+ * dangerous combination — binding every interface silently — so it is downgraded
+ * to loopback with `downgradedAllInterfaces` set (the caller logs a warning).
+ */
+export function resolveBindHost(
+  configHost: string | undefined,
+  envHost: string | undefined,
+): BindHostResolution {
+  if (envHost !== undefined && envHost !== "") {
+    return { host: envHost, downgradedAllInterfaces: false };
+  }
+  if (configHost !== undefined && configHost !== "" && configHost !== "0.0.0.0") {
+    return { host: configHost, downgradedAllInterfaces: false };
+  }
+  return { host: "127.0.0.1", downgradedAllInterfaces: configHost === "0.0.0.0" };
+}
 
 /** Max chars of an upstream error body to include in a single log line. */
 const MAX_UPSTREAM_BODY_LOG_CHARS = 2000;
@@ -384,6 +428,76 @@ function maybeCaptureTurn(
 }
 
 /**
+ * Map a dispatch error to a typed {@link ErrorClass} for the failure-turn index
+ * row (feeds `/api/logs/analytics` `errors`). Returns null when the failure has
+ * no meaningful inference class (auth, malformed body, missing max_tokens, …) —
+ * those are client errors, not failed turns.
+ */
+export function mapErrorClass(err: unknown): ErrorClass | null {
+  if (err instanceof UpstreamError) {
+    if (err.status === 429) return "rate_limit";
+    // Upstream 5xx has no dedicated class; "network" is the closest bucket for
+    // an upstream/infrastructure failure in the prompt-failure histogram.
+    if (err.status >= 500) return "network";
+    if (isProviderConversionBug(err)) return "conversion_bug";
+    if (isContextTooLong(err)) return "context_overflow";
+    return null;
+  }
+  if (err instanceof ProviderCooldownError) return "rate_limit";
+  if (err instanceof PayloadTooLargeError) return "context_overflow";
+  if (err instanceof UpstreamRequestError) return "network";
+  return null;
+}
+
+/**
+ * Record a MINIMAL failure turn for a failed inference dispatch, so analytics
+ * `errors` is non-zero in production. Only typed failures (see
+ * {@link mapErrorClass}) are recorded — never auth/validation errors — and only
+ * when turn capture is enabled. The metrics seam is deliberately NOT touched
+ * here: the server completion hook already owns request/latency/failover
+ * counters, so a failure is counted exactly once.
+ */
+function recordFailedTurn(
+  store: LogStore,
+  req: Request,
+  serving: RequestServingInfo | undefined,
+  err: unknown,
+  requestedAt: string,
+): void {
+  // Minimal Runtime stubs in tests may omit capturesTurns; a metrics/failure
+  // hook must never break the response path. Optional METHOD call (not a
+  // detached reference) so `this` stays bound to the store.
+  if ((store as { capturesTurns?: () => boolean }).capturesTurns?.() !== true) return;
+  const errorClass = mapErrorClass(err);
+  if (errorClass === null) return;
+  const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
+  const model = serving?.servedModel ?? serving?.requestedModel ?? "unknown";
+  void store
+    .recordTurn({
+      sessionId: sessionHeader || `failed-${crypto.randomUUID()}`,
+      canonicalModel: model,
+      invocationModel: "unknown",
+      backend: "unknown",
+      translationPath: "unknown",
+      streamed: false,
+      systemHash: null,
+      messages: [],
+      responseContent: [],
+      stopReason: null,
+      usage: { inputTokens: 0, outputTokens: 0 },
+      ...(serving?.servedModel !== undefined ? { modelServed: serving.servedModel } : {}),
+      ...(serving?.keyLabel !== undefined ? { servingKeyLabel: serving.keyLabel } : {}),
+      failover: (serving?.attempts ?? 1) > 1,
+      errorClass,
+      requestedAt,
+      respondedAt: new Date().toISOString(),
+    })
+    .catch(() => {
+      // Failure recording is best-effort telemetry; never disturb the error path.
+    });
+}
+
+/**
  * Core inference: parse model, run the pre-stream failover attempt plan over
  * the translation paths (VIRTUAL_MODELS.md). Auth is handled per attempt via
  * the pool entry (Bedrock mints per region; external use the pool). Returns
@@ -400,7 +514,8 @@ async function runInference(
   cooldownStore?: CredentialCooldownStore,
   sessionAffinityStore?: SessionAffinityStore,
   sessionId?: string,
-  estimatedInputTokens?: number,
+  inboundBytes?: number,
+  compactionFrontierStore?: CompactionFrontierStore,
 ): Promise<{
   response: Response;
   canonicalId: ReturnType<typeof parseCanonicalId>;
@@ -412,28 +527,64 @@ async function runInference(
   failoverAttempts: number;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
-  // Opt-in threshold-triggered context pruning (tokenOptimization): when the
-  // estimate exceeds the threshold, handlers + every failover attempt below
-  // run on the transformed body; turn capture (in the dispatchers) still
-  // records the ORIGINAL `parsed`. Below the threshold (the default) this is
-  // the same object — prompt-cache prefix untouched. Never applied to
-  // count_tokens (a separate dispatcher that counts the real request).
-  const optimizedBody = optimizeContext(parsed, config.tokenOptimization).body;
   // Record what the client ASKED for (may be a virtual tier id); the engine
   // records what actually SERVED — both land on the request-completed line.
   updateRequestContext({ requestedModel: formatCanonicalId(canonicalId) });
-  // Rewrite Anthropic MCP-connector content blocks (`mcp_tool_use` /
-  // `mcp_tool_result`) to standard `tool_use` / `tool_result` blocks that
-  // third-party Anthropic-compatible providers accept. Runs after context
-  // pruning; pure/copy-on-write (`parsed`, used by turn capture, is never
-  // mutated).
-  const mcpNormalized = normalizeMcpContentBlocks(optimizedBody);
+  // ORDERING CONTRACT: MCP normalization runs BEFORE context optimization. The
+  // optimizer must see MCP-connector blocks as standard tool_use/tool_result so
+  // their content counts toward its size estimate and char caps. `parsed` (used
+  // by turn capture) is never mutated.
+  const mcpNormalized = normalizeMcpContentBlocks(parsed);
   if (mcpNormalized.changed) {
     logger.debug("normalized MCP content blocks for outbound request", {
       ...mcpNormalized.stats,
     });
   }
-  const outboundBody = mcpNormalized.body;
+  const baseBody = mcpNormalized.body;
+  // The precomputed inbound byte length only describes the UNCHANGED body; when
+  // MCP normalization rewrote blocks the optimizer re-measures (omit `bytes`).
+  const bytesOption = mcpNormalized.changed ? undefined : inboundBytes;
+
+  // Per-target optimization (memoized by the stripThinking flag): targets only
+  // resolve inside the failover exec, so each target optimizes on demand. The
+  // compaction frontier store is process-wide (constructed once per Runtime) so
+  // frozen frontiers survive hot reloads like the cooldown store.
+  const optimizedCache = new Map<boolean, { body: JsonObject; bytesAfter: number }>();
+  // `onPruned` is deduped per request: the first pass that actually prunes
+  // records the (global, unlabeled) Prometheus counters — the per-target
+  // stripThinking variant may prune a little more, but the counters are
+  // request-scoped, not pass-scoped.
+  let prunedRecorded = false;
+  const onPruned = (stats: { bytesBefore: number; bytesAfter: number }): void => {
+    if (prunedRecorded) return;
+    prunedRecorded = true;
+    metricsRegistry.observeContextPruned(stats);
+  };
+  const optimizeFor = (stripThinking: boolean): { body: JsonObject; bytesAfter: number } => {
+    const cached = optimizedCache.get(stripThinking);
+    if (cached !== undefined) return cached;
+    const result = optimizeContext(baseBody, config.tokenOptimization, {
+      ...(bytesOption !== undefined ? { bytes: bytesOption } : {}),
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      ...(compactionFrontierStore !== undefined ? { frontierStore: compactionFrontierStore } : {}),
+      stripThinking,
+      onPruned,
+    });
+    const entry = { body: result.body, bytesAfter: result.stats.bytesAfter };
+    optimizedCache.set(stripThinking, entry);
+    return entry;
+  };
+  // Context-window guard estimate from the OPTIMIZED body (Sonnet finding #2):
+  // a request that fits after pruning must not be 413'd by a raw-body estimate.
+  // stripThinking:false is the conservative preview (the largest body a target
+  // may receive). When the optimizer is disabled AND MCP rewrote the body the
+  // stats carry no byte count, so measure that one rare path directly.
+  const preview = optimizeFor(false);
+  const guardBytes =
+    preview.bytesAfter > 0
+      ? preview.bytesAfter
+      : new TextEncoder().encode(JSON.stringify(preview.body)).length;
+
   const outcome = await executeWithFailover({
     config,
     catalog,
@@ -443,7 +594,7 @@ async function runInference(
     ...(cooldownStore ? { cooldownStore } : {}),
     ...(sessionAffinityStore ? { sessionAffinityStore } : {}),
     ...(sessionId ? { sessionId } : {}),
-    ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
+    estimatedInputTokens: estimateInputTokensFromBytes(guardBytes),
     exec: async ({ target, entry }) => {
       logger.debug("routing decision", {
         provider: target.provider,
@@ -455,6 +606,13 @@ async function runInference(
       // Credential + auth style: Bedrock uses the region-aware token provider;
       // external providers use the pool entry + configured header style.
       const { bearer, authStyle } = await resolveOutboundAuth(config, tokenProvider, target, entry);
+      // Native Anthropic/Bedrock passthrough and z.ai's zaiWire replay depend on
+      // the thinking blocks — never strip them (optimizeContext option
+      // `stripThinking: false`). External non-zaiWire targets may strip old
+      // thinking when stripOldThinking is enabled.
+      const preserveThinking =
+        target.translationPath === "passthrough" || target.zaiWire !== undefined;
+      const outboundBody = optimizeFor(!preserveThinking).body;
       switch (target.translationPath) {
         case "passthrough":
           return handlePassthroughMessages(
@@ -494,6 +652,7 @@ async function dispatchMessages(
   req: Request,
   cooldownStore?: CredentialCooldownStore,
   sessionAffinityStore?: SessionAffinityStore,
+  compactionFrontierStore?: CompactionFrontierStore,
 ): Promise<Response> {
   authenticateInbound(req.headers, config.inboundAuth.keys);
   const requestedAt = new Date().toISOString();
@@ -520,7 +679,8 @@ async function dispatchMessages(
       cooldownStore,
       sessionAffinityStore,
       sessionId,
-      estimateInputTokensFromBytes(bytes),
+      bytes,
+      compactionFrontierStore,
     );
 
   // Best-effort capture (no-op when logging disabled). Never blocks/alters
@@ -530,11 +690,11 @@ async function dispatchMessages(
   // Fingerprint the FULL instruction surface — the system prompt, the tool
   // definitions WITH their schemas, and injected instruction envelopes lifted out
   // of the conversation — so the prompt library distinguishes a tool-schema or
-  // `<system-reminder>` change from a system-prompt one. Computed only while
-  // any capture module is active (it scans the whole conversation on the
-  // request path).
+  // `<system-reminder>` change from a system-prompt one. DEFERRED (a thunk): the
+  // ~244 KB canonical serialization is only computed inside the detached capture
+  // task, never on the request/TTFB path.
   const promptSurface = store.captureActive()
-    ? computePromptSurface({
+    ? deferredPromptSurface({
         system: parsed.system,
         tools: parsed.tools,
         messages: parsed.messages,
@@ -587,6 +747,7 @@ async function dispatchChat(
   req: Request,
   cooldownStore?: CredentialCooldownStore,
   sessionAffinityStore?: SessionAffinityStore,
+  compactionFrontierStore?: CompactionFrontierStore,
 ): Promise<Response> {
   if (!config.chatPage.enabled) {
     return Response.json({ error: "chat page disabled" }, { status: 404 });
@@ -610,9 +771,13 @@ async function dispatchChat(
     max_tokens: typeof raw.max_tokens === "number" ? raw.max_tokens : DEFAULT_CHAT_MAX_TOKENS,
     stream: raw.stream === true,
   };
+  // Whole inbound body size: the capture layer uses it for the messagesOmitted
+  // decision (same omission behavior as dispatchMessages — E4).
+  const bodyBytes = new TextEncoder().encode(JSON.stringify(body)).length;
   const noHeaders = { get: () => null };
   // No session header on the chat page ⇒ no sticky/arm ordering; the
-  // context-window guard still applies, estimated from the built body.
+  // context-window guard still applies, estimated from the (possibly pruned)
+  // body inside runInference.
   const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts } =
     await runInference(
       config,
@@ -624,9 +789,9 @@ async function dispatchChat(
       cooldownStore,
       sessionAffinityStore,
       undefined,
-      estimateInputTokensFromBytes(new TextEncoder().encode(JSON.stringify(body)).length),
+      bodyBytes,
+      compactionFrontierStore,
     );
-  const requestTelemetry = extractRequestTelemetry(body);
 
   return maybeCaptureTurn(
     store,
@@ -639,11 +804,16 @@ async function dispatchChat(
       translationPath: target.translationPath,
       system: raw.system ?? "You are a helpful assistant.",
       messages: Array.isArray(raw.messages) ? raw.messages : [],
+      // Whole inbound body size for the messagesOmitted decision (E4).
+      inboundBytes: bodyBytes,
       // The chat page offers no tools, so the tool part of the surface is
       // genuinely empty; injected instruction envelopes are still extracted.
+      // Deferred (a thunk) so the canonicalization stays off the response path.
+      // The chat body never carries effort/thinking fields (the builder above
+      // drops them), so no telemetry enums are forwarded here.
       ...(store.captureActive()
         ? {
-            promptSurface: computePromptSurface({
+            promptSurface: deferredPromptSurface({
               system: body.system,
               tools: undefined,
               messages: body.messages,
@@ -652,10 +822,6 @@ async function dispatchChat(
         : {}),
       ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
       modelServed: servedModel,
-      ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
-      ...(requestTelemetry.thinkingType !== undefined
-        ? { thinkingType: requestTelemetry.thinkingType }
-        : {}),
       failoverAttempts,
       requestedAt,
     },
@@ -831,6 +997,23 @@ export interface Runtime {
   cooldownStore: CredentialCooldownStore;
   /** Session-sticky affinity store — persists across hot-reloads (shared reference). */
   sessionAffinityStore: SessionAffinityStore;
+  /**
+   * Token-optimizer compaction frontiers — process-wide so frozen boundaries
+   * survive hot reloads (constructed once per process, like the cooldown store).
+   */
+  compactionFrontierStore: CompactionFrontierStore;
+}
+
+/** Options for {@link buildRuntime} beyond the carried-over stores. */
+export interface BuildRuntimeOptions {
+  /**
+   * Reuse an existing LogStore instead of constructing one (hot-reload when the
+   * logging config is unchanged). Prevents two writers from racing on the same
+   * index.db/spool.
+   */
+  readonly reuseLogStore?: LogStore;
+  /** Reuse the process-wide compaction frontier store (hot reloads). */
+  readonly existingCompactionFrontierStore?: CompactionFrontierStore;
 }
 
 /**
@@ -844,6 +1027,7 @@ export async function buildRuntime(
   config: ProxyConfig,
   existingCooldownStore?: CredentialCooldownStore,
   existingSessionAffinityStore?: SessionAffinityStore,
+  opts: BuildRuntimeOptions = {},
 ): Promise<Runtime> {
   const mode = resolveBedrockMode(config.providers.bedrock?.credential);
   if (!mode.enabled) {
@@ -861,21 +1045,29 @@ export async function buildRuntime(
         "then restart) or fix credentials via the config UI at /config",
     );
   }
-  const logStore = new LogStore(config.logging);
-  await logStore.verifyWritable();
+  // Reuse the existing store when the logging config is unchanged (hot reload):
+  // constructing a second store would open a second writer on the SAME
+  // index.db/spool and race the running one.
+  const logStore = opts.reuseLogStore ?? new LogStore(config.logging);
+  if (opts.reuseLogStore === undefined) await logStore.verifyWritable();
   // Reuse an existing cooldown store across hot-reloads so in-flight cooldowns
   // are preserved when config changes (e.g. a UI save). On first boot, create
   // a new one backed by a state file in the (mounted, persistent) logging
-  // dir, so cooldowns + quota marks survive restarts/reboots too.
+  // dir, so cooldowns + quota marks survive restarts/reboots too. When
+  // `logging.dir` changed on a reload, repoint the EXISTING store's persistence
+  // to the new path (in-memory marks are preserved).
+  const cooldownStatePath = cooldownStatePathFor(config.logging.dir);
   const cooldownStore =
-    existingCooldownStore ??
-    new CredentialCooldownStore({
-      statePath: `${config.logging.dir.replace(/\/+$/, "")}/cooldown-state.json`,
-    });
+    existingCooldownStore ?? new CredentialCooldownStore({ statePath: cooldownStatePath });
+  if (existingCooldownStore !== undefined) existingCooldownStore.setStatePath(cooldownStatePath);
   // Reuse an existing affinity store across hot-reloads (like the cooldown
   // store): pins are (sessionId, tier)-keyed and simply expire on their TTL
   // when a reload changes the tiers. In-memory only, by design.
   const sessionAffinityStore = existingSessionAffinityStore ?? new SessionAffinityStore();
+  // Process-wide compaction frontiers (see Runtime) — reuse across reloads so
+  // a frozen optimizer boundary survives a config save.
+  const compactionFrontierStore =
+    opts.existingCompactionFrontierStore ?? createCompactionFrontierStore();
   return {
     config,
     tokenProvider: mode.enabled ? mode.tokenProvider : null,
@@ -883,7 +1075,13 @@ export async function buildRuntime(
     logStore,
     cooldownStore,
     sessionAffinityStore,
+    compactionFrontierStore,
   };
+}
+
+/** Cooldown persistence file for a logging dir (trailing slashes stripped). */
+function cooldownStatePathFor(loggingDir: string): string {
+  return `${loggingDir.replace(/\/+$/, "")}/cooldown-state.json`;
 }
 
 /**
@@ -915,6 +1113,8 @@ interface RouteContext {
   cooldownStore: CredentialCooldownStore;
   /** Session-sticky affinity store (shared runtime reference). */
   sessionAffinityStore: SessionAffinityStore;
+  /** Token-optimizer compaction frontier store (shared runtime reference). */
+  compactionFrontierStore: CompactionFrontierStore;
   reloadRuntime: (rawConfig: unknown) => Promise<ReloadOutcome | undefined>;
   /** Path segments captured after a route's prefix (already decodeURIComponent'd). */
   params: string[];
@@ -1050,6 +1250,14 @@ function exportRangeCutoff(range: "all" | "today" | "1h"): number | null {
  */
 export const EXPORT_YIELD_INTERVAL = 50;
 
+/**
+ * Cumulative byte cap enforced WHILE collecting export entries (before buildZip
+ * materializes the archive). It matches buildZip's own 512 MiB total-bytes cap,
+ * so a runaway export is rejected early — before every decompressed body is
+ * buffered in memory — rather than after the whole archive is assembled.
+ */
+export const EXPORT_MAX_TOTAL_BYTES = 512 * 1024 * 1024;
+
 /** Yield to the MACROTASK queue (not just microtasks) so timers and I/O run. */
 function yieldToEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -1121,7 +1329,10 @@ async function handleLogsSessionsList({ logStore }: RouteContext): Promise<Respo
  */
 async function handleLogsAnalytics({ url, logStore }: RouteContext): Promise<Response> {
   const raw = url.searchParams.get("days");
-  const parsedDays = raw === null ? Number.NaN : Number(raw);
+  // An absent OR EMPTY `days` parameter is the default (7); only a present,
+  // non-empty value is parsed and clamped to 1..90. `Number("")` would be 0,
+  // which previously clamped to 1 instead of the documented default.
+  const parsedDays = raw === null || raw === "" ? Number.NaN : Number(raw);
   const days = Number.isFinite(parsedDays) ? Math.min(90, Math.max(1, Math.floor(parsedDays))) : 7;
   return Response.json({ days, data: await logStore.analytics(days) });
 }
@@ -1153,12 +1364,20 @@ function handleMetrics({ cooldownStore }: RouteContext): Response {
  */
 async function handleLogsSessionDetail({ params, logStore }: RouteContext): Promise<Response> {
   // Route-level allow-list (defense-in-depth before LogStore): the session
-  // segment is strictly [A-Za-z0-9_-] (no dots -> no '..'); the turn segment is
-  // the turn's integer `seq`.
-  if (params[0] === undefined || !/^[a-zA-Z0-9_-]+$/.test(params[0])) {
+  // segment matches the writer's raw-id allow-list `[A-Za-z0-9._-]` (dots are
+  // legitimate in a session id), with the degenerate `.`/`..` segments rejected
+  // so a traversal-shaped id can never be addressed. The turn segment is the
+  // turn's integer `seq`.
+  const rawSession = params[0];
+  if (
+    rawSession === undefined ||
+    rawSession === "." ||
+    rawSession === ".." ||
+    !/^[a-zA-Z0-9._-]+$/.test(rawSession)
+  ) {
     return Response.json({ error: "not found" }, { status: 404 });
   }
-  const sessionId = params[0];
+  const sessionId = rawSession;
   if (params.length === 1) {
     return Response.json({ data: await logStore.listTurns(sessionId) });
   }
@@ -1194,6 +1413,9 @@ async function handleLogsExportSystem({ logStore }: RouteContext): Promise<Respo
       name: `prompts/${meta.hash}.json`,
       content: JSON.stringify(rec ?? meta, null, 2),
     });
+    // A many-version library is still a large ZIP — yield to the macrotask
+    // queue so the export never starves concurrent inference streams.
+    if (entries.length % EXPORT_YIELD_INTERVAL === 0) await yieldToEventLoop();
   }
   return zipResponse(entries, "prompt-versions");
 }
@@ -1208,22 +1430,39 @@ async function handleLogsExportSessions({ url, logStore }: RouteContext): Promis
   const rangeParam = url.searchParams.get("range") ?? "all";
   const range = rangeParam === "today" || rangeParam === "1h" ? rangeParam : "all";
   const cutoff = exportRangeCutoff(range);
+  const cutoffIso = cutoff === null ? null : new Date(cutoff).toISOString();
   const sessions = await logStore.listSessions();
   const entries: { name: string; content: string }[] = [];
+  let totalBytes = 0;
   for (const session of sessions) {
     // Sanitize the session id BEFORE it enters an archive path: it is a raw
     // client-supplied header value, and an unsanitized `../` in the entry name
     // would let a non-sanitizing unzip write outside the extraction directory.
     const segment = safeExportSessionSegment(session.id);
-    for (const turn of await logStore.listTurns(session.id)) {
-      if (cutoff !== null && Date.parse(turn.requestedAt) < cutoff) continue;
+    // Range filtering is pushed into SQL (listTurnsSince) so a today/1h export
+    // never scans a session's full history and decompresses every old body.
+    const turns =
+      cutoffIso === null
+        ? await logStore.listTurns(session.id)
+        : await logStore.listTurnsSince(session.id, cutoffIso);
+    for (const turn of turns) {
       const body = await logStore.getTurnBody(session.id, turn.seq);
+      const content =
+        body === null
+          ? JSON.stringify({ ...turn, bodyUnavailable: true }, null, 2)
+          : JSON.stringify(body, null, 2);
+      // Cumulative cap enforced WHILE collecting (before buildZip materializes
+      // the archive) so a runaway export is rejected before every decompressed
+      // body is buffered in memory.
+      totalBytes += new TextEncoder().encode(content).byteLength;
+      if (totalBytes > EXPORT_MAX_TOTAL_BYTES) {
+        throw new PayloadTooLargeError(
+          `Session export exceeds the ${EXPORT_MAX_TOTAL_BYTES}-byte cap`,
+        );
+      }
       entries.push({
         name: `sessions/${segment}/${String(turn.seq).padStart(5, "0")}.json`,
-        content:
-          body === null
-            ? JSON.stringify({ ...turn, bodyUnavailable: true }, null, 2)
-            : JSON.stringify(body, null, 2),
+        content,
       });
       // Periodically yield to the macrotask queue so a large export never
       // starves concurrent inference streams (see EXPORT_YIELD_INTERVAL).
@@ -1240,6 +1479,7 @@ function handleMessages({
   logStore,
   cooldownStore,
   sessionAffinityStore,
+  compactionFrontierStore,
   req,
 }: RouteContext) {
   return dispatchMessages(
@@ -1250,6 +1490,7 @@ function handleMessages({
     req,
     cooldownStore,
     sessionAffinityStore,
+    compactionFrontierStore,
   );
 }
 
@@ -1270,6 +1511,7 @@ function handleChatDispatch({
   logStore,
   cooldownStore,
   sessionAffinityStore,
+  compactionFrontierStore,
   req,
 }: RouteContext) {
   return dispatchChat(
@@ -1280,6 +1522,7 @@ function handleChatDispatch({
     req,
     cooldownStore,
     sessionAffinityStore,
+    compactionFrontierStore,
   );
 }
 
@@ -1377,14 +1620,18 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
   const bedrockMode = resolveBedrockMode(config.providers.bedrock?.credential);
   const cooled = cooldownStore.snapshot();
   const quotaMarks = cooldownStore.quotaSnapshot();
-  const keyStatus = (provider: string, entry: CredentialPoolEntry) => {
-    const label = entry.label ?? "default";
-    const c = cooled.find((e) => e.provider === provider && e.label === label);
+  // The cooldown store is keyed by the STABLE pool-entry identity
+  // (poolEntryIdentities), NOT the raw `label` — an unlabeled entry is
+  // `unnamed-#<index>` and a duplicate label gets a `#<n>` suffix there. Using
+  // that same identity here is what makes a benched key actually match its
+  // cooldown/quota state (and keeps unlabeled/duplicate entries distinct).
+  const keyStatus = (provider: string, entry: CredentialPoolEntry, identity: string) => {
+    const c = cooled.find((e) => e.provider === provider && e.label === identity);
     // Last-known quota picture (persists after the cooldown expires): the REAL
     // provider-side reset stamp, e.g. z.ai's weekly "limit will reset at" date.
-    const q = quotaMarks.find((e) => e.provider === provider && e.label === label);
+    const q = quotaMarks.find((e) => e.provider === provider && e.label === identity);
     return {
-      label,
+      label: identity,
       ...(entry.name !== undefined ? { name: entry.name } : {}),
       status: c === undefined ? ("ok" as const) : ("cooldown" as const),
       ...(c === undefined
@@ -1406,6 +1653,11 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
           }),
     };
   };
+  /** Map a pool to its key-status rows, index-aligned with poolEntryIdentities. */
+  const keyPool = (provider: string, pool: readonly CredentialPoolEntry[]) => {
+    const identities = poolEntryIdentities(pool);
+    return pool.map((entry, i) => keyStatus(provider, entry, identities[i] ?? "unnamed-#1"));
+  };
   const providers = Object.entries(config.providers.external).map(([key, p]) => {
     const models = cat.models.filter((m) => m.provider === key);
     const src = sources.get(key);
@@ -1419,7 +1671,7 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
       ...(p.baseUrl ? { baseUrl: p.baseUrl } : {}),
     };
     // Multi-region providers hold one credential pool per region; flat
-    // providers hold a single (possibly unlabeled "default") pool.
+    // providers hold a single (possibly unlabeled) pool.
     if (p.regions !== undefined) {
       return {
         ...base,
@@ -1431,11 +1683,11 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
             | "skipped"
             | "disabled",
           ...(r.inactiveReason ? { inactiveReason: r.inactiveReason } : {}),
-          keys: (r.credentials ?? []).map((e) => keyStatus(key, e)),
+          keys: keyPool(key, r.credentials ?? []),
         })),
       };
     }
-    return { ...base, keys: p.credentials.map((e) => keyStatus(key, e)) };
+    return { ...base, keys: keyPool(key, p.credentials) };
   });
   return Response.json({
     serverNow: Date.now(),
@@ -1447,16 +1699,23 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
 }
 
 async function handleConfigSave({ req, reloadRuntime }: RouteContext): Promise<Response> {
-  const outcome = await reloadRuntime(await req.json());
+  // Trust-boundary read: bounded body + object-validating JSON parse (no
+  // unbounded req.json(), and malformed JSON is a clean 400, not a 500).
+  const raw = parseJsonObject((await readBodyWithLimit(req)).text, "Config body");
+  const outcome = await reloadRuntime(raw);
   // An ephemeral inbound deployment rotates its key on every reload (the old
   // literal is stripped by validation) — surface the new one or the operator
-  // cannot authenticate until a restart.
+  // cannot authenticate until a restart. A STRUCTURED field carries it for the
+  // Web UI (PR #21); the `message` string is kept for compatibility.
   return Response.json({
     ok: true,
     message:
       outcome?.ephemeralInboundKey !== undefined
         ? `Config saved and hot-reloaded. PROXY_INBOUND_KEY is unset — new ephemeral inbound key: ${outcome.ephemeralInboundKey}`
         : "Config saved and hot-reloaded.",
+    ...(outcome?.ephemeralInboundKey !== undefined
+      ? { ephemeralInboundKey: outcome.ephemeralInboundKey }
+      : {}),
   });
 }
 
@@ -1757,6 +2016,7 @@ export function createFetchHandler(
           logStore: runtime.logStore,
           cooldownStore: runtime.cooldownStore,
           sessionAffinityStore: runtime.sessionAffinityStore,
+          compactionFrontierStore: runtime.compactionFrontierStore,
           reloadRuntime,
           params: matched.params,
         };
@@ -1764,43 +2024,50 @@ export function createFetchHandler(
         serving = { requestId };
         // Errors are rendered INSIDE the request-context scope so errorResponse
         // can attribute them (requested model + attempted key), same as the
-        // completion line.
+        // completion line. Failed inference turns are recorded as minimal
+        // failure rows (with a mapped error_class) so /api/logs/analytics
+        // `errors` is non-zero in production — never double-counted in metrics
+        // (the metrics hook below owns request/latency/failover).
         res = await requestContext.run(serving, () =>
-          Promise.resolve(handle(ctx)).catch((err: unknown) =>
-            errorResponse(err, { requestId, method, path: pathname }),
-          ),
+          Promise.resolve(handle(ctx)).catch((err: unknown) => {
+            if (matched.route.name === "messages" || matched.route.name === "chat") {
+              recordFailedTurn(
+                runtime.logStore,
+                req,
+                serving,
+                err,
+                new Date(startedAt).toISOString(),
+              );
+            }
+            return errorResponse(err, { requestId, method, path: pathname });
+          }),
         );
       }
 
       const isApi = pathname.startsWith("/v1/") || pathname.startsWith("/api/");
-      // Prometheus counters (src/logging/metrics.ts): inference completions
-      // that never reached turn capture (errors, or capture disabled) are
-      // recorded here; captured successes are recorded ONCE by capture at
-      // completion (stream end), with their token counters. Latency here is
-      // time-to-response for the non-captured path; captured turns report
-      // their end-to-end capture latency instead.
+      // Prometheus counters (src/logging/metrics.ts): the SERVER hook is the
+      // SINGLE owner of request/latency/failover metrics for every inference
+      // completion (success AND failure). Capture records TOKENS only (at stream
+      // end). Latency is therefore one consistent definition — time-to-response
+      // — instead of a TTFB/end-to-end mix, and a request is counted exactly
+      // once.
       const routeName = matched?.route.name;
       if (routeName === "messages" || routeName === "chat") {
-        // `?.` — minimal Runtime stubs in tests may omit the method; a metrics
-        // hook must never break the response path.
-        const captured =
-          res.status >= 200 && res.status < 300 && runtime.logStore.capturesTurns?.() === true;
-        if (!captured) {
-          const servedOrRequested = serving?.servedModel ?? serving?.requestedModel;
-          const provider =
-            serving?.provider ??
-            (servedOrRequested?.includes(".")
-              ? servedOrRequested.slice(0, servedOrRequested.indexOf("."))
-              : undefined);
-          metricsRegistry.observeRequest({
-            provider,
-            model: servedOrRequested,
-            status: res.status,
-            latencyMs: Date.now() - startedAt,
-            failoverAttempts:
-              serving?.attempts !== undefined ? Math.max(0, serving.attempts - 1) : 0,
-          });
-        }
+        // Model/provider from the routed/served id where known, `unknown` for
+        // pre-routing failures (the registry also hard-caps label cardinality).
+        const model = serving?.servedModel ?? serving?.requestedModel ?? "unknown";
+        const provider =
+          serving?.provider ??
+          (model !== "unknown" && model.includes(".")
+            ? model.slice(0, model.indexOf("."))
+            : "unknown");
+        metricsRegistry.observeRequest({
+          provider,
+          model,
+          status: res.status,
+          latencyMs: Date.now() - startedAt,
+          failoverAttempts: serving?.attempts !== undefined ? Math.max(0, serving.attempts - 1) : 0,
+        });
       }
       // The connection-warming probe fires before every session — one completion
       // line per probe is pure noise, so it is never logged.
@@ -1826,6 +2093,153 @@ export function createFetchHandler(
       return res;
     } catch (err) {
       return errorResponse(err, { requestId, method, path: pathname });
+    }
+  };
+}
+
+/** True when two logging configs are storage-identical (nothing to rebuild). */
+export function loggingConfigEqual(a: LoggingConfig, b: LoggingConfig): boolean {
+  return (
+    a.enabled === b.enabled &&
+    a.dir === b.dir &&
+    a.systemDir === b.systemDir &&
+    a.sessionDir === b.sessionDir &&
+    a.captureTimeoutMs === b.captureTimeoutMs &&
+    a.retentionDays === b.retentionDays &&
+    a.maxTurnBytes === b.maxTurnBytes &&
+    a.inFlightBudgetBytes === b.inFlightBudgetBytes &&
+    a.indexFlushMs === b.indexFlushMs &&
+    a.zstdLevel === b.zstdLevel &&
+    a.compression.enabled === b.compression.enabled &&
+    a.capture.systemPrompts === b.capture.systemPrompts &&
+    a.capture.chatTurns === b.capture.chatTurns
+  );
+}
+
+/** Result of {@link performConfigReload}: the next runtime + save outcome. */
+export interface ConfigReloadResult {
+  readonly runtime: Runtime;
+  readonly outcome: ReloadOutcome | undefined;
+}
+
+/**
+ * Build + validate + persist the next runtime (hot-reload core, extracted from
+ * main() so its lifecycle ordering is unit-testable without Bun.serve).
+ *
+ * Lifecycle rules (the Wave-2 fix):
+ *   - Logging config UNCHANGED: the existing LogStore is REUSED (never stop it —
+ *     it becomes the new runtime's store), so no second writer races the running
+ *     one on the same index.db/spool.
+ *   - Logging config CHANGED: the old store's writer is awaited-closed BEFORE the
+ *     new one opens; on a save failure the NEW store is also closed (no leak).
+ *   - On a save failure the new catalog manager is stopped either way, and the
+ *     caller rethrows so the running runtime stays referenced.
+ */
+export async function performConfigReload(input: {
+  readonly current: Runtime;
+  readonly rawConfig: unknown;
+  readonly save: (next: ProxyConfig) => Promise<void>;
+}): Promise<ConfigReloadResult> {
+  const { current, rawConfig, save } = input;
+  const next = validateConfig(rawConfig);
+  const loggingUnchanged = loggingConfigEqual(current.config.logging, next.logging);
+  let newRuntime: Runtime;
+  if (loggingUnchanged) {
+    newRuntime = await buildRuntime(next, current.cooldownStore, current.sessionAffinityStore, {
+      reuseLogStore: current.logStore,
+      existingCompactionFrontierStore: current.compactionFrontierStore,
+    });
+  } else {
+    // Await the old writer's flush/close BEFORE the new store opens (both may
+    // target the same index.db/spool). In-flight captures that already enqueued
+    // are flushed; anything not yet enqueued drops cleanly (documented).
+    await current.logStore.close();
+    newRuntime = await buildRuntime(next, current.cooldownStore, current.sessionAffinityStore, {
+      existingCompactionFrontierStore: current.compactionFrontierStore,
+    });
+  }
+  try {
+    await save(next);
+  } catch (err) {
+    newRuntime.catalogManager.stop();
+    if (!loggingUnchanged) await newRuntime.logStore.close();
+    throw err;
+  }
+  current.catalogManager.stop();
+  // When the store was REUSED it is now owned by the new runtime (never stop);
+  // when REPLACED it was already closed above.
+  return {
+    runtime: newRuntime,
+    outcome: next.inboundAuth.ephemeralKey
+      ? { ephemeralInboundKey: next.inboundAuth.keys[0] ?? "" }
+      : undefined,
+  };
+}
+
+/** A Bun-style server surface with just the stop() method shutdown needs. */
+export interface StoppableServer {
+  stop(closeActiveConnections?: boolean): void | Promise<void>;
+}
+
+/**
+ * Graceful shutdown: stop accepting new connections, then flush/close the log
+ * store with a bounded wait (the writer could be stuck on a hung worker). After
+ * the bound elapses the process may exit even if close() has not resolved.
+ */
+export async function shutdownGracefully(
+  server: StoppableServer,
+  logStore: LogStore,
+  timeoutMs = 5000,
+): Promise<void> {
+  await server.stop(true);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeoutMs);
+  });
+  try {
+    await Promise.race([logStore.close(), timeout]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** Minimal EventEmitter surface the shutdown installer needs (injectable in tests). */
+export interface SignalEmitter {
+  on(event: string, cb: () => void): unknown;
+  off?(event: string, cb: () => void): unknown;
+}
+
+/** Options for {@link installShutdownHandlers} (all injectable for tests). */
+export interface ShutdownOptions {
+  readonly server: StoppableServer;
+  readonly logStore: LogStore;
+  /** Final exit, called after the bounded shutdown completes (injected in tests). */
+  readonly exit: (code: number) => never;
+  readonly timeoutMs?: number;
+}
+
+/**
+ * Install SIGINT/SIGTERM handlers with a once-guard (a second signal never
+ * starts a second shutdown). Returns an uninstall function so tests never leak
+ * process handlers. All side effects (server, store, exit) are injected so the
+ * handler body is unit-testable without binding a port or exiting the process.
+ */
+export function installShutdownHandlers(
+  opts: ShutdownOptions,
+  processLike: SignalEmitter = process,
+): () => void {
+  let fired = false;
+  const handler = (): void => {
+    if (fired) return;
+    fired = true;
+    void shutdownGracefully(opts.server, opts.logStore, opts.timeoutMs).then(() => opts.exit(0));
+  };
+  processLike.on("SIGINT", handler);
+  processLike.on("SIGTERM", handler);
+  return () => {
+    if (typeof processLike.off === "function") {
+      processLike.off("SIGINT", handler);
+      processLike.off("SIGTERM", handler);
     }
   };
 }
@@ -1878,64 +2292,53 @@ async function main(): Promise<void> {
   /**
    * Validate + hot-reload + persist a new config. Serialized so concurrent
    * POST /api/config calls apply in order (no interleave, no lost reload, no
-   * leaked CatalogManager timer). Ordering matters: the new runtime is built
-   * and validated BEFORE saveConfig, so a build failure never persists a broken
-   * config that would brick the next boot. On success: swap the single runtime
-   * reference atomically, then stop exactly the manager we replaced. Throws on
-   * invalid config (leaving the running runtime untouched).
-   *
-   * Reports a freshly minted ephemeral inbound key (PROXY_INBOUND_KEY unset —
-   * validation strips the old literal) via the outcome so the save response
-   * can carry it to the operator.
+   * leaked CatalogManager timer). The runtime-swap lifecycle (LogStore reuse /
+   * close ordering, save-failure cleanup) lives in {@link performConfigReload}
+   * so it is unit-testable; this closure only serializes + swaps the reference.
    */
   function reloadRuntime(rawConfig: unknown): Promise<ReloadOutcome | undefined> {
     return serializeReload(async (): Promise<ReloadOutcome | undefined> => {
-      const next = validateConfig(rawConfig);
-      // Build + validate the runtime FIRST (may throw); only persist on success.
-      // The cooldown store is carried over so in-flight 429 cooldowns survive
-      // a config reload (it is (provider, label)-keyed — still meaningful when
-      // pools change; stale entries simply expire on their own TTL).
-      const newRuntime = await buildRuntime(
-        next,
-        runtime.cooldownStore,
-        runtime.sessionAffinityStore,
-      );
-      const previous = runtime;
-      try {
-        await saveConfig(CONFIG_PATH, next);
-      } catch (err) {
-        // Persist failed: discard the just-built runtime (stop its timer) and
-        // keep the running one untouched.
-        newRuntime.catalogManager.stop();
-        throw err;
-      }
-      runtime = newRuntime; // atomic single-reference swap
-      previous.catalogManager.stop(); // stop exactly the replaced manager
-      previous.logStore.stop(); // symmetric lifecycle: stop the replaced store too
+      const result = await performConfigReload({
+        current: runtime,
+        rawConfig,
+        save: saveConfig.bind(null, CONFIG_PATH),
+      });
+      runtime = result.runtime; // atomic single-reference swap
       console.log(
         `Config hot-reloaded: ${runtime.catalogManager.current().models.length} models across ${runtime.config.regions.map((r) => r.awsRegion).join(", ")}.`,
       );
-      if (next.inboundAuth.ephemeralKey) {
+      if (result.outcome?.ephemeralInboundKey !== undefined) {
         console.warn(
-          `Inbound key is EPHEMERAL (PROXY_INBOUND_KEY unset): new key ${next.inboundAuth.keys[0] ?? ""} — previous ephemeral key is no longer accepted.`,
+          `Inbound key is EPHEMERAL (PROXY_INBOUND_KEY unset): new key ${result.outcome.ephemeralInboundKey} — previous ephemeral key is no longer accepted.`,
         );
-        return { ephemeralInboundKey: next.inboundAuth.keys[0] ?? "" };
       }
+      return result.outcome;
     });
   }
 
   const handler = createFetchHandler(() => runtime, reloadRuntime);
   // Bind host: explicit HOST env (LAN ${BIND_IP} in local mode / compose in
-  // Docker) wins; otherwise the validated config's server.host; else loopback.
-  const host = HOST_ENV ?? runtime.config.server.host ?? "127.0.0.1";
+  // Docker) wins; a concrete config host is used as-is; a config of 0.0.0.0
+  // WITHOUT the explicit env override is downgraded to loopback with a warning
+  // (never a silent all-interfaces exposure).
+  const bind = resolveBindHost(runtime.config.server.host, HOST_ENV);
+  if (bind.downgradedAllInterfaces) {
+    logger.warn(
+      "config.server.host is 0.0.0.0 but HOST is not set — binding loopback only; set HOST=0.0.0.0 to explicitly expose all interfaces",
+    );
+  }
   const server = Bun.serve({
-    hostname: host,
+    hostname: bind.host,
     port: PORT,
     fetch: handler,
     // Set idle timeout to 0 (disabled) to prevent ECONNRESET errors
     // from long-lived agent connections being closed by Bun's default 10s timeout
     idleTimeout: 0,
   });
+
+  // Graceful shutdown: stop accepting + flush/close the log store (bounded)
+  // before exiting, so queued turn metadata and body files are not dropped.
+  installShutdownHandlers({ server, logStore: runtime.logStore, exit: process.exit });
 
   console.log(
     `claude-code-provider-proxy listening on http://${server.hostname}:${server.port} (registry at /)`,

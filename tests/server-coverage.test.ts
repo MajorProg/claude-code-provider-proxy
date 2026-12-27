@@ -457,11 +457,12 @@ describe("GET /api/config/auth: dev-sigv4 metadata (never the token)", () => {
       // Metadata only — the minted short-lived token never appears.
       expect(text.includes("bedrock-api-key-")).toBe(false);
     } finally {
-      // Restore by empty string rather than the `delete` operator: `""` is
-      // falsy, so every consumer here (Boolean()/truthiness cred checks) treats
-      // it as absent, and it avoids the noDelete lint error.
-      process.env.AWS_ACCESS_KEY_ID = prevKey ?? "";
-      process.env.AWS_SECRET_ACCESS_KEY = prevSecret ?? "";
+      // Restore EXACTLY: delete when previously unset so a later `in` check sees
+      // it absent, else restore the previous value (never coerce to "").
+      if (prevKey === undefined) Reflect.deleteProperty(process.env, "AWS_ACCESS_KEY_ID");
+      else process.env.AWS_ACCESS_KEY_ID = prevKey;
+      if (prevSecret === undefined) Reflect.deleteProperty(process.env, "AWS_SECRET_ACCESS_KEY");
+      else process.env.AWS_SECRET_ACCESS_KEY = prevSecret;
     }
   });
 });
@@ -626,8 +627,12 @@ describe("log routes", () => {
       const oneJson = (await one.json()) as { meta: { seq: number } | null; body: unknown };
       expect(oneJson.meta?.seq).toBe(1);
 
-      // A session segment outside the allow-list -> 404.
-      expect((await h(get("/api/logs/sessions/bad.id"))).status).toBe(404);
+      // Dotted session ids are VALID (writer's raw-id allow-list); a degenerate
+      // `.`/`..` segment (percent-encoded so URL normalization doesn't strip it)
+      // is rejected as traversal-shaped -> 404.
+      expect((await h(get("/api/logs/sessions/bad.id"))).status).toBe(200);
+      expect((await h(get("/api/logs/sessions/%2e%2e"))).status).toBe(404);
+      expect((await h(get("/api/logs/sessions/%2e"))).status).toBe(404);
       // Too many path segments -> 404.
       expect((await h(get("/api/logs/sessions/sess-A/1/2"))).status).toBe(404);
 
@@ -771,6 +776,7 @@ describe("status surfaces with a multi-region provider", () => {
     const alibaba = json.providers.find((p) => p.key === "alibaba");
     expect(alibaba?.regions?.map((r) => r.region)).toEqual(["ap-southeast-1", "eu-central-1"]);
     const eu = alibaba?.regions?.find((r) => r.region === "eu-central-1");
+    // A flat region credential normalizes to a "default"-labeled pool entry.
     expect(eu?.keys.map((k) => k.label)).toEqual(["default"]);
     // Labels only — the credential value never appears.
     expect(JSON.stringify(json).includes("sk-alibaba-eu")).toBe(false);
@@ -793,9 +799,10 @@ describe("resolvePort import-time guard", () => {
       const spec: string = "../src/server.ts?invalid-port";
       await expect(import(spec)).rejects.toThrow(/Invalid PORT env value/);
     } finally {
-      // `""` is treated as absent by resolvePort (defaults to 8787); avoids the
-      // noDelete lint error while restoring the "unset" case correctly.
-      process.env.PORT = prev ?? "";
+      // Restore exactly (delete when previously unset; resolvePort treats an
+      // absent PORT as the 8787 default).
+      if (prev === undefined) Reflect.deleteProperty(process.env, "PORT");
+      else process.env.PORT = prev;
     }
   });
 });

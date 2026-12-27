@@ -619,7 +619,7 @@ describe("MetricsRegistry", () => {
     expect(text).toContain('ccpp_requests_total{provider="unknown",model="unknown",status="0"} 1');
   });
 
-  test("captured turns feed the process registry (capture seam)", async () => {
+  test("captured turns feed TOKEN counters only (capture seam; server owns requests)", async () => {
     resetMetricsRegistryForTests();
     const rec: Recorded = { turns: [] };
     const resp = new Response(readFixtureText("meta-messages.json"), {
@@ -634,8 +634,11 @@ describe("MetricsRegistry", () => {
     expect(text).toContain(
       'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-ember-1.1"} 50',
     );
-    expect(text).toContain('ccpp_failover_attempts_total{provider="meta"');
-    expect(text).toContain('status="200"} 1');
+    // Single owner: the SERVER hook records requests/latency/failover, capture
+    // records only tokens — so a captured turn must NOT appear in request or
+    // failover series.
+    expect(text).not.toContain('status="200"} 1');
+    expect(text).not.toContain('ccpp_failover_attempts_total{provider="meta"');
     resetMetricsRegistryForTests();
   });
 });

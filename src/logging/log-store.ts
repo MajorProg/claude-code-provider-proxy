@@ -433,6 +433,29 @@ export class LogStore {
   }
 
   /**
+   * List a session's turns with `requested_at >= sinceIso`, filtered in SQL (so
+   * a range export never scans the session's full history). Same failure/no-op
+   * semantics as {@link listTurns}.
+   */
+  async listTurnsSince(
+    sessionId: string,
+    sinceIso: string,
+    opts: ListTurnsOptions = {},
+  ): Promise<TurnMeta[]> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return [];
+    try {
+      return reader.listTurnsSince(sessionId, sinceIso, opts);
+    } catch (err) {
+      logger.warn("log-store failed to list turns since cutoff", {
+        session: sessionId,
+        message: errorMessage(err),
+      });
+      return [];
+    }
+  }
+
+  /**
    * Read and decompress one turn's body (its self-contained turn record), keyed
    * by `(sessionId, seq)`. Returns null when the row is absent, its body was
    * shed/pruned, or the file cannot be read.
