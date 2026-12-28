@@ -45,11 +45,11 @@ pools validate/serialize in `src/config.ts`. This file is hand-maintained
   ],
   "opus-like": [
     "zai.anthropic.global.glm-5.4",
-    "deepseek.anthropic.global.deepseek-v4-pro"
+    "deepseek.anthropic.global.deepseek-flash"
   ],
   "fable-like": [
     "zai.anthropic.global.glm-5.4",
-    "deepseek.anthropic.global.deepseek-v4-pro"
+    "deepseek.anthropic.global.deepseek-flash"
   ]
 }
 ```

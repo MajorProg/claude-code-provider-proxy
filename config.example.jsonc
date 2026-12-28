@@ -338,12 +338,12 @@
     ],
     "opus-like": [
       "zai.anthropic.global.glm-5.4",
-      "deepseek.anthropic.global.deepseek-v4-pro",
+      "deepseek.anthropic.global.deepseek-flash",
       "eurouter.openai.global.kimi-k3.1-pro"
     ],
     "fable-like": [
       "zai.anthropic.global.glm-5.4",
-      "deepseek.anthropic.global.deepseek-v4-pro",
+      "deepseek.anthropic.global.deepseek-flash",
       "eurouter.openai.global.kimi-k3.1-pro"
     ]
   },
