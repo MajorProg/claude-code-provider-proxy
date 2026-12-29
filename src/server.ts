@@ -574,6 +574,42 @@ function assertMaxTokens(parsed: JsonObject): void {
 }
 
 /**
+ * Enforce per-inbound-key limits (R11), on the RAW inbound estimate computed
+ * from the request body bytes BEFORE parsing/optimization/routing: the key
+ * limit is a caller budget and must reject before any work.
+ *
+ * - `contextWindowTokens`: estimate above the ceiling → 413
+ *   `request_too_large` naming the key label, estimate and limit. An estimate
+ *   exactly equal to the limit is allowed.
+ * - `maxOutputTokens`: a numeric `max_tokens` above the ceiling → 400
+ *   `invalid_request_error` naming the key label and limit. A missing or
+ *   non-numeric `max_tokens` is left to `assertMaxTokens` (unchanged).
+ *
+ * Missing limit fields on the key are a no-op. `/api/chat` uses the admin
+ * key (no limits) and never calls this.
+ */
+export function assertKeyLimits(
+  parsed: JsonObject,
+  key: InboundKeyEntry,
+  inboundEstimate: number,
+): void {
+  if (key.contextWindowTokens !== undefined && inboundEstimate > key.contextWindowTokens) {
+    throw new PayloadTooLargeError(
+      `Request exceeds contextWindowTokens of key "${key.label}" (estimated ${inboundEstimate} tokens, limit ${key.contextWindowTokens})`,
+    );
+  }
+  if (
+    key.maxOutputTokens !== undefined &&
+    typeof parsed.max_tokens === "number" &&
+    parsed.max_tokens > key.maxOutputTokens
+  ) {
+    throw new BadRequestError(
+      `Request exceeds maxOutputTokens of key "${key.label}" (max_tokens ${parsed.max_tokens}, limit ${key.maxOutputTokens})`,
+    );
+  }
+}
+
+/**
  * Resolve the outbound credential + header auth style for a route target.
  * Bedrock uses the region-aware token provider; external providers use their
  * static config API key + configured header style. Shared by the inference and
@@ -956,9 +992,15 @@ async function dispatchMessages(
   // `bytes` is the whole-body size the capture layer uses to decide whether the
   // conversation fits the per-turn body budget (oversized -> `messagesOmitted`).
   const { text, bytes } = await readBodyWithLimit(req);
+  // Raw inbound estimate (R11): computed from the raw body bytes BEFORE parse /
+  // optimizer / routing — key limits are a caller budget and must reject before
+  // any work. The provider context-window guard keeps its post-optimizer
+  // preview estimate inside runInference.
+  const inboundEstimate = estimateInputTokensFromBytes(bytes);
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
+  assertKeyLimits(parsed, caller, inboundEstimate);
   // Session-sticky affinity + experiment arms key off the Claude Code session
   // header — only when present (absent/blank ⇒ configured order, as before).
   const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
