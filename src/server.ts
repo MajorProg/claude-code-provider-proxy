@@ -112,6 +112,15 @@ const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
 /** Default max_tokens for the built-in chat test page when the body omits it. */
 const DEFAULT_CHAT_MAX_TOKENS = 1024;
 
+/**
+ * The resolved literal secret of the process-minted ephemeral inbound entry
+ * (never the ref object), or "" if no ephemeral entry exists.
+ */
+function ephemeralInboundKeyValue(config: ProxyConfig): string {
+  const entry = config.inboundAuth.keys.find((k) => k.label === "ephemeral");
+  return resolveSecret(entry?.secret ?? "");
+}
+
 /** Parse the bind port from env with a NaN/range guard (fail fast, not a silent NaN). */
 function resolvePort(): number {
   const raw = Bun.env.PORT;
@@ -1625,7 +1634,7 @@ function handleChatDispatch({
 function handleConfigGet({ config }: RouteContext): Response {
   // Resolved values for display/edit — safe only because this route requires
   // auth (an unauthenticated client is rejected before the handler runs).
-  return Response.json(serializeConfig(config));
+  return Response.json(serializeConfig(config, undefined, { resolveSecrets: true }));
 }
 
 function handleConfigStatus({ config, catalogManager }: RouteContext): Response {
@@ -2269,9 +2278,7 @@ export async function performConfigReload(input: {
   return {
     runtime: newRuntime,
     outcome: next.inboundAuth.ephemeralKey
-      ? {
-          ephemeralInboundKey: resolveSecret(next.inboundAuth.keys[0]?.secret ?? ""),
-        }
+      ? { ephemeralInboundKey: ephemeralInboundKeyValue(next) }
       : undefined,
   };
 }
@@ -2354,7 +2361,7 @@ async function main(): Promise<void> {
   }
   if (initialConfig.inboundAuth.ephemeralKey) {
     // Printed once, to the operator's console only (docker logs / CLI up).
-    const key = resolveSecret(initialConfig.inboundAuth.keys[0]?.secret ?? "");
+    const key = ephemeralInboundKeyValue(initialConfig);
     console.log(
       `No PROXY_INBOUND_KEY configured — generated an EPHEMERAL inbound key for this run: ${key}`,
     );

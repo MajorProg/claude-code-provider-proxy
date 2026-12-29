@@ -6,7 +6,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, serializeConfig, validateConfig } from "../src/config.ts";
+import { loadConfig, saveConfig, serializeConfig, validateConfig } from "../src/config.ts";
+import { Catalog } from "../src/model/catalog.ts";
+import { createFetchHandler, type Runtime } from "../src/server.ts";
 
 const ENV = {
   PROXY_INBOUND_KEY: "inbound-secret-abc123",
@@ -859,6 +861,12 @@ describe("serializeConfig secret refs + inbound key objects", () => {
     ]);
     expect(JSON.stringify(out).includes("sk-env-key")).toBe(false);
     expect(JSON.stringify(out).includes(keyPath)).toBe(false);
+    // Display mode resolves the env-ref key to its value; keyFile keeps the path.
+    const display = serializeConfig(cfg, env, { resolveSecrets: true });
+    expect((display.inboundAuth as { keys: unknown[] }).keys).toEqual([
+      { label: "path-key", keyFile: keyPath, contextWindowTokens: 200000 },
+      { label: "env-key", key: "sk-env-key", defaultEffort: "high" },
+    ]);
   });
 
   test("legacy-string env-ref inbound key round-trips as a string ref", async () => {
@@ -868,5 +876,92 @@ describe("serializeConfig secret refs + inbound key objects", () => {
     const out = serializeConfig(cfg, env);
     expect((out.inboundAuth as { keys: unknown[] }).keys).toEqual(["${PROXY_INBOUND_KEY}"]);
     expect(JSON.stringify(out).includes("inbound-secret-xyz")).toBe(false);
+    // Display mode shows the resolved key value.
+    const display = serializeConfig(cfg, env, { resolveSecrets: true });
+    expect((display.inboundAuth as { keys: unknown[] }).keys).toEqual(["inbound-secret-xyz"]);
+  });
+
+  test("GET /api/config resolves secrets for display while save writes refs and no resolved secret", async () => {
+    const secretPath = join(dir, "bedrock-display.key");
+    writeFileSync(secretPath, "bedrock-display-secret\n");
+    chmodSync(secretPath, 0o600);
+    const env = { BEDROCK_FILE: secretPath, PROVIDER_KEY: "sk-env-display-secret" };
+    const configPath = join(dir, "display-config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        server: { host: "127.0.0.1", port: 8787 },
+        inboundAuth: { keys: ["k"] },
+        primaryRegion: "us",
+        profilePreference: "global",
+        refreshIntervalMinutes: 60,
+        claudeFallbackToMantle: false,
+        regions: [{ key: "us", awsRegion: "us-east-1" }],
+        providers: {
+          bedrock: {
+            credential: "${BEDROCK_FILE}",
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+            },
+          },
+          zai: {
+            type: "anthropic",
+            credential: "${PROVIDER_KEY}",
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+        },
+      }),
+    );
+    const cfg = await loadConfig(configPath, env);
+    // handleConfigGet resolves display secrets through process.env.
+    const saved = {
+      BEDROCK_FILE: process.env.BEDROCK_FILE,
+      PROVIDER_KEY: process.env.PROVIDER_KEY,
+    };
+    process.env.BEDROCK_FILE = secretPath;
+    process.env.PROVIDER_KEY = "sk-env-display-secret";
+    try {
+      const catalog = new Catalog([], []);
+      const runtime = {
+        config: cfg,
+        tokenProvider: null,
+        catalogManager: { current: () => catalog, stop: () => {} },
+        logStore: { isEnabled: () => false, captureActive: () => false },
+      } as unknown as Runtime;
+      const handler = createFetchHandler(
+        () => runtime,
+        async () => undefined,
+      );
+      const res = await handler(
+        new Request("http://localhost/api/config", {
+          headers: { authorization: "Bearer k" },
+        }),
+      );
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as {
+        providers: Record<string, Record<string, unknown>>;
+      };
+      expect(body.providers.bedrock?.credential).toBe("bedrock-display-secret");
+      expect(body.providers.zai?.credential).toBe("sk-env-display-secret");
+      expect(JSON.stringify(body)).not.toContain("${BEDROCK_FILE}");
+      expect(JSON.stringify(body)).not.toContain("${PROVIDER_KEY}");
+    } finally {
+      if (saved.BEDROCK_FILE === undefined) delete process.env.BEDROCK_FILE;
+      else process.env.BEDROCK_FILE = saved.BEDROCK_FILE;
+      if (saved.PROVIDER_KEY === undefined) delete process.env.PROVIDER_KEY;
+      else process.env.PROVIDER_KEY = saved.PROVIDER_KEY;
+    }
+    // Save path preserves refs and never persists the resolved secrets.
+    const savePath = join(dir, "saved-config.json");
+    await saveConfig(savePath, cfg, env);
+    const written = await Bun.file(savePath).text();
+    expect(written).toContain("${BEDROCK_FILE}");
+    expect(written).toContain("${PROVIDER_KEY}");
+    expect(written).not.toContain("bedrock-display-secret");
+    expect(written).not.toContain("sk-env-display-secret");
   });
 });

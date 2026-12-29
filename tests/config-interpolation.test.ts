@@ -20,6 +20,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { resolveBedrockMode } from "../src/auth/bedrock-mode.ts";
+import { authenticateInbound } from "../src/auth/inbound.ts";
 import {
   decodeMarkers,
   interpolateEnvTracked,
@@ -612,13 +613,56 @@ describe("inboundAuth key objects", () => {
     }
   });
 
-  test("an env-ref legacy key stays (not filtered) with a derived label", async () => {
+  test("an env-ref legacy key whose env var is set stays (call-time resolved)", async () => {
     writeExternalConfig('"credential": "k",', '["${MISSING_KEY}"]');
-    const cfg = await loadConfig(path, {});
+    const cfg = await loadConfig(path, { MISSING_KEY: "present-secret" });
     expect(cfg.inboundAuth.keys).toHaveLength(1);
     expect(cfg.inboundAuth.keys[0]?.secret).toEqual({ kind: "env", envVar: "MISSING_KEY" });
     expect(cfg.inboundAuth.keys[0]?.label).toMatch(/^key-[0-9a-f]{8}$/);
     expect(cfg.inboundAuth.ephemeralKey).toBeUndefined();
+    expect(cfg.loadWarnings).toEqual(["legacy_env_secret:MISSING_KEY"]);
+  });
+
+  test("missing-env legacy key is unusable -> ephemeral key minted, warns, and authenticates", async () => {
+    writeExternalConfig('"credential": "k",', '["${MISSING_KEY}"]');
+    const cfg = await loadConfig(path, {});
+    expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+    expect(cfg.inboundAuth.keys).toHaveLength(1);
+    expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    const secret = cfg.inboundAuth.keys[0]?.secret;
+    const value = secret?.kind === "literal" ? secret.value : "";
+    expect(value).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(cfg.loadWarnings).toContain("MISSING_KEY");
     expect(cfg.loadWarnings).toContain("legacy_env_secret:MISSING_KEY");
+    const headers = new Request("http://localhost/v1/messages", {
+      headers: { authorization: `Bearer ${value}` },
+    }).headers;
+    const entry = cfg.inboundAuth.keys[0];
+    if (entry === undefined) throw new Error("expected ephemeral entry");
+    expect(authenticateInbound(headers, cfg.inboundAuth.keys)).toBe(entry);
+  });
+
+  test("missing-env object key and ${NAME_FILE} env ref do not suppress ephemeral minting", async () => {
+    writeExternalConfig(
+      '"credential": "k",',
+      `[{"label":"obj-env","key":"\${MISSING_KEY}"},{"label":"file-env","key":"\${MISSING_FILE}"}]`,
+    );
+    const cfg = await loadConfig(path, {});
+    expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+    expect(cfg.inboundAuth.keys).toHaveLength(1);
+    expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    expect(cfg.loadWarnings).toContain("legacy_env_secret:MISSING_KEY");
+    expect(cfg.loadWarnings).toContain("secret_env_missing:MISSING_FILE");
+  });
+
+  test("file ref whose env var is set but file is missing still stays (fail-closed, no ephemeral)", async () => {
+    const missingPath = join(dir, "absent.key");
+    writeExternalConfig('"credential": "k",', `[{"label":"file-ref","key":"\${KEY_FILE}"}]`);
+    const cfg = await loadConfig(path, { KEY_FILE: missingPath });
+    expect(cfg.inboundAuth.ephemeralKey).toBeUndefined();
+    expect(cfg.inboundAuth.keys).toEqual([
+      { label: "file-ref", secret: { kind: "file", envVar: "KEY_FILE" } },
+    ]);
+    expect(cfg.loadWarnings).toBeUndefined();
   });
 });

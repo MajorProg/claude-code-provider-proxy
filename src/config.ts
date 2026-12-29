@@ -22,7 +22,13 @@ import { INBOUND_KEY_PLACEHOLDER } from "./cli/env.ts";
 import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
 import { ConfigError } from "./errors.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
-import { FILE_REF_SENTINEL, type SecretInput, type SecretRef, secretEnvRef } from "./secrets.ts";
+import {
+  FILE_REF_SENTINEL,
+  readSecret,
+  type SecretInput,
+  type SecretRef,
+  secretEnvRef,
+} from "./secrets.ts";
 
 /**
  * Upper bound on an operator-supplied model-id regex source (`zaiWire` lists
@@ -166,6 +172,20 @@ function isFilteredLiteralSecret(secret: SecretRef): boolean {
   if (secret.kind !== "literal") return false;
   const value = secret.value;
   return value === "" || value === INBOUND_KEY_PLACEHOLDER || isEphemeralInboundKey(value);
+}
+
+/**
+ * True when an inbound key entry is an env ref (`${VAR}` or `${NAME_FILE}`)
+ * whose env var was missing/empty at load. Process env does not change at
+ * runtime, so such a key can never resolve — it must not suppress ephemeral
+ * key minting. A literal-path file ref (keyFile/credentialFile) or a file ref
+ * whose env var points at a missing/loose file still STAYS (runtime
+ * fail-closed / rotation).
+ */
+function isUnresolvableEnvRef(secret: SecretRef, table: readonly MarkerEntry[]): boolean {
+  if (secret.kind === "literal" || "path" in secret) return false;
+  const entry = table.find((e) => e.name === secret.envVar);
+  return entry === undefined || entry.resolved === "";
 }
 
 /** Parse an optional positive-integer config field. */
@@ -1352,8 +1372,10 @@ function validateServer(raw: unknown, ctx: ValidationContext): { host: string; p
  * - Objects take `{label, key|keyFile, contextWindowTokens?, maxOutputTokens?,
  *   defaultEffort?}`: label must be non-empty and unique, exactly one of
  *   key/keyFile, limits positive ints, defaultEffort on the ladder.
- * - Env/file refs STAY even when unresolved (read failures are runtime: auth
- *   fail-closed 401, never a load error).
+ * - Env/file refs STAY when their env var is set (file read failures are
+ *   runtime: auth fail-closed 401 / rotation, never a load error). Env refs
+ *   whose env var is missing/empty at load can never resolve and are dropped
+ *   for the ephemeral decision (warnings still emitted).
  * - When no entry remains an EPHEMERAL labeled key is minted so `keys` is
  *   always non-empty and auth is never bypassed (`extractInboundCredential`
  *   can never produce ""); the `ephemeralKey` marker is preserved.
@@ -1369,7 +1391,7 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
     if (typeof item === "string") {
       const parsed = parseSecretFieldWithContext(item, ctx);
       const secret = toSecretRef(parsed);
-      if (isFilteredLiteralSecret(secret)) continue;
+      if (isFilteredLiteralSecret(secret) || isUnresolvableEnvRef(secret, ctx.table)) continue;
       kept.push({ label: derivedKeyLabel(secret), secret });
       continue;
     }
@@ -1386,11 +1408,11 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
     if (hasKey) {
       const parsed = parseSecretFieldWithContext(assertString(item.key, `${where}.key`), ctx);
       secret = toSecretRef(parsed);
-      if (isFilteredLiteralSecret(secret)) continue;
     } else {
       const rawPath = assertString(item.keyFile, `${where}.keyFile`);
       secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
     }
+    if (isFilteredLiteralSecret(secret) || isUnresolvableEnvRef(secret, ctx.table)) continue;
     const contextWindowTokens = optionalPositiveInt(
       item.contextWindowTokens,
       `${where}.contextWindowTokens`,
@@ -2605,6 +2627,7 @@ interface SerializedSecretField {
 function serializeSecretInput(
   secret: SecretInput,
   exact: (s: string) => string,
+  displayRef?: (secret: SecretRef) => string,
 ): SerializedSecretField {
   if (typeof secret === "string" || secret.kind === "literal") {
     return {
@@ -2613,6 +2636,7 @@ function serializeSecretInput(
     };
   }
   if ("path" in secret) return { field: "credentialFile", value: exact(secret.path) };
+  if (displayRef !== undefined) return { field: "credential", value: displayRef(secret) };
   return { field: "credential", value: secretEnvRef(secret) ?? "" };
 }
 
@@ -2629,23 +2653,42 @@ function isLegacyStringEntry(entry: InboundKeyEntry): boolean {
   return derived && !("path" in entry.secret);
 }
 
+/** Options for {@link serializeConfig}. */
+export interface SerializeConfigOptions {
+  /**
+   * Display mode (GET /api/config): resolve env/file secret refs to their
+   * call-time values via readSecret (missing/unreadable → ""). Default
+   * (false) is the save path: refs are written back verbatim so resolved
+   * values are never persisted.
+   */
+  readonly resolveSecrets?: boolean;
+}
+
 /**
  * Serialize a validated ProxyConfig back to the raw config-file object shape.
  *
- * Secret refs (`${VAR}`, `${NAME_FILE}`, credentialFile/keyFile paths) are
- * written back verbatim from their SecretRefs, never as resolved values;
- * composite fields like modelsUrl have embedded env values restored (exact /
- * component-boundary matching when `env` is provided) — so a UI save preserves
- * env-driven config and never persists a secret meant to live in the
- * environment. Values not sourced from env are written literally (LAN pod).
+ * Save mode (default): secret refs (`${VAR}`, `${NAME_FILE}`, credentialFile/
+ * keyFile paths) are written back verbatim from their SecretRefs, never as
+ * resolved values; composite fields like modelsUrl have embedded env values
+ * restored (exact / component-boundary matching when `env` is provided) — so
+ * a UI save preserves env-driven config and never persists a secret meant to
+ * live in the environment. Values not sourced from env are written literally
+ * (LAN pod). Display mode (`resolveSecrets: true`) resolves refs instead.
  */
 export function serializeConfig(
   config: ProxyConfig,
   env?: Record<string, string | undefined>,
+  options?: SerializeConfigOptions,
 ): Record<string, unknown> {
-  const refs = env ? buildEnvRefMap(env) : [];
+  const resolveSecrets = options?.resolveSecrets === true;
+  // Display mode never restores ${VAR} refs (it shows resolved values instead).
+  const refs = env && !resolveSecrets ? buildEnvRefMap(env) : [];
   const exact = (s: string): string => (refs.length ? restoreExact(s, refs) : s);
   const embed = (s: string): string => (refs.length ? restoreEmbedded(s, refs) : s);
+  // Display-mode resolver: call-time read with the provided env (or process.env).
+  const displayRef = resolveSecrets
+    ? (secret: SecretRef): string => readSecret(secret, env).value ?? ""
+    : undefined;
 
   /**
    * Pool serialization rule: a one-entry pool with the default (or no) label
@@ -2664,13 +2707,13 @@ export function serializeConfig(
         (only.label === undefined || only.label === DEFAULT_POOL_LABEL) &&
         only.name === undefined
       ) {
-        const serialized = serializeSecretInput(only.credential, exact);
+        const serialized = serializeSecretInput(only.credential, exact, displayRef);
         return { [serialized.field]: serialized.value };
       }
     }
     return {
       credentials: pool.map((e) => {
-        const serialized = serializeSecretInput(e.credential, exact);
+        const serialized = serializeSecretInput(e.credential, exact, displayRef);
         return {
           [serialized.field]: serialized.value,
           ...(e.label ? { label: e.label } : {}),
@@ -2685,18 +2728,19 @@ export function serializeConfig(
     const secret = entry.secret;
     if (secret.kind === "literal" && isEphemeralInboundKey(secret.value)) {
       // Save path: an ephemeral key is a process artifact — write the bare ref
-      // so it is never persisted and the next boot re-mints. Display path (no
-      // env): keep the literal so the operator can copy it.
-      return env !== undefined ? "${PROXY_INBOUND_KEY}" : secret.value;
+      // so it is never persisted and the next boot re-mints. Display path:
+      // keep the literal so the operator can copy it.
+      return !resolveSecrets && env !== undefined ? "${PROXY_INBOUND_KEY}" : secret.value;
     }
     if (isLegacyStringEntry(entry)) {
       if (secret.kind === "literal") return exact(secret.value);
+      if (displayRef !== undefined) return displayRef(secret);
       return secretEnvRef(secret) ?? "";
     }
     const out: Record<string, unknown> = { label: entry.label };
     if (secret.kind === "literal") out.key = exact(secret.value);
     else if ("path" in secret) out.keyFile = exact(secret.path);
-    else out.key = secretEnvRef(secret) ?? "";
+    else out.key = displayRef !== undefined ? displayRef(secret) : (secretEnvRef(secret) ?? "");
     if (entry.contextWindowTokens !== undefined) {
       out.contextWindowTokens = entry.contextWindowTokens;
     }
@@ -2711,7 +2755,11 @@ export function serializeConfig(
   // a key-less setup still loads).
   const providers: Record<string, unknown> = {};
   if (config.providers.bedrock) {
-    const bedrockSecret = serializeSecretInput(config.providers.bedrock.credential, exact);
+    const bedrockSecret = serializeSecretInput(
+      config.providers.bedrock.credential,
+      exact,
+      displayRef,
+    );
     providers.bedrock = {
       type: "bedrock",
       [bedrockSecret.field]: bedrockSecret.value,

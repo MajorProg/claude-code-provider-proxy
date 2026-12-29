@@ -268,7 +268,11 @@ describe("performConfigReload", () => {
         rawConfig: rawConfig({ inboundAuth: { keys: [] } }),
         save: async () => {},
       });
-      expect(result.outcome?.ephemeralInboundKey).toBeTruthy();
+      expect(typeof result.outcome?.ephemeralInboundKey).toBe("string");
+      const secret = result.runtime.config.inboundAuth.keys[0]?.secret;
+      const expected = secret?.kind === "literal" ? secret.value : "";
+      expect(result.outcome?.ephemeralInboundKey).toBe(expected);
+      expect(expected).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
       result.runtime.catalogManager.stop();
       await result.runtime.logStore.close();
     } finally {

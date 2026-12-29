@@ -844,15 +844,15 @@ describe("loadConfig (JSONC + env interpolation)", () => {
     expect(cfg.providers.external.zai?.credential).toBe("");
   });
 
-  test("example config with NO env boots: env-ref inbound key + warnings, no crash", async () => {
-    // The zero-env scenario: the bare ${PROXY_INBOUND_KEY} stays an env ref
-    // (resolved at request time), ${VAR:-} provider creds resolve empty.
+  test("example config with NO env boots: ephemeral inbound key + warnings, no crash", async () => {
+    // The zero-env scenario: the bare ${PROXY_INBOUND_KEY} is an env ref whose
+    // env var is missing, so it cannot resolve -> an ephemeral key is minted;
+    // ${VAR:-} provider creds resolve empty. No crash.
     const cfg = await loadConfig("config.example.jsonc", {});
-    expect(cfg.inboundAuth.ephemeralKey).toBeUndefined();
-    expect(cfg.inboundAuth.keys[0]?.secret).toEqual({
-      kind: "env",
-      envVar: "PROXY_INBOUND_KEY",
-    });
+    expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+    expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    const secret = cfg.inboundAuth.keys[0]?.secret;
+    expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(cfg.providers.bedrock?.credential).toBe("");
     expect(cfg.loadWarnings).toEqual(["PROXY_INBOUND_KEY", "legacy_env_secret:PROXY_INBOUND_KEY"]);
   });

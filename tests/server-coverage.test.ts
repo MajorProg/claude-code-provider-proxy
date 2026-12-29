@@ -926,7 +926,8 @@ describe("server bootstrap: main() + import.meta.main", () => {
     try {
       const exampleConfig = JSON.stringify({
         server: { host: "127.0.0.1", port: 8787 },
-        inboundAuth: { keys: [] }, // empty -> ephemeral inbound key
+        // Unset PROXY_INBOUND_KEY env ref -> unusable at load -> ephemeral key.
+        inboundAuth: { keys: ["${PROXY_INBOUND_KEY}"] },
         primaryRegion: "us",
         profilePreference: "global",
         refreshIntervalMinutes: 60,
@@ -951,8 +952,11 @@ describe("server bootstrap: main() + import.meta.main", () => {
       expect(result.stderr).not.toContain("fatal startup error");
       // source !== "file" -> the boot-source warning (console.warn -> stderr).
       expect(result.stderr).toContain("Booting from config source: copied-example.");
-      // Ephemeral inbound key printed once, to the operator console.
-      expect(result.stdout).toMatch(/EPHEMERAL inbound key for this run: \S+/);
+      // Ephemeral inbound key printed once, to the operator console (resolved
+      // literal value, never a ref object).
+      expect(result.stdout).toMatch(
+        /EPHEMERAL inbound key for this run: ccpp-ephemeral-[0-9a-f]{32}/,
+      );
       // Bedrock disabled -> the external-only discovery line.
       expect(result.stdout).toContain("Bedrock disabled");
       expect(result.stdout).toContain("Discovery complete: 0 models loaded.");

@@ -55,13 +55,12 @@ describe("loadConfigResilient bootstrap tiers", () => {
     expect(source).toBe("copied-example");
     expect(existsSync(path)).toBe(true);
     expect(statSync(path).isFile()).toBe(true);
-    // The example's bare ${PROXY_INBOUND_KEY} stays an env ref (resolved at
-    // request time) with a legacy warning; no ephemeral key is minted.
-    expect(config.inboundAuth.ephemeralKey).toBeUndefined();
-    expect(config.inboundAuth.keys[0]?.secret).toEqual({
-      kind: "env",
-      envVar: "PROXY_INBOUND_KEY",
-    });
+    // The example's bare ${PROXY_INBOUND_KEY} is a missing-env ref -> an
+    // ephemeral key is minted and the missing/legacy warnings are surfaced.
+    expect(config.inboundAuth.ephemeralKey).toBe(true);
+    expect(config.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    const secret = config.inboundAuth.keys[0]?.secret;
+    expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(config.loadWarnings).toEqual([
       "PROXY_INBOUND_KEY",
       "legacy_env_secret:PROXY_INBOUND_KEY",
@@ -75,10 +74,8 @@ describe("loadConfigResilient bootstrap tiers", () => {
     const { config, source } = await loadConfigResilient(path, {});
     expect(source).toBe("example-memory");
     expect(statSync(path).isDirectory()).toBe(true); // untouched
-    expect(config.inboundAuth.keys[0]?.secret).toEqual({
-      kind: "env",
-      envVar: "PROXY_INBOUND_KEY",
-    });
+    expect(config.inboundAuth.ephemeralKey).toBe(true);
+    expect(config.inboundAuth.keys[0]?.label).toBe("ephemeral");
   });
 
   test("no file, no example: built-in default boots with zero providers + ephemeral key", async () => {

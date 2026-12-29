@@ -9,10 +9,14 @@
  * response. Public surfaces (/status.json) carry only a boolean, never the key.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { authenticateInbound } from "../src/auth/inbound.ts";
 import {
   generateEphemeralInboundKey,
   isEphemeralInboundKey,
+  loadConfig,
   type ProxyConfig,
   serializeConfig,
   validateConfig,
@@ -86,6 +90,34 @@ describe("authenticateInbound with a minted key", () => {
       new Headers(),
     ]) {
       expect(() => authenticateInbound(h, cfg.inboundAuth.keys)).toThrow(UnauthorizedError);
+    }
+  });
+
+  test("unset ${PROXY_INBOUND_KEY} env ref mints an ephemeral key, auth works, save writes the ref", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-eph-envref-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...BASE,
+          inboundAuth: { keys: ["${PROXY_INBOUND_KEY}"] },
+        }),
+      );
+      const cfg = await loadConfig(path, {});
+      expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+      expect(cfg.inboundAuth.keys).toHaveLength(1);
+      expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+      const key = ephemeralKey(cfg);
+      expect(key).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+      const headers = new Request("http://localhost/v1/messages", {
+        headers: { authorization: `Bearer ${key}` },
+      }).headers;
+      expect(authenticateInbound(headers, cfg.inboundAuth.keys).label).toBe("ephemeral");
+      const saved = serializeConfig(cfg, {}) as { inboundAuth: { keys: string[] } };
+      expect(saved.inboundAuth.keys).toEqual(["${PROXY_INBOUND_KEY}"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
