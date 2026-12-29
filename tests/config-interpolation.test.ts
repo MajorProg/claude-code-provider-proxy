@@ -27,6 +27,7 @@ import {
   loadConfig,
   type MarkerEntry,
   parseSecretField,
+  serializeConfig,
   validateConfig,
 } from "../src/config.ts";
 import { ConfigError, ProviderDisabledError } from "../src/errors.ts";
@@ -685,5 +686,98 @@ describe("inboundAuth key objects", () => {
       { label: "file-ref", secret: { kind: "file", envVar: "KEY_FILE" } },
     ]);
     expect(cfg.loadWarnings).toBeUndefined();
+  });
+});
+
+describe("${NAME_FILE:-default} path fallback", () => {
+  test("unset env resolves to the default path ref, reads at call time, and serializes the fallback form", async () => {
+    const secretPath = writeSecretFile("fallback.key", "fallback-secret-1\n");
+    writeConfig(`\${TEST_KEY_FILE:-${secretPath}}`);
+    const cfg = await loadConfig(path, {});
+    expect(cfg.providers.bedrock?.credential).toEqual({ kind: "file", path: secretPath });
+    expect(cfg.loadWarnings).toBeUndefined();
+    expect(resolveSecret(cfg.providers.bedrock?.credential ?? "", {})).toBe("fallback-secret-1");
+    // Call-time read: rotating the default file is observed without reload.
+    writeFileSync(secretPath, "fallback-secret-2\n");
+    chmodSync(secretPath, 0o600);
+    expect(resolveSecret(cfg.providers.bedrock?.credential ?? "", {})).toBe("fallback-secret-2");
+    // Display mode resolves the file content; save mode preserves the original form.
+    const display = serializeConfig(cfg, {}, { resolveSecrets: true }) as {
+      providers: Record<string, Record<string, unknown>>;
+    };
+    expect(display.providers.bedrock?.credential).toBe("fallback-secret-2");
+    const saved = serializeConfig(cfg, {});
+    const providers = saved.providers as Record<string, Record<string, unknown>>;
+    expect(providers.bedrock?.credential).toBe(`\${TEST_KEY_FILE:-${secretPath}}`);
+    const roundPath = join(dir, "round-fallback.json");
+    writeFileSync(roundPath, JSON.stringify(saved));
+    const reloaded = await loadConfig(roundPath, {});
+    expect(reloaded.providers.bedrock?.credential).toEqual({ kind: "file", path: secretPath });
+    expect(resolveSecret(reloaded.providers.bedrock?.credential ?? "", {})).toBe(
+      "fallback-secret-2",
+    );
+  });
+
+  test("set env uses the env path at call time and serialization keeps the fallback form", async () => {
+    const defaultPath = writeSecretFile("fallback-default.key", "default-secret\n");
+    const envPath = writeSecretFile("fallback-env.key", "env-secret-1\n");
+    writeConfig(`\${TEST_KEY_FILE:-${defaultPath}}`);
+    const env = { TEST_KEY_FILE: envPath };
+    const cfg = await loadConfig(path, env);
+    expect(cfg.providers.bedrock?.credential).toEqual({
+      kind: "file",
+      envVar: "TEST_KEY_FILE",
+    });
+    expect(resolveSecret(cfg.providers.bedrock?.credential ?? "", env)).toBe("env-secret-1");
+    writeFileSync(envPath, "env-secret-2\n");
+    chmodSync(envPath, 0o600);
+    expect(resolveSecret(cfg.providers.bedrock?.credential ?? "", env)).toBe("env-secret-2");
+    const saved = serializeConfig(cfg, env);
+    const providers = saved.providers as Record<string, Record<string, unknown>>;
+    expect(providers.bedrock?.credential).toBe(`\${TEST_KEY_FILE:-${defaultPath}}`);
+    const roundPath = join(dir, "round-env-fallback.json");
+    writeFileSync(roundPath, JSON.stringify(saved));
+    const reloaded = await loadConfig(roundPath, env);
+    expect(reloaded.providers.bedrock?.credential).toEqual({
+      kind: "file",
+      envVar: "TEST_KEY_FILE",
+    });
+  });
+
+  test("inbound key fallback forms preserve origin on serialization (object key + legacy string)", async () => {
+    const defPath = writeSecretFile("inbound-fallback.key", "inbound-fallback-secret\n");
+    writeExternalConfig(
+      '"credential": "k",',
+      `[{"label":"fb","key":"\${INBOUND_FILE:-${defPath}}"}]`,
+    );
+    const objCfg = await loadConfig(path, {});
+    expect(objCfg.inboundAuth.keys[0]?.secret).toEqual({ kind: "file", path: defPath });
+    const objSaved = serializeConfig(objCfg, {}) as { inboundAuth: { keys: unknown[] } };
+    expect(objSaved.inboundAuth.keys).toEqual([
+      { label: "fb", key: `\${INBOUND_FILE:-${defPath}}` },
+    ]);
+    const objDisplay = serializeConfig(objCfg, {}, { resolveSecrets: true }) as {
+      inboundAuth: { keys: unknown[] };
+    };
+    expect(objDisplay.inboundAuth.keys).toEqual([{ label: "fb", key: "inbound-fallback-secret" }]);
+
+    writeExternalConfig('"credential": "k",', `["\${INBOUND_FILE:-${defPath}}"]`);
+    const legacyCfg = await loadConfig(path, {});
+    const legacySaved = serializeConfig(legacyCfg, {}) as { inboundAuth: { keys: unknown[] } };
+    expect(legacySaved.inboundAuth.keys).toEqual([`\${INBOUND_FILE:-${defPath}}`]);
+    const legacyDisplay = serializeConfig(legacyCfg, {}, { resolveSecrets: true }) as {
+      inboundAuth: { keys: unknown[] };
+    };
+    expect(legacyDisplay.inboundAuth.keys).toEqual(["inbound-fallback-secret"]);
+  });
+
+  test("tracked markers decode a _FILE fallback in non-secret fields and parse to a path ref", () => {
+    const missing = new Set<string>();
+    const { text, table } = interpolateEnvTracked('{"x":"${P_FILE:-/deflt}"}', {}, missing);
+    const parsed = JSON.parse(text) as { x: string };
+    expect(table[0]).toMatchObject({ name: "P_FILE", isFile: true, fallback: "/deflt" });
+    expect(decodeMarkers(parsed.x, table)).toBe("/deflt");
+    expect(parseSecretField(parsed.x, table)).toEqual({ kind: "file", path: "/deflt" });
+    expect(missing.size).toBe(0);
   });
 });

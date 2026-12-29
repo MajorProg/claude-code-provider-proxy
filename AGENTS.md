@@ -147,7 +147,23 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   surface in `/status.json`, `/api/config/status`, and `doctor`);
   `${VAR:-default}` (bash-like, empty default allowed) is the "configured but
   inactive until the env var is set" form; secrets are restored to `${ENV}`
-  form on UI save. **Boot never fails for missing info**: a missing config file
+  form on UI save. Secret refs: `${NAME_FILE}` (env var holds an owner-only
+  0400/0600 file path, read at call time) and `credentialFile`/`keyFile`
+  (literal or `${VAR}`-interpolated path, read at call time) are resolved at
+  call time; `${NAME_FILE:-/path}` falls back to the literal default path when
+  unset and serializes back as that fallback form; legacy `${VAR}` secrets load
+  with a `legacy_env_secret:<VAR>` warning and unset `*_FILE` vars warn
+  `secret_env_missing:<VAR>`. `inboundAuth.keys` accepts legacy strings
+  (normalized with a derived `key-<sha256:8>` label) or objects
+  `{label, key|keyFile, contextWindowTokens?, maxOutputTokens?,
+  defaultEffort?}` (unique non-empty label; positive-int limits; `defaultEffort`
+  on `minimal|low|medium|high|xhigh|max`); placeholder or stale-ephemeral
+  resolved inbound keys fail closed and do not suppress ephemeral minting.
+  `GET /api/config` returns display-resolved values while UI save preserves
+  refs (resolved secrets are never persisted as literals). Optional top-level
+  `blockedModels` is a glob list (`*`/`?`) on full canonical ids; blocked
+  models never route and are filtered from discovery/listings. **Boot never
+  fails for missing info**: a missing config file
   bootstraps (real file → copy `config.example.jsonc` → example in memory →
   built-in zero-provider default via `loadConfigResilient`), and an unset
   `PROXY_INBOUND_KEY` mints an EPHEMERAL inbound key (printed once at boot,

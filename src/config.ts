@@ -26,6 +26,7 @@ import {
 } from "./auth/inbound.ts";
 import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
 import { ConfigError } from "./errors.ts";
+import { logger } from "./logging/logger.ts";
 import { compileModelBlocklist, isBlockedCanonicalId } from "./model/blocklist.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
 import {
@@ -1182,10 +1183,18 @@ export interface MarkerEntry {
   readonly name: string;
   readonly resolved: string;
   readonly isFile: boolean;
+  /** Present for `${NAME_FILE:-default}`: the default path (used when unset). */
+  readonly fallback?: string;
+  /** For `${NAME_FILE:-default}`: whether the env var supplied the path. */
+  readonly fromEnv?: boolean;
 }
 
 const ENV_MARKER_PREFIX = "\u0000ccpp-env:";
+const FILES_MARKER_PREFIX = "\u0000ccpp-files:";
 const MARKER_TOKEN_PREFIX = "\u0000ccpp-";
+
+/** Original `${NAME_FILE:-default}` text for refs produced from a fallback form. */
+const secretRefOrigins = new WeakMap<SecretRef, string>();
 
 /** Escape a string for insertion inside a JSON string literal. */
 function escapeJsonString(value: string): string {
@@ -1224,7 +1233,18 @@ export function interpolateEnvTracked(
       const value = env[name] ?? "";
       const hasValue = value !== "";
       if (name.endsWith("_FILE")) {
-        table.push({ name, resolved: hasValue ? value : (fallback ?? ""), isFile: true });
+        if (fallback !== undefined) {
+          const index = table.length;
+          table.push({
+            name,
+            resolved: hasValue ? value : fallback,
+            isFile: true,
+            fallback,
+            fromEnv: hasValue,
+          });
+          return escapeJsonString(`${FILES_MARKER_PREFIX}${index}\u0000`);
+        }
+        table.push({ name, resolved: hasValue ? value : "", isFile: true });
         return escapeJsonString(`${FILE_REF_SENTINEL}${name}\u0000`);
       }
       if (fallback !== undefined) {
@@ -1264,6 +1284,8 @@ export function decodeMarkers(s: string, table: readonly MarkerEntry[]): string 
     } else if (token.startsWith("ccpp-file:")) {
       const name = token.slice("ccpp-file:".length);
       out += table.find((e) => e.isFile && e.name === name)?.resolved ?? "";
+    } else if (token.startsWith("ccpp-files:")) {
+      out += table[Number(token.slice("ccpp-files:".length))]?.resolved ?? "";
     }
     i = end + 1;
   }
@@ -1276,11 +1298,28 @@ export function decodeMarkers(s: string, table: readonly MarkerEntry[]): string 
  * mixture of marker + text (or a malformed marker) is rejected.
  */
 export function parseSecretField(raw: string, table: readonly MarkerEntry[]): SecretInput {
-  const hasMarker = raw.includes(FILE_REF_SENTINEL) || raw.includes(ENV_MARKER_PREFIX);
+  const hasMarker =
+    raw.includes(FILE_REF_SENTINEL) ||
+    raw.includes(ENV_MARKER_PREFIX) ||
+    raw.includes(FILES_MARKER_PREFIX);
   if (!hasMarker) return raw;
   if (raw.startsWith(FILE_REF_SENTINEL) && raw.endsWith("\u0000")) {
     const name = raw.slice(FILE_REF_SENTINEL.length, -1);
     if (name.length > 0 && !name.includes("\u0000")) return { kind: "file", envVar: name };
+  }
+  if (raw.startsWith(FILES_MARKER_PREFIX) && raw.endsWith("\u0000")) {
+    const indexText = raw.slice(FILES_MARKER_PREFIX.length, -1);
+    if (indexText.length > 0 && Number.isInteger(Number(indexText))) {
+      const entry = table[Number(indexText)];
+      if (entry !== undefined && entry.fallback !== undefined) {
+        const ref: SecretRef =
+          entry.fromEnv === true
+            ? { kind: "file", envVar: entry.name }
+            : { kind: "file", path: entry.fallback };
+        secretRefOrigins.set(ref, `\${${entry.name}:-${entry.fallback}}`);
+        return ref;
+      }
+    }
   }
   if (raw.startsWith(ENV_MARKER_PREFIX) && raw.endsWith("\u0000")) {
     const indexText = raw.slice(ENV_MARKER_PREFIX.length, -1);
@@ -2684,29 +2723,46 @@ function literalSecretValue(secret: SecretInput): string | undefined {
   return secret.kind === "literal" ? secret.value : undefined;
 }
 
+/** Identifier-only context for restore warnings (never secret values). */
+interface SecretRefContext {
+  readonly provider: string;
+  readonly label: string;
+}
+
 /**
  * Restore the current SecretRef when an incoming literal equals the current
  * secret's call-time resolved value (display GET → save POST round-trip).
  * Refs in the incoming config (e.g. credentialFile path refs) stay as-is, and
- * changed values stay the new literal.
+ * changed values stay the new literal. If a ref-backed secret does NOT match
+ * the live resolved value (e.g. a file rotated between GET and POST), the
+ * literal is kept but a warn (provider/label only — never the value) records
+ * that the ref was dropped.
  */
 function restoreSecretInput(
   currentSecret: SecretInput,
   incomingSecret: SecretInput,
+  context: SecretRefContext,
   env?: Record<string, string | undefined>,
 ): SecretInput {
   const incoming = literalSecretValue(incomingSecret);
   if (incoming === undefined) return incomingSecret;
   if (typeof currentSecret === "string" || currentSecret.kind === "literal") return incomingSecret;
   const resolved = readSecret(currentSecret, env).value ?? "";
-  return incoming === resolved ? currentSecret : incomingSecret;
+  if (incoming === resolved) return currentSecret;
+  logger.warn("secret ref did not match live value; saving literal", {
+    provider: context.provider,
+    label: context.label,
+  });
+  return incomingSecret;
 }
 
 /** Match next pool entries (positionally, then by label/name) and restore refs. */
 function restorePool(
   currentPool: readonly CredentialPoolEntry[],
   nextPool: readonly CredentialPoolEntry[],
+  provider: string,
   env?: Record<string, string | undefined>,
+  labelPrefix = "",
 ): CredentialPoolEntry[] {
   return nextPool.map((entry, index) => {
     const positional = currentPool[index];
@@ -2715,7 +2771,12 @@ function restorePool(
         ? positional
         : currentPool.find((c) => c.label === entry.label && c.name === entry.name);
     if (currentEntry === undefined) return entry;
-    const credential = restoreSecretInput(currentEntry.credential, entry.credential, env);
+    const credential = restoreSecretInput(
+      currentEntry.credential,
+      entry.credential,
+      { provider, label: `${labelPrefix}${entry.label ?? `unnamed-#${index + 1}`}` },
+      env,
+    );
     return credential === entry.credential ? entry : { ...entry, credential };
   });
 }
@@ -2755,7 +2816,12 @@ function restoreInboundKeys(
     if (matchedIndex === -1) return entry;
     used.add(matchedIndex);
     const currentEntry = currentKeys[matchedIndex] as InboundKeyEntry;
-    const secret = restoreSecretInput(currentEntry.secret, entry.secret, env);
+    const secret = restoreSecretInput(
+      currentEntry.secret,
+      entry.secret,
+      { provider: "inbound", label: currentEntry.label },
+      env,
+    );
     if (secret === entry.secret && currentEntry.label === entry.label) return entry;
     return { ...entry, label: currentEntry.label, secret: toSecretRef(secret) };
   });
@@ -2780,7 +2846,12 @@ export function preserveSecretRefsFrom(
   if (bedrockNext !== undefined && bedrockCurrent !== undefined) {
     bedrock = {
       ...bedrockNext,
-      credential: restoreSecretInput(bedrockCurrent.credential, bedrockNext.credential, env),
+      credential: restoreSecretInput(
+        bedrockCurrent.credential,
+        bedrockNext.credential,
+        { provider: "bedrock", label: "credential" },
+        env,
+      ),
     };
   }
   const external: Record<string, ExternalProviderConfig> = Object.create(null);
@@ -2790,7 +2861,7 @@ export function preserveSecretRefsFrom(
       external[key] = p;
       continue;
     }
-    const credentials = restorePool(cur.credentials, p.credentials, env);
+    const credentials = restorePool(cur.credentials, p.credentials, key, env);
     let regions: Record<string, ExternalProviderRegion> | undefined;
     if (p.regions !== undefined) {
       const restoredRegions: Record<string, ExternalProviderRegion> = Object.create(null);
@@ -2804,7 +2875,13 @@ export function preserveSecretRefsFrom(
           restoredRegions[regionKey] = r;
           continue;
         }
-        const regionCredentials = restorePool(curRegion.credentials, r.credentials, env);
+        const regionCredentials = restorePool(
+          curRegion.credentials,
+          r.credentials,
+          key,
+          env,
+          `${regionKey}:`,
+        );
         let restoredRegion: ExternalProviderRegion = { ...r, credentials: regionCredentials };
         const firstRegionCredential = regionCredentials[0];
         if (firstRegionCredential !== undefined) {
@@ -2855,8 +2932,15 @@ function serializeSecretInput(
       value: exact(typeof secret === "string" ? secret : secret.value),
     };
   }
+  const origin = secretRefOrigins.get(secret);
+  if (displayRef !== undefined) {
+    if ("path" in secret && origin === undefined) {
+      return { field: "credentialFile", value: exact(secret.path) };
+    }
+    return { field: "credential", value: displayRef(secret) };
+  }
+  if (origin !== undefined) return { field: "credential", value: origin };
   if ("path" in secret) return { field: "credentialFile", value: exact(secret.path) };
-  if (displayRef !== undefined) return { field: "credential", value: displayRef(secret) };
   return { field: "credential", value: secretEnvRef(secret) ?? "" };
 }
 
@@ -2870,7 +2954,7 @@ function isLegacyStringEntry(entry: InboundKeyEntry): boolean {
     return false;
   }
   const derived = entry.label === derivedKeyLabel(entry.secret);
-  return derived && !("path" in entry.secret);
+  return derived && (!("path" in entry.secret) || secretRefOrigins.has(entry.secret));
 }
 
 /** Options for {@link serializeConfig}. */
@@ -2946,6 +3030,7 @@ export function serializeConfig(
   /** Inbound key serialization: ephemeral/legacy strings, objects otherwise. */
   const serializeInboundKey = (entry: InboundKeyEntry): string | Record<string, unknown> => {
     const secret = entry.secret;
+    const origin = secretRefOrigins.get(secret);
     if (secret.kind === "literal" && isEphemeralInboundKey(secret.value)) {
       // Save path: an ephemeral key is a process artifact — write the bare ref
       // so it is never persisted and the next boot re-mints. Display path:
@@ -2955,12 +3040,15 @@ export function serializeConfig(
     if (isLegacyStringEntry(entry)) {
       if (secret.kind === "literal") return exact(secret.value);
       if (displayRef !== undefined) return displayRef(secret);
+      if (origin !== undefined) return origin;
       return secretEnvRef(secret) ?? "";
     }
     const out: Record<string, unknown> = { label: entry.label };
     if (secret.kind === "literal") out.key = exact(secret.value);
-    else if ("path" in secret) out.keyFile = exact(secret.path);
-    else out.key = displayRef !== undefined ? displayRef(secret) : (secretEnvRef(secret) ?? "");
+    else if ("path" in secret && origin === undefined) out.keyFile = exact(secret.path);
+    else if (displayRef !== undefined) out.key = displayRef(secret);
+    else if (origin !== undefined) out.key = origin;
+    else out.key = secretEnvRef(secret) ?? "";
     if (entry.contextWindowTokens !== undefined) {
       out.contextWindowTokens = entry.contextWindowTokens;
     }

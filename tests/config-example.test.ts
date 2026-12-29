@@ -33,4 +33,18 @@ describe("config.example.jsonc (Task 1.4)", () => {
     const notes = readFileSync("docs/deploy-notes.md", "utf8");
     expect(notes).toContain("Milestone 1");
   });
+
+  test("AGENTS.md documents the M1 config surface and deploy notes record a Docs line", () => {
+    const agents = readFileSync("AGENTS.md", "utf8");
+    expect(agents).toContain("${NAME_FILE}");
+    expect(agents).toContain("${NAME_FILE:-");
+    expect(agents).toContain("credentialFile");
+    expect(agents).toContain("keyFile");
+    expect(agents).toContain("inboundAuth.keys");
+    expect(agents).toContain("defaultEffort");
+    expect(agents).toContain("blockedModels");
+    const notes = readFileSync("docs/deploy-notes.md", "utf8");
+    expect(notes).toMatch(/Milestone 1[\s\S]*- \*\*Docs:\*\*/);
+    expect(notes).toContain("Tasks 6.1/6.4");
+  });
 });

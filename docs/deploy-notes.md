@@ -29,6 +29,12 @@ and the Owner's explicit go while the Owner is present.
     `bytes / 4` to the shared `ceil(bytes / 2) × 1.1` ruler
     (`estimateInputTokensFromBytes`), plus commented `blockedModels`
     documentation in the example config.
+- **Docs:** AGENTS.md Config section hand-updated (secret refs
+  `${NAME_FILE}`/`${NAME_FILE:-default}`, `credentialFile`/`keyFile`, inbound
+  key objects with labels/limits/`defaultEffort`, and `blockedModels`; note: no
+  doc generator). Explicitly deferred to Tasks 6.1/6.4: full documentation and
+  example-config schema sync (`docs/VIRTUAL_MODELS.md`, `config.example.jsonc`,
+  deploy runbook/declaration docs).
 - **Prerequisites:** _TBD at deploy time (versions, config/secret-file
   placement, env vars by name only — no values in this note)._
 - **Rollback:** _TBD at deploy time (revert the milestone branch / restore

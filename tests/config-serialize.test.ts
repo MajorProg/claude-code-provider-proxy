@@ -1271,4 +1271,66 @@ describe("preserveSecretRefsFrom — display→save secret ref preservation", ()
       else process.env.ZAI_KEY_FILE = savedEnv;
     }
   });
+
+  test("warns (provider/label only) when a ref-backed secret falls back to a literal", async () => {
+    const configPath = join(dir, "warn-config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        server: { host: "127.0.0.1", port: 8787 },
+        inboundAuth: { keys: ["k"] },
+        primaryRegion: "us",
+        profilePreference: "global",
+        refreshIntervalMinutes: 60,
+        claudeFallbackToMantle: false,
+        regions: [{ key: "us", awsRegion: "us-east-1" }],
+        providers: {
+          zai: {
+            type: "anthropic",
+            credential: "${POOL_KEY}",
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+        },
+        logging: {
+          enabled: false,
+          dir: join(dir, "logs"),
+          systemDir: "system",
+          sessionDir: "sessions",
+        },
+        chatPage: { enabled: false },
+      }),
+    );
+    const current = await loadConfig(configPath, { POOL_KEY: "sk-before-rotation" });
+    const display = serializeConfig(
+      current,
+      { POOL_KEY: "sk-before-rotation" },
+      { resolveSecrets: true },
+    ) as { providers: Record<string, Record<string, unknown>> };
+    const next = validateConfig(display);
+    const lines: string[] = [];
+    const original = console.warn;
+    console.warn = ((...args: unknown[]) => {
+      lines.push(args.map(String).join(" "));
+    }) as typeof console.warn;
+    let restored: ReturnType<typeof preserveSecretRefsFrom>;
+    try {
+      // The live env rotated after GET: incoming literal no longer matches.
+      restored = preserveSecretRefsFrom(current, next, { POOL_KEY: "sk-after-rotation" });
+    } finally {
+      console.warn = original;
+    }
+    expect(restored.providers.external.zai?.credential).toBe("sk-before-rotation");
+    const warnLine = lines.find((line) =>
+      line.includes("secret ref did not match live value; saving literal"),
+    );
+    expect(warnLine).toBeDefined();
+    expect(warnLine).toContain("provider=zai");
+    expect(warnLine).toContain("label=default");
+    const output = lines.join("\n");
+    expect(output).not.toContain("sk-before-rotation");
+    expect(output).not.toContain("sk-after-rotation");
+  });
 });
