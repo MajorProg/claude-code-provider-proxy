@@ -37,6 +37,7 @@
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import type { CredentialPoolEntry, InboundKeyEntry, ProxyConfig } from "./config.ts";
+import { canCountTokens } from "./count-tokens.ts";
 import {
   BadRequestError,
   PayloadTooLargeError,
@@ -637,6 +638,56 @@ export interface FailoverOutcome {
   readonly servedModel: string;
   /** 1-based number of attempts consumed. */
   readonly attempts: number;
+  /** Input-size estimate supplied to the engine, when one was provided. */
+  readonly estimatedInputTokens?: number;
+  /**
+   * Exact input token count from the provider's count_tokens call (R12).
+   * Present only when the near-limit exact count ran and succeeded for the
+   * candidate that served; absent when it did not run or fell back to estimate.
+   */
+  readonly exactInputTokens?: number;
+}
+
+/**
+ * Smallest estimate that triggers exact counting for a limit: `ceil(limit ×
+ * 0.9)`, computed in integer arithmetic (`ceil(limit * 9 / 10)`) so a decimal
+ * product can never round a boundary value up by one.
+ */
+export function exactCountThreshold(limit: number): number {
+  return Math.ceil((limit * 9) / 10);
+}
+
+/**
+ * Near-limit exact counting options (R12, messages path only).
+ *
+ * When the estimate is at or above 90% of an applicable limit (the inbound
+ * key's `contextWindowTokens` or the candidate's provider context window) and
+ * the target supports native count_tokens ({@link canCountTokens}), the engine
+ * calls `count` once per candidate BEFORE the message attempt and enforces the
+ * exact count: above `keyLimit` → immediate 413 (whole request, no failover),
+ * above the target window → candidate skipped (next candidate tried; 413 when
+ * every candidate is skipped). A failed count call falls back to the estimate
+ * with a warning; auth/rate-limit errors from the count call then surface
+ * through the normal message attempt and its failover rules.
+ */
+export interface ExactCountOptions {
+  /** Inbound key input ceiling; exact count above it → 413 for the request. */
+  readonly keyLimit?: number;
+  /** Inbound key label named in the 413 message. */
+  readonly keyLabel?: string;
+  /**
+   * Estimate compared against the limits for the 90% trigger; defaults to
+   * {@link executeWithFailover}'s `estimatedInputTokens`.
+   */
+  readonly estimate?: number;
+  /**
+   * One provider count_tokens call for the candidate attempt, with the caller's
+   * auth/headers/body/signal (supplied by the messages path).
+   */
+  readonly count: (ctx: {
+    target: RouteTarget;
+    entry: CredentialPoolEntry | undefined;
+  }) => Promise<number>;
 }
 
 /** One flattened attempt in the plan. */
@@ -871,6 +922,11 @@ export async function executeWithFailover(opts: {
    * the context-window guard. Absent ⇒ no candidate is context-skipped.
    */
   estimatedInputTokens?: number | undefined;
+  /**
+   * Near-limit exact counting (R12); messages path only. Absent ⇒ no
+   * count_tokens calls (the count_tokens endpoint itself stays unchanged).
+   */
+  exactCount?: ExactCountOptions | undefined;
 }): Promise<FailoverOutcome> {
   const { config, catalog, canonicalId, signal, exec, cooldownStore } = opts;
   const sessionId = opts.sessionId;
@@ -946,11 +1002,80 @@ export async function executeWithFailover(opts: {
   // Record the benched scope so those attempts are skipped, advancing straight
   // to the next provider's attempt (or, when none remain, rethrowing the 429).
   let skipScope: string | undefined;
+  // Near-limit exact counting (R12) state: one count_tokens call per candidate
+  // (cached across its pool keys), every exact-skipped candidate recorded for
+  // the all-skipped 413.
+  const exactCount = opts.exactCount;
+  const exactEstimate = exactCount?.estimate ?? opts.estimatedInputTokens;
+  type CandidateExactState =
+    | { readonly kind: "ok"; readonly exact: number }
+    | { readonly kind: "failed" }
+    | { readonly kind: "skipped-window"; readonly exact: number };
+  const exactByCandidate = new Map<string, CandidateExactState>();
+  const exactSkipped: { model: string; exactTokens: number }[] = [];
   for (let i = 0; i < attempts.length; i++) {
     const { target, entry, identity, sourceId } = attempts[i] as Attempt;
     if (skipScope !== undefined && target.credentialScope === skipScope) continue;
     // Correlate engine lines with the inbound request (absent in unit tests).
     const reqId = currentRequestContext()?.requestId;
+    let attemptExact: number | undefined;
+    if (exactCount !== undefined && exactEstimate !== undefined && canCountTokens(target)) {
+      const nearKeyLimit =
+        exactCount.keyLimit !== undefined &&
+        exactEstimate >= exactCountThreshold(exactCount.keyLimit);
+      const nearWindow =
+        target.contextWindowTokens !== undefined &&
+        exactEstimate >= exactCountThreshold(target.contextWindowTokens);
+      if (nearKeyLimit || nearWindow) {
+        let state = exactByCandidate.get(sourceId);
+        if (state === undefined) {
+          let exact: number | undefined;
+          try {
+            exact = await exactCount.count({ target, entry });
+          } catch (err) {
+            if (isClientDisconnect(err) || signal?.aborted) throw err;
+            // An exact-count failure must never block the request: warn and
+            // fall back to the estimate. Auth/rate-limit errors from the
+            // provider surface through the normal message attempt below.
+            logger.warn("exact token count failed, falling back to estimate", {
+              ...(reqId !== undefined ? { requestId: reqId } : {}),
+              provider: target.provider,
+              model: sourceId,
+              error: errorMessage(err),
+            });
+          }
+          if (exact === undefined) {
+            state = { kind: "failed" };
+          } else if (exactCount.keyLimit !== undefined && exact > exactCount.keyLimit) {
+            // Key limit is the caller's budget: reject the whole request now
+            // (no message call, no failover to another candidate).
+            const label = exactCount.keyLabel ?? "unknown";
+            throw new PayloadTooLargeError(
+              `Request exceeds contextWindowTokens of key "${label}" (exact count ${exact} tokens, limit ${exactCount.keyLimit})`,
+            );
+          } else if (
+            target.contextWindowTokens !== undefined &&
+            exact > target.contextWindowTokens
+          ) {
+            // Provider window too small for this model's exact tokenizer: treat
+            // the candidate as context-skipped and advance to the next one.
+            logger.warn("skipping candidate: exact input exceeds its context window", {
+              provider: target.provider,
+              model: sourceId,
+              exactTokens: exact,
+              contextWindowTokens: target.contextWindowTokens,
+            });
+            exactSkipped.push({ model: sourceId, exactTokens: exact });
+            state = { kind: "skipped-window", exact };
+          } else {
+            state = { kind: "ok", exact };
+          }
+          exactByCandidate.set(sourceId, state);
+        }
+        if (state.kind === "skipped-window") continue;
+        if (state.kind === "ok") attemptExact = state.exact;
+      }
+    }
     try {
       const response = await exec({
         target,
@@ -994,6 +1119,10 @@ export async function executeWithFailover(opts: {
         attempts: i + 1,
         servedModel: sourceId,
         ...(keyLabel !== undefined ? { keyLabel } : {}),
+        ...(attemptExact !== undefined ? { exactInputTokens: attemptExact } : {}),
+        ...(opts.estimatedInputTokens !== undefined
+          ? { estimatedInputTokens: opts.estimatedInputTokens }
+          : {}),
       };
     } catch (err) {
       if (isClientDisconnect(err) || signal?.aborted) throw err;
@@ -1050,6 +1179,15 @@ export async function executeWithFailover(opts: {
         error: errorMessage(err),
       });
     }
+  }
+  // Every candidate we could try was skipped by the exact count (no attempt
+  // actually ran): answer a clean 413 naming each candidate's exact count,
+  // analogous to the pre-dispatch estimate-context-skip 413 above.
+  if (lastError === undefined && exactSkipped.length > 0) {
+    const detail = exactSkipped.map((s) => `${s.model}: ${s.exactTokens} tokens`).join(", ");
+    throw new PayloadTooLargeError(
+      `Exact input size exceeds the configured context window of every candidate (${detail})`,
+    );
   }
   throw lastError;
 }

@@ -40,6 +40,7 @@ import {
   serializeConfig,
   validateConfig,
 } from "./config.ts";
+import { countTokensForTarget, countTokensResponseForTarget } from "./count-tokens.ts";
 import type { PathReasoningOptions, ReasoningEffort } from "./effort.ts";
 import {
   BadRequestError,
@@ -106,7 +107,7 @@ import {
 import { handleConverseMessages } from "./paths/converse.ts";
 import { handleMantleMessages } from "./paths/mantle.ts";
 import { normalizeMcpContentBlocks } from "./paths/mcp-blocks.ts";
-import { handlePassthroughCountTokens, handlePassthroughMessages } from "./paths/passthrough.ts";
+import { handlePassthroughMessages } from "./paths/passthrough.ts";
 import {
   assertInboundLimits,
   type JsonObject,
@@ -808,6 +809,16 @@ async function runInference(
    * Consumed by request metadata in Task 5.3.
    */
   effectiveEffort?: ReasoningEffort;
+  /**
+   * Input-size estimate supplied to the failover engine (post-optimizer
+   * preview, see estimateInputTokensFromBytes); threaded to M5 metadata.
+   */
+  estimatedInputTokens?: number;
+  /**
+   * Exact input token count from the provider's count_tokens call (R12), when
+   * the near-limit exact count ran and succeeded for the serving candidate.
+   */
+  exactInputTokens?: number;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
   // Record what the client ASKED for (may be a virtual tier id); the engine
@@ -890,6 +901,7 @@ async function runInference(
     preview.bytesAfter > 0
       ? preview.bytesAfter
       : new TextEncoder().encode(JSON.stringify(preview.body)).length;
+  const estimatedInputTokens = estimateInputTokensFromBytes(guardBytes);
 
   // Optimizer stats of the attempt that actually SERVES. Every exec records
   // the stats of the body it dispatches; the engine stops at the first success,
@@ -909,7 +921,36 @@ async function runInference(
     ...(sessionAffinityStore ? { sessionAffinityStore } : {}),
     ...(sessionId ? { sessionId } : {}),
     ...(callerKey !== undefined ? { callerKey } : {}),
-    estimatedInputTokens: estimateInputTokensFromBytes(guardBytes),
+    estimatedInputTokens,
+    // Near-limit exact counting (R12): when the preview estimate is >= 90% of
+    // the inbound key's contextWindowTokens or the candidate's provider window
+    // and the target has a count_tokens surface, count the OUTBOUND preview
+    // body (same reasoning controls/auth/headers as the message call) once per
+    // candidate before the message attempt.
+    exactCount: {
+      ...(callerKey?.contextWindowTokens !== undefined
+        ? { keyLimit: callerKey.contextWindowTokens }
+        : {}),
+      ...(callerKey !== undefined ? { keyLabel: callerKey.label } : {}),
+      estimate: estimatedInputTokens,
+      count: async ({ target, entry }) => {
+        const { bearer, authStyle } = await resolveOutboundAuth(
+          config,
+          tokenProvider,
+          target,
+          entry,
+        );
+        return countTokensForTarget(
+          target,
+          preview.body,
+          bearer,
+          authStyle,
+          inboundHeaders,
+          signal,
+          callerKey,
+        );
+      },
+    },
     exec: async ({ target, entry, callerKey: execCallerKey }) => {
       logger.debug("routing decision", {
         provider: target.provider,
@@ -970,6 +1011,12 @@ async function runInference(
     // attempt's stats.
     ...(optimizerEnabled && servingOptimizer !== undefined ? { optimizer: servingOptimizer } : {}),
     ...(servingEffectiveEffort !== undefined ? { effectiveEffort: servingEffectiveEffort } : {}),
+    // Always present on the messages path (the engine was given this estimate);
+    // read from the outcome so the returned metadata matches what the engine saw.
+    estimatedInputTokens: outcome.estimatedInputTokens ?? estimatedInputTokens,
+    ...(outcome.exactInputTokens !== undefined
+      ? { exactInputTokens: outcome.exactInputTokens }
+      : {}),
   };
 }
 
@@ -1322,14 +1369,14 @@ async function dispatchCountTokens(
         throw new BadRequestError("count_tokens is not supported for this backend/model");
       }
       const { bearer, authStyle } = await resolveOutboundAuth(config, tokenProvider, target, entry);
-      return handlePassthroughCountTokens(
+      return countTokensResponseForTarget(
         target,
-        req.headers,
-        bearer,
         countBody,
+        bearer,
         authStyle,
+        req.headers,
         req.signal,
-        execCallerKey !== undefined ? { callerKey: execCallerKey } : undefined,
+        execCallerKey,
       );
     },
   });
