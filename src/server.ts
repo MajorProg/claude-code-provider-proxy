@@ -9,6 +9,7 @@
  *   - POST /v1/messages              inference (translation paths P/C/M)
  *   - POST /v1/messages/count_tokens token counting
  *   - HEAD /api/hello                connection-warming probe -> 204 (unlogged)
+ *   - GET  /api/hello                health/version JSON (unlogged)
  *   - GET  /providers                providers status page (HTML)
  *   - GET  /api/providers/status     per-provider discovery + key-cooldown state
  *   - GET  /metrics                  Prometheus counters (key-gated)
@@ -108,6 +109,7 @@ import {
 import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
 import { resolveSecret } from "./secrets.ts";
 import { SessionAffinityStore, selectOptimizerArm } from "./session-affinity.ts";
+import { commitSha, VERSION } from "./version.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
 
@@ -1883,6 +1885,14 @@ const ROUTES: Route[] = [
       warmUpstreamConnections(config);
       return new Response(null, { status: 204 });
     },
+  },
+  // Health/version JSON (R26); HEAD above stays the cheap 204 probe.
+  {
+    method: "GET",
+    name: "hello",
+    match: exact("/api/hello"),
+    requiresAuth: false,
+    handler: () => Response.json({ status: "ok", version: VERSION, commit: commitSha() }),
   },
   // Public registry / discovery surface.
   {

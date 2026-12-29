@@ -15,7 +15,14 @@ RUN bun install --frozen-lockfile --production
 
 # Final runtime image.
 FROM base AS runtime
-ENV NODE_ENV=production
+# Build metadata (pass with --build-arg CCPP_VERSION=... --build-arg
+# CCPP_COMMIT=...); baked into the runtime env. CCPP_COMMIT drives the commit
+# reported by /api/hello and `--version` (empty => git lookup / "unknown").
+ARG CCPP_VERSION=
+ARG CCPP_COMMIT=
+ENV NODE_ENV=production \
+    CCPP_VERSION=${CCPP_VERSION} \
+    CCPP_COMMIT=${CCPP_COMMIT}
 
 # Copy files and make them readable by any UID. The NAS deployment overrides
 # the runtime user via `user: "1002:10"` in docker-compose.yml, which differs

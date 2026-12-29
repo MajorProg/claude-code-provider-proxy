@@ -19,6 +19,7 @@
  *   logs             follow logs
  *   config-claude    (re)write Claude Code settings to point at the proxy
  *   doctor           diagnose environment (deps, BIND_IP, config)
+ *   version          print version (also --version)
  *   help             show usage
  *
  * Flags: --local | --docker | --rotate (regenerate the proxy auth token) |
@@ -40,6 +41,7 @@ import { fileURLToPath } from "node:url";
 import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
 import { isPlaceholderInboundKey } from "../auth/inbound.ts";
 import { loadConfig, type ProxyConfig } from "../config.ts";
+import { commitSha, VERSION } from "../version.ts";
 import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "./bind-ip.ts";
 import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
 import {
@@ -209,6 +211,7 @@ export function parseArgs(argv: string[]): Args {
   let command = "help";
   let mode: Mode | undefined;
   let rotate = false;
+  let showVersion = false;
   let baseUrl: string | undefined;
   const positionals: string[] = [];
   for (let i = 0; i < argv.length; i++) {
@@ -216,6 +219,7 @@ export function parseArgs(argv: string[]): Args {
     if (a === "--local") mode = "local";
     else if (a === "--docker") mode = "docker";
     else if (a === "--rotate") rotate = true;
+    else if (a === "--version") showVersion = true;
     else if (a === "--base-url") {
       const next = argv[i + 1];
       if (next !== undefined && !next.startsWith("-")) {
@@ -227,7 +231,8 @@ export function parseArgs(argv: string[]): Args {
     } else if (a.startsWith("--base-url=")) baseUrl = a.slice("--base-url=".length);
     else if (!a.startsWith("-")) positionals.push(a);
   }
-  if (positionals[0]) command = positionals[0];
+  if (showVersion) command = "version";
+  else if (positionals[0]) command = positionals[0];
   return { command, mode, rotate, arg: positionals[1], baseUrl };
 }
 
@@ -1194,6 +1199,7 @@ export function usage(): void {
       "  ping [sound]     watch the proxy; play a sound when the serving",
       "                   account changes (default: macOS Glass.aiff)",
       "  doctor           diagnose environment",
+      "  version          print version (also --version)",
       "  help             this message",
       "",
       "Modes: --docker (default if Docker present) | --local (bare Bun process)",
@@ -1222,6 +1228,10 @@ export async function main(
   const args = parseArgs(argv);
   if (args.command === "help" || args.command === "-h" || args.command === "--help") {
     usage();
+    return 0;
+  }
+  if (args.command === "version") {
+    info(`ccpp ${VERSION} (${commitSha()})`);
     return 0;
   }
   const mode = resolveMode(args.mode, io);
