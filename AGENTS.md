@@ -509,6 +509,16 @@ when wiring or debugging a provider.
   `reasoning.defaultEffort` (legacy `defaultOutputConfigEffort`).
   Bedrock targets (Paths C/P/M) keep native field behavior and reject
   `ccpp_reasoning_effort` with 400 everywhere.
+- **Clone providers (`cloneOf`):** an external provider may set
+  `cloneOf: "<base>"` to inherit transport/credential/capability fields from a
+  base external provider (base must exist, not be bedrock, not itself a clone;
+  only `reasoning` and display `name` may be overridden). A clone shares the
+  base's credential-pool object and uses `credentialScope = cloneOf ?? provider`
+  for cooldown/quota/account-scoped/serving-account state, so a 429 benches all
+  clones of the same account; discovery fetches once per base and maps models
+  under base + clone ids (`/v1/models`, `/v1/tiers` include clone canonical
+  ids). Serialization emits only `{cloneOf, name?, reasoning?}`; external
+  provider keys and `cloneOf` targets must match `^[a-zA-Z0-9_-]+$`.
 - **Token optimization (`tokenOptimization` config block, opt-in, default
   off):** threshold-triggered deterministic context pruning
   (`src/paths/context-optimizer.ts`) on the message path only (never
@@ -554,7 +564,8 @@ when wiring or debugging a provider.
   activation — the standard endpoint ships it OFF); forwards a `disabled`
   request only on optional-thinking models (dropped + logged-once on forced
   families); maps an inbound `ccpp_reasoning_effort` ladder value
-  (low|medium|high|xhigh|max → low|high|max) onto `reasoning_effort`; forwards
+  (minimal→low, low→low, medium→high, high→high, xhigh→max, max→max) onto
+  `reasoning_effort`; forwards
   a sanitized `request_id` (6–64 chars `[A-Za-z0-9_-]`, echoed to the client
   as `x-ccpp-upstream-request-id`); REQUIRES inbound `max_tokens` (z.ai
   defaults a missing field to 65,536 output tokens); and classifies abnormal
@@ -567,7 +578,7 @@ Per-provider, verified live:
 
 | Provider | `type` | Auth | Endpoint | `count_tokens` | Discovery | Notes |
 |---|---|---|---|---|---|---|
-| DeepSeek | anthropic | x-api-key | `api.deepseek.com/anthropic` | ✅ | `api.deepseek.com/v1/models` | Single global endpoint. |
+| DeepSeek | anthropic | x-api-key | `api.deepseek.com/anthropic` | ✅ | `api.deepseek.com/v1/models` | Single global endpoint. Native id `deepseek-flash` verified 2026-12-29 (`/v1/models` + live effort probes); anthropic wire accepts top-level `reasoning_effort` mapped via `reasoning: { wire: "anthropic_reasoning_effort" }` (minimal→low, low→low, medium→high, high→high, xhigh→max, max→max), `thinking` enabled/disabled passed through, `output_config` removed; live effort fixtures in `tests/fixtures/deepseek-effort-*.json`. |
 | z.ai / GLM | anthropic | bearer | `api.z.ai/api/anthropic` | ✅ | `api.z.ai/api/paas/v4/models` | Documented Claude-Code endpoint (docs.z.ai devpack). Coding plan: glm-5.3 + glm-5.3-flash only; quota = 5h window + weekly; 429 error codes 1302/1305/1308/1310/1311/1313/1113 (reset stamps parsed; 1313 Fair-Usage is account-scoped); 1261 = context-length 400; public rate-limits page removed (console-only). Set `accountScoped: true` for single-account pools. OpenAI wire: see the `zaiWire` bullet above (Preserved Thinking, effort, request_id, stream-error finish_reasons, inclusive prompt_tokens). |
 | Gemini | openai | bearer | `generativelanguage.googleapis.com/v1beta/openai` | ❌ | `.../v1beta/openai/models` | Discovery returns `models/gemini-…`; the `models/` prefix is stripped. |
 | Alibaba / Qwen | anthropic | x-api-key | `dashscope-intl.aliyuncs.com/apps/anthropic` | ✅ | `.../compatible-mode/v1/models` | Host-templated; EU (Frankfurt) by default. |

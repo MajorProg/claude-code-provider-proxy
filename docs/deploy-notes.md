@@ -100,3 +100,52 @@ and the Owner's explicit go while the Owner is present.
   `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
   on the exact deployed head, HTTPS `/api/hello`, auth-separation probes,
   `/v1/tiers` checks — recorded once run)._
+
+## 2026-12-30 — Milestone 3: reasoning effort, clones, DeepSeek wire (R4–R8, H1)
+
+- **Branch:** `feat/m3-reasoning` (not deployed to production; rollout is
+  manual by the owner per the 2026-12-29 directive).
+- **Summary:**
+  - Shared reasoning capability/translation module (`src/effort.ts`): full
+    ladder `minimal|low|medium|high|xhigh|max` (minimal→low on surfaces
+    without it), documented maps per wire (`output_config`,
+    `anthropic_reasoning_effort` DeepSeek, `openai_reasoning_effort` zaiWire,
+    `none`), invalid ladder values and unsupported explicit effort controls
+    rejected 400 naming the provider, precedence client
+    `output_config.effort` > `ccpp_reasoning_effort` > thinking-disabled
+    `to-low` rewrite > inbound-key `defaultEffort` (R6) > provider
+    `reasoning.defaultEffort` (R5); `effectiveEffort` reported only when
+    actually emitted.
+  - Config `reasoning` block validation (wire/type compatibility) and
+    serialization; legacy `passthroughOutputConfig` /
+    `mapThinkingDisabledToLow` / `defaultOutputConfigEffort` / `zaiWire` map
+    to resolved capabilities; absent external block = `wire: "none"`.
+  - Passthrough/mantle/converse call the single preprocessor; DeepSeek
+    anthropic wire emits top-level `reasoning_effort`, passes `thinking`
+    through, removes `output_config`; Bedrock keeps native behavior and
+    rejects `ccpp_reasoning_effort`; `count_tokens` bodies carry
+    key/provider default effort on passthrough (DeepSeek live-verified).
+  - Clone providers (`cloneOf`): inherit transport/credential pool/capability
+    from a base external provider, override only `reasoning`/display `name`;
+    shared `credentialScope` cooldown/quota/account-scoped/serving state;
+    discovery once per base mapped under base + clone ids; serialization emits
+    only `{cloneOf, name?, reasoning?}`. External provider keys/`cloneOf`
+    targets validated `^[a-zA-Z0-9_-]+$` (previously loose dotted keys now
+    fail structurally).
+  - Live verification (DeepSeek flash only): native id `deepseek-flash`
+    confirmed via `/v1/models`; six real fixtures captured
+    (`tests/fixtures/deepseek-effort-*.json`); live suite
+    `RUN_LIVE=1 bun test tests/deepseek.test.ts` 17/17 (ladder levels incl.
+    minimal/xhigh/max + thinking disabled/enabled through the proxy).
+  - Docs: AGENTS.md reasoning-effort/clone/DeepSeek facts updated (no doc
+    generator; full docs sync remains Tasks 6.1/6.4).
+- **Behavior notes:** legacy provider default now applies when a client sends
+  `thinking:{type:"disabled"}` without a to-low policy (Meta configs with
+  to-low unchanged); `provider default + disabled thinking` note recorded;
+  config Web UI does not yet edit clone-only provider shapes (JSONC works).
+- **Prerequisites:** _TBD at deploy time (none beyond existing config; new
+  `ds-*` provider clones/tiers live in the M6 declaration)._
+- **Rollback:** _TBD at deploy time (revert branch; configs without
+  `reasoning`/`cloneOf` keep working via wire `none`)._
+- **Verification:** _TBD at deploy time (green DoD on deployed head; DeepSeek
+  effort per level via `ds-*` tiers and metadata `effective_effort`)._
