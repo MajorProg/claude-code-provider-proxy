@@ -43,3 +43,47 @@ and the Owner's explicit go while the Owner is present.
 - **Verification:** _TBD at deploy time (green
   `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
   on the exact deployed head, plus the live probes recorded here once run)._
+
+## 2026-12-29 — Milestone 2: admin listener, TLS, version, `/v1/tiers`
+
+- **Branch:** `feat/m2-admin-tls` (not yet deployed to production; pending the
+  H4 gate above).
+- **Summary:**
+  - Version/commit metadata: `src/version.ts`, `ccpp --version` / `ccpp version`,
+    `GET /api/hello` JSON `{status, version, commit}` (HEAD stays 204);
+    `package.json` 0.2.0; Dockerfile build args `CCPP_VERSION`/`CCPP_COMMIT`.
+  - Native TLS support: `server.tls` / `admin.tls` config (`certFile`/`keyFile`,
+    key file owner-only 0400/0600), `loadTlsMaterial` loader, `startListeners`
+    seam for both listeners; admin without TLS only on loopback (non-loopback
+    downgraded to 127.0.0.1 with warning); listener-topology changes on config
+    reload save and log `restart required for listener changes`.
+  - Surface split (R23): inference listener serves `/v1/messages`,
+    `/v1/messages/count_tokens`, `/v1/models` + `/v1/tiers` (inference-key
+    gated) and public `/api/hello` only; management surface (HTML shells,
+    `/status.json`, `/api/config*`, `/api/providers/status`, `/api/logs/*`,
+    `/api/chat`, `/metrics`) runs on the admin listener with its own admin key
+    (`admin.keys`); inference keys no longer authorize management; no `admin`
+    block → management routes 404.
+  - R3 routing view: `GET /v1/tiers` returns per-tier candidates/available/
+    resolution/reasons in config order; `/v1/models` virtual entries carry the
+    same candidates/available/reasons; blocked candidates excluded from the
+    public responses (R2 structured view).
+  - Caller identity: matched inbound key label stored in request context
+    (`callerKeyLabel`) for later telemetry; `/api/chat` authenticates via the
+    admin key.
+  - CLI/UI: admin URL/port (`ADMIN_PORT`, `CCPP_ADMIN_URL`, `CCPP_TLS_CA_FILE`)
+    + admin key file (`ADMIN_KEY_FILE`) for `status`/`ping`/`doctor`;
+    `config-claude`/`setup` read `PROXY_INBOUND_KEY_FILE` (preferred) or legacy
+    `PROXY_INBOUND_KEY`; generated secrets written under `secrets/` (dir 0700,
+    files 0600); Web UI prompts for the admin key and uses authenticated
+    requests on admin pages; healthcheck HTTPS-capable (2xx-only).
+- **Docs:** AGENTS.md hand-updated for admin/TLS surfaces/CLI env vars (no doc
+  generator); full docs sync remains with Tasks 6.1/6.4.
+- **Prerequisites:** _TBD at deploy time (TLS cert/key paths, admin key file
+  path, `ADMIN_PORT`, updated `.env` / compose wiring — names only)._
+- **Rollback:** _TBD at deploy time (revert milestone branch, restore previous
+  compose/config/`.env`, remove admin listener exposure)._
+- **Verification:** _TBD at deploy time (green
+  `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
+  on the exact deployed head, HTTPS `/api/hello`, auth-separation probes,
+  `/v1/tiers` checks — recorded once run)._
