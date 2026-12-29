@@ -533,6 +533,32 @@ export function virtualTierStatuses(config: ProxyConfig, catalog: Catalog): Virt
 }
 
 /**
+ * Public (API) view of the tier statuses for GET /v1/models and GET /v1/tiers
+ * (design §5): blocked candidates are excluded from `candidates`, `available`,
+ * and their parallel `reasons` (never advertised, R2), while the remaining
+ * candidates keep config order. `virtualTierStatuses` keeps the raw list; the
+ * API surfaces only ever expose this filtered view.
+ */
+export function publicTierStatuses(config: ProxyConfig, catalog: Catalog): VirtualTierStatus[] {
+  return virtualTierStatuses(config, catalog).map((tier) => {
+    const candidates: string[] = [];
+    const reasons: (string | undefined)[] = [];
+    tier.candidates.forEach((candidate, i) => {
+      if (isBlockedCanonicalId(candidate, config.blockedModels)) return;
+      candidates.push(candidate);
+      reasons.push(tier.reasons[i]);
+    });
+    return {
+      name: tier.name,
+      candidates,
+      available: tier.available,
+      resolution: tier.resolution,
+      reasons,
+    };
+  });
+}
+
+/**
  * Resolve a canonical id to a concrete outbound target. Thin dispatcher over
  * the per-backend resolvers.
  *

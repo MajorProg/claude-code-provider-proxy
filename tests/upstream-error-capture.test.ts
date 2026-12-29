@@ -351,6 +351,7 @@ describe("server error path records an upstream capture", () => {
       const handler = createFetchHandler(
         () => runtime(config, store),
         async () => undefined,
+        "inference",
       );
       const res = await handler(
         new Request("http://localhost/v1/messages", {

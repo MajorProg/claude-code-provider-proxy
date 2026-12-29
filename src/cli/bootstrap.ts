@@ -3,14 +3,34 @@
  * examples when missing, and ensure a real (auto-generated) proxy auth token
  * exists in .env. Idempotent — safe to run on every `setup`/`up`.
  *
- * The generated token is shared: it lands in .env PROXY_INBOUND_KEY, is
- * interpolated into config.local.jsonc via ${PROXY_INBOUND_KEY}, and is written
- * into Claude Code's settings by the claude module.
+ * Keys are written as owner-only (0600) files under secrets/ and referenced
+ * from .env by PATH variables: PROXY_INBOUND_KEY_FILE (secrets/proxy_inbound_key)
+ * and ADMIN_KEY_FILE (secrets/admin_key). The legacy inline PROXY_INBOUND_KEY
+ * still works (with a warning) and stays in sync when migrated/rotated.
  */
-import { chmodSync, copyFileSync, existsSync, readdirSync, rmSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { generateAuthToken, getEnvValue, isInboundKeyUnset, setEnvValue } from "./env.ts";
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join } from "node:path";
+import {
+  generateAuthToken,
+  getEnvValue,
+  resolveAdminKey,
+  resolveInboundKey,
+  setEnvValue,
+} from "./env.ts";
 import { ok, warn } from "./util.ts";
+
+/** Repo-relative key file paths written by `setup`. */
+export const INBOUND_KEY_FILE_REL = "secrets/proxy_inbound_key";
+export const ADMIN_KEY_FILE_REL = "secrets/admin_key";
 
 export interface BootstrapPaths {
   root: string;
@@ -85,25 +105,71 @@ export function ensureConfigFiles(paths: BootstrapPaths): { createdEnv: boolean 
   return { createdEnv };
 }
 
+/** Write a secret file owner-only (0600), creating secrets/ (0700) as needed. */
+function writeSecretFile(path: string, value: string): void {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path, `${value}\n`, { mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
 /**
- * Ensure a strong PROXY_INBOUND_KEY exists in .env. Generates one when missing,
- * empty, or still the shipped placeholder. Never overwrites an existing real
- * token unless `rotate` is set (rotating breaks already-configured clients).
+ * Ensure a strong inference (inbound) key exists, stored in
+ * secrets/proxy_inbound_key and referenced from .env by
+ * PROXY_INBOUND_KEY_FILE. Generates one when missing, empty, or still the
+ * shipped placeholder; migrates a legacy inline PROXY_INBOUND_KEY into the
+ * file (keeping the inline value in sync when present) so old configs keep
+ * working; `rotate` always replaces it (rotating breaks already-configured
+ * clients).
  *
  * Returns the effective token so the caller can propagate it to Claude Code.
  */
 export function ensureAuthToken(paths: BootstrapPaths, rotate: boolean): string {
-  const current = getEnvValue(paths.env, "PROXY_INBOUND_KEY");
-  if (rotate || isInboundKeyUnset(current)) {
-    const token = generateAuthToken();
+  const resolved = resolveInboundKey(paths.env);
+  if (!rotate && resolved.ok) {
+    if (resolved.source === "env") {
+      writeSecretFile(join(paths.root, INBOUND_KEY_FILE_REL), resolved.value);
+      setEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE", INBOUND_KEY_FILE_REL);
+      chmodSync(paths.env, 0o600);
+      warn(
+        "PROXY_INBOUND_KEY is legacy — wrote secrets/proxy_inbound_key and PROXY_INBOUND_KEY_FILE (inline value kept in sync).",
+      );
+      return resolved.value;
+    }
+    chmodSync(paths.env, 0o600);
+    return resolved.value;
+  }
+  const token = generateAuthToken();
+  writeSecretFile(join(paths.root, INBOUND_KEY_FILE_REL), token);
+  setEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE", INBOUND_KEY_FILE_REL);
+  // If the operator's .env (or config) still carries the legacy inline key,
+  // rotate it together with the file so both stay the same credential.
+  if (getEnvValue(paths.env, "PROXY_INBOUND_KEY") !== undefined) {
     setEnvValue(paths.env, "PROXY_INBOUND_KEY", token);
-    ok(
-      rotate
-        ? "Rotated proxy auth token (PROXY_INBOUND_KEY)."
-        : "Generated proxy auth token (PROXY_INBOUND_KEY).",
-    );
-    return token;
   }
   chmodSync(paths.env, 0o600);
-  return current as string;
+  ok(
+    rotate
+      ? "Rotated proxy auth token (PROXY_INBOUND_KEY_FILE)."
+      : "Generated proxy auth token (PROXY_INBOUND_KEY_FILE).",
+  );
+  return token;
+}
+
+/**
+ * Ensure an admin listener key exists: generates secrets/admin_key (0600) and
+ * writes ADMIN_KEY_FILE to .env when the configured key is missing/unusable.
+ * An existing readable key is preserved (and .env re-tightened).
+ */
+export function ensureAdminKey(paths: BootstrapPaths): string {
+  const resolved = resolveAdminKey(paths.env);
+  if (resolved.ok) {
+    chmodSync(paths.env, 0o600);
+    return resolved.value;
+  }
+  const token = generateAuthToken();
+  writeSecretFile(join(paths.root, ADMIN_KEY_FILE_REL), token);
+  setEnvValue(paths.env, "ADMIN_KEY_FILE", ADMIN_KEY_FILE_REL);
+  chmodSync(paths.env, 0o600);
+  ok("Generated admin key (ADMIN_KEY_FILE).");
+  return token;
 }

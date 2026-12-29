@@ -38,8 +38,14 @@ const BASE = {
   chatPage: { enabled: false },
 };
 
+const ADMIN_KEY = "ccpp-admin-test-key";
+
 function ephemeralConfig(): ProxyConfig {
-  return validateConfig({ ...BASE, inboundAuth: { keys: [] } });
+  return validateConfig({
+    ...BASE,
+    inboundAuth: { keys: [] },
+    admin: { port: 8788, keys: [{ label: "admin", key: ADMIN_KEY }] },
+  });
 }
 
 function ephemeralKey(cfg: ProxyConfig): string {
@@ -179,8 +185,13 @@ describe("server surfaces with an ephemeral key", () => {
     const handler = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "admin",
     );
-    const res = await handler(new Request("http://localhost/status.json"));
+    const res = await handler(
+      new Request("http://localhost/status.json", {
+        headers: { authorization: `Bearer ${ADMIN_KEY}` },
+      }),
+    );
     expect(res.status).toBe(200);
     const body = await res.text();
     expect(body).toContain('"inboundAuthEphemeral":true');
@@ -195,12 +206,13 @@ describe("server surfaces with an ephemeral key", () => {
     const handler = createFetchHandler(
       () => runtime,
       async () => ({ ephemeralInboundKey: rotated }),
+      "admin",
     );
     const res = await handler(
       new Request("http://localhost/api/config", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${ephemeralKey(cfg)}`,
+          authorization: `Bearer ${ADMIN_KEY}`,
           "content-type": "application/json",
           "x-ccpp-csrf": "1",
           origin: "http://localhost",
@@ -219,12 +231,13 @@ describe("server surfaces with an ephemeral key", () => {
     const handler = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "admin",
     );
     const res = await handler(
       new Request("http://localhost/api/config", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${ephemeralKey(cfg)}`,
+          authorization: `Bearer ${ADMIN_KEY}`,
           "content-type": "application/json",
           "x-ccpp-csrf": "1",
           origin: "http://localhost",

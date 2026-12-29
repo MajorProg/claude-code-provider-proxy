@@ -39,11 +39,10 @@ import { networkInterfaces as osNetworkInterfaces } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
-import { isPlaceholderInboundKey } from "../auth/inbound.ts";
 import { loadConfig, type ProxyConfig } from "../config.ts";
 import { commitSha, VERSION } from "../version.ts";
 import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "./bind-ip.ts";
-import { bootstrapPaths, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
+import { bootstrapPaths, ensureAdminKey, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
 import {
   aliasMetaVarBase,
   CLAUDE_ALIASES,
@@ -56,7 +55,14 @@ import {
   writeClaudeSettings,
 } from "./claude.ts";
 import { checkBun, checkDocker, type DepsHost, ensureClaudeCode } from "./deps.ts";
-import { getEnvValue, readEnvFile, setEnvValue } from "./env.ts";
+import {
+  getEnvValue,
+  readEnvFile,
+  resolveAdminEndpoint,
+  resolveAdminKey,
+  resolveInboundKey,
+  setEnvValue,
+} from "./env.ts";
 import {
   bold,
   commandExists,
@@ -118,15 +124,17 @@ export interface CliEnv extends DepsHost {
    */
   networkInterfaces(): NetworkInterfaceMap;
   /**
-   * Ping watcher's poll of the proxy's public /status.json: the parsed body, or
-   * `undefined` on a non-2xx response. The real default GETs `url` with a 4s
+   * Ping watcher's poll of the admin listener's /status.json: the parsed body,
+   * or `undefined` on a non-2xx response. The real default GETs `url` with a 4s
    * timeout COMBINED with `signal`, so cancelling the watcher cancels the
    * in-flight request instead of leaving it to run out its own timeout; a test
-   * injects a canned sequence.
+   * injects a canned sequence. `init` carries the admin bearer header and the
+   * optional TLS CA bundle (Bun fetch `tls: { ca }`).
    */
   pollStatus(
     url: string,
     signal?: AbortSignal,
+    init?: { readonly headers?: Record<string, string>; readonly tls?: { readonly ca?: string } },
   ): Promise<{ servingAccount?: string | null } | undefined>;
   /**
    * Ping watcher's inter-poll delay. The real default waits `ms` (clearing the
@@ -152,7 +160,7 @@ export const realCliEnv: CliEnv = {
     process.kill(pid);
   },
   networkInterfaces: () => osNetworkInterfaces(),
-  pollStatus: async (url, signal) => {
+  pollStatus: async (url, signal, init) => {
     // Bound each poll with a 4s timeout so a hung request cannot wedge the
     // watcher, AND cancel it the instant the watcher signal aborts so Ctrl-C
     // tears down an in-flight fetch immediately — not merely the await around
@@ -165,7 +173,11 @@ export const realCliEnv: CliEnv = {
     timeout.addEventListener("abort", onAbort, { once: true });
     signal?.addEventListener("abort", onAbort, { once: true });
     try {
-      const res = await fetch(url, { signal: merged.signal });
+      const res = await fetch(url, {
+        signal: merged.signal,
+        ...(init?.headers !== undefined ? { headers: init.headers } : {}),
+        ...(init?.tls !== undefined ? { tls: init.tls } : {}),
+      });
       if (!res.ok) return undefined;
       return (await res.json()) as { servingAccount?: string | null };
     } finally {
@@ -584,8 +596,8 @@ const READY_POLL_ATTEMPTS = 50;
 
 /**
  * Wait until the freshly spawned local server is alive AND answering its
- * public /status.json. Returns false (early) if the child exits, or after the
- * bounded poll budget if it never becomes reachable.
+ * public /api/hello probe. Returns false (early) if the child exits, or after
+ * the bounded poll budget if it never becomes reachable.
  */
 async function waitForLocalReady(
   pid: number,
@@ -593,7 +605,7 @@ async function waitForLocalReady(
   port: string,
   io: CliEnv,
 ): Promise<boolean> {
-  const url = `http://${host}:${port}/status.json`;
+  const url = `http://${host}:${port}/api/hello`;
   for (let i = 0; i < READY_POLL_ATTEMPTS; i++) {
     if (!io.pidAlive(pid)) return false;
     try {
@@ -705,10 +717,11 @@ function localDown(root: string, io: CliEnv = realCliEnv): void {
 function localStatus(root: string, envPath: string, io: CliEnv = realCliEnv): void {
   const { pid: pidFile, log } = localPaths(root);
   const pid = readPid(pidFile);
-  const port = portValue(envPath);
+  const endpoint = resolveAdminEndpoint(envPath);
   if (pid && io.pidAlive(pid) && isProxyCommandLine(io.processCommandLine(pid))) {
     ok(`Local proxy running (pid ${pid}).`);
-    info(`  Registry (local): http://127.0.0.1:${port}/`);
+    if (endpoint.ok) info(`  Admin UI (local): ${endpoint.baseUrl}/`);
+    else warn(`  Admin endpoint: ${endpoint.reason}`);
     info(`  Logs:             ${log}`);
   } else {
     info("Local proxy not running.");
@@ -740,6 +753,7 @@ export function cmdSetup(
   info(`${bold("[2/4]")} Bootstrapping config…`);
   const { createdEnv } = ensureConfigFiles(paths);
   const token = ensureAuthToken(paths, rotate);
+  ensureAdminKey(paths);
   resolveBindIp(paths.env, io);
 
   info(`${bold("[3/4]")} Installing + configuring Claude Code…`);
@@ -812,9 +826,9 @@ export function cmdStatus(root: string, mode: Mode, io: CliEnv = realCliEnv): vo
   }
   checkDocker(true, io);
   compose(root, ["ps"], io);
-  const port = portValue(envPath);
-  const bind = getEnvValue(envPath, "BIND_IP");
-  info(`Registry: http://${bind || "127.0.0.1"}:${port}/  (local: http://127.0.0.1:${port}/)`);
+  const endpoint = resolveAdminEndpoint(envPath);
+  if (endpoint.ok) info(`Admin UI: ${endpoint.baseUrl}/`);
+  else warn(`Admin endpoint: ${endpoint.reason}`);
 }
 
 /** OS-specific follow command for `cmdLogs` (pure seam for tests). */
@@ -856,13 +870,13 @@ export function cmdLogs(root: string, mode: Mode, io: CliEnv = realCliEnv): void
 export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv, baseUrl?: string): void {
   const paths = bootstrapPaths(root);
   ensureConfigFiles(paths);
-  const token = getEnvValue(paths.env, "PROXY_INBOUND_KEY");
-  if (token === undefined || token.trim() === "") {
-    die("PROXY_INBOUND_KEY not set in .env. Run setup first (it generates one).");
+  const resolved = resolveInboundKey(paths.env);
+  if (!resolved.ok) {
+    die(`${resolved.reason} Run setup first (it generates one).`);
   }
-  if (isPlaceholderInboundKey(token)) {
-    die(
-      "PROXY_INBOUND_KEY is still the shipped placeholder in .env. Run setup (or up) to generate a real token.",
+  if (resolved.source === "env") {
+    warn(
+      "Using legacy PROXY_INBOUND_KEY from .env — prefer PROXY_INBOUND_KEY_FILE (run setup to migrate).",
     );
   }
   if (!ensureClaudeCode(io)) {
@@ -870,7 +884,7 @@ export function cmdConfigClaude(root: string, io: CliEnv = realCliEnv, baseUrl?:
   }
   const models = claudeModels(paths.env);
   writeClaudeSettings(
-    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), token.trim()),
+    claudeSettingsInput(models, resolveClaudeBaseUrl(baseUrl, paths.env), resolved.value),
     io.claudeSettingsFile,
   );
 }
@@ -958,7 +972,16 @@ async function cmdPing(
   io: CliEnv = realCliEnv,
   root: string = projectRoot(),
 ): Promise<number> {
-  const base = `http://127.0.0.1:${portValue(join(root, ".env"))}`;
+  const envPath = join(root, ".env");
+  const endpoint = resolveAdminEndpoint(envPath);
+  if (!endpoint.ok) die(endpoint.reason);
+  const adminKey = resolveAdminKey(envPath);
+  if (!adminKey.ok) die(adminKey.reason);
+  const base = endpoint.baseUrl;
+  const pollInit = {
+    headers: { authorization: `Bearer ${adminKey.value}` },
+    ...(endpoint.ca !== undefined ? { tls: { ca: endpoint.ca } } : {}),
+  };
   const player = resolveSoundPlayer(io.currentPlatform());
   const sound = soundPath ?? "/System/Library/Sounds/Glass.aiff";
   // Probe the sound file ONCE at startup rather than on every play.
@@ -998,7 +1021,10 @@ async function cmdPing(
     try {
       // The watcher signal is threaded into the poll, so an abort cancels the
       // in-flight fetch (not just this await) and the process can exit at once.
-      const status = await raceAbort((s) => io.pollStatus(`${base}/status.json`, s), signal);
+      const status = await raceAbort(
+        (s) => io.pollStatus(`${base}/status.json`, s, pollInit),
+        signal,
+      );
       if (status === null) break; // aborted mid-poll
       // Any HTTP answer (even a non-2xx) means the proxy is reachable.
       if (reachable === false) info(`${ts()} proxy reachable again`);
@@ -1076,7 +1102,7 @@ export function configDiagnostics(
   if (config.inboundAuth.ephemeralKey) {
     out.push({
       level: "warn",
-      line: "  Inbound key: EPHEMERAL (PROXY_INBOUND_KEY unset) — changes on every restart; set PROXY_INBOUND_KEY in .env to persist.",
+      line: "  Inbound key: EPHEMERAL (no inbound key configured) — changes on every restart; set PROXY_INBOUND_KEY_FILE in .env to persist.",
     });
   }
   for (const w of config.loadWarnings ?? []) {
@@ -1151,6 +1177,25 @@ export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEn
     );
   }
   info(`  Run mode: ${mode}.`);
+
+  // Key-file / admin-endpoint diagnostics (spec §1.5): keys are read at call
+  // time from owner-only files; a legacy inline inbound key earns a warning.
+  const inboundKey = resolveInboundKey(paths.env);
+  if (!inboundKey.ok) {
+    warn(`  Inbound key: ${inboundKey.reason}`);
+  } else if (inboundKey.source === "env") {
+    warn(
+      "  Inbound key: legacy PROXY_INBOUND_KEY in .env — prefer PROXY_INBOUND_KEY_FILE (run setup to migrate).",
+    );
+  } else {
+    ok("  Inbound key: PROXY_INBOUND_KEY_FILE readable.");
+  }
+  const adminKey = resolveAdminKey(paths.env);
+  if (adminKey.ok) ok("  Admin key: ADMIN_KEY_FILE readable.");
+  else warn(`  Admin key: ${adminKey.reason}`);
+  const endpoint = resolveAdminEndpoint(paths.env);
+  if (endpoint.ok) info(`  Admin endpoint: ${endpoint.baseUrl}/`);
+  else warn(`  Admin endpoint: ${endpoint.reason}`);
 
   // Config + provider-state check: parse the config exactly like the server
   // would (process env overlaid with .env) and classify every credential, so

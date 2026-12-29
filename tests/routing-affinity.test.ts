@@ -539,6 +539,7 @@ describe("session stickiness via createFetchHandler", () => {
     return createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
   }
 

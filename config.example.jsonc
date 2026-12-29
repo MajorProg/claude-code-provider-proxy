@@ -3,13 +3,25 @@
   // Copy to config.local.jsonc and fill in secrets, or use ${ENV} interpolation.
   "server": { "host": "127.0.0.1", "port": 8787 },
 
-  // Inbound auth: keys Claude Code presents via ANTHROPIC_AUTH_TOKEN (DESIGN §8.1)
-  // If PROXY_INBOUND_KEY is unset the server still boots: it mints an EPHEMERAL
+  // Inbound auth: keys Claude Code presents via ANTHROPIC_AUTH_TOKEN (DESIGN §8.1).
+  // Preferred: a path ref to an owner-only (0600) key file — `setup` writes
+  // secrets/proxy_inbound_key and PROXY_INBOUND_KEY_FILE in .env. The legacy
+  // inline `${PROXY_INBOUND_KEY}` form still works (with a load warning).
+  // If no usable key resolves the server still boots: it mints an EPHEMERAL
   // key, prints it once at boot (and shows a marker in /status.json) — the key
   // changes on every restart until you set a persistent one.
   "inboundAuth": {
-    "keys": ["${PROXY_INBOUND_KEY}"]
+    "keys": ["${PROXY_INBOUND_KEY_FILE}"]
   },
+
+  // Optional admin listener (management UI/API, metrics, /status.json) on its
+  // own port with its own key pool (`config.admin.keys`, never the inference
+  // key). Omit the block to keep the entire management surface 404. `setup`
+  // writes secrets/admin_key and ADMIN_KEY_FILE in .env. Example:
+  //   "admin": {
+  //     "port": 8788,
+  //     "keys": [{ "label": "owner", "keyFile": "${ADMIN_KEY_FILE}" }]
+  //   },
 
   // "global.*" canonical ids resolve to this region; also the region with latest models
   "primaryRegion": "us",

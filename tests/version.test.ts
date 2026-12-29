@@ -47,6 +47,7 @@ function handler() {
   return createFetchHandler(
     () => runtime as unknown as Runtime,
     async () => undefined,
+    "inference",
   );
 }
 

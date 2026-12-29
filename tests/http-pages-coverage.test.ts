@@ -35,6 +35,7 @@ function pageConfig(overrides?: { tiers?: boolean; pool?: boolean }): ProxyConfi
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: ["k"] },
+    admin: { port: 8788, keys: [{ label: "admin", key: "k" }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -265,23 +266,20 @@ describe("renderConfigPageHtml", () => {
     expect(html).toContain('x-data="configPage()"');
     expect(html).toContain("claude-code-provider-proxy — config");
     expect(html).not.toContain("Local pod — no gating.");
-    expect(html).toContain("Writes are gated by the inbound key.");
+    expect(html).toContain("Writes are gated by the admin key.");
     expect(html).toContain('href="/chat"');
   });
 
-  test("adopts a rotated ephemeral inbound key and checks response status", () => {
+  test("keeps the admin key independent of inbound-key rotation on save", () => {
     const html = renderConfigPageHtml(false);
-    // Structured field preferred, server message parsed as fallback.
-    expect(html).toContain("j.ephemeralInboundKey");
-    expect(html).toContain("/new ephemeral inbound key:");
-    // Key is written to sessionStorage BEFORE the post-save reloads.
-    const saveAt = html.indexOf("async save()");
-    const setAt = html.indexOf("sessionStorage.setItem('ccpp_admin_key',newKey)");
+    // The admin key in sessionStorage is NOT replaced by an inbound ephemeral
+    // key from the save response (separate listeners/credentials).
+    expect(html).not.toContain("sessionStorage.setItem('ccpp_admin_key',newKey)");
+    expect(html).not.toContain("extractEphemeralKey");
     const reloadAt = html.indexOf(
       "await this.loadStatus(); await this.loadAuth(); await this.loadCfg();",
     );
-    expect(setAt).toBeGreaterThan(saveAt);
-    expect(reloadAt).toBeGreaterThan(setAt);
+    expect(reloadAt).toBeGreaterThan(html.indexOf("async save()"));
     // Every adminFetch consumer verifies res.ok and validates the shape so a
     // wrong key cannot leave cfg/status in a malformed state.
     expect(html).toContain("if(!res.ok) throw new Error('HTTP '+res.status);");
@@ -352,6 +350,10 @@ describe("renderShell", () => {
     // The x-data expression is escaped — it cannot inject new attributes.
     expect(html).toContain('x-data="x&quot; onmouseover=&quot;alert(1)"');
     expect(html).not.toContain('onmouseover="alert(1)"');
+    // The Web UI prompt asks for the admin key (separate from the inference key).
+    expect(html).toContain("Enter admin key");
+    expect(html).not.toContain("PROXY_INBOUND_KEY");
+    expect(html).toContain("sessionStorage.getItem('ccpp_admin_key')");
   });
 });
 
@@ -369,6 +371,7 @@ describe("POST /api/chat CSRF origin gate", () => {
     return createFetchHandler(
       () => runtime,
       async () => undefined,
+      "admin",
     );
   }
 

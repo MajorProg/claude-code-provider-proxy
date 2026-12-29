@@ -826,12 +826,12 @@ describe("region + host helpers", () => {
 describe("loadConfig (JSONC + env interpolation)", () => {
   test("loads example config with env vars set", async () => {
     const cfg = await loadConfig("config.example.jsonc", {
-      PROXY_INBOUND_KEY: "inbound-123",
+      PROXY_INBOUND_KEY_FILE: "secrets/proxy_inbound_key",
       BEDROCK_API_KEY: "bedrock-api-key-abc",
     });
     expect(cfg.inboundAuth.keys[0]?.secret).toEqual({
-      kind: "env",
-      envVar: "PROXY_INBOUND_KEY",
+      kind: "file",
+      envVar: "PROXY_INBOUND_KEY_FILE",
     });
     expect(cfg.providers.bedrock?.credential).toBe("bedrock-api-key-abc");
     expect(cfg.primaryRegion).toBe("us");
@@ -840,22 +840,24 @@ describe("loadConfig (JSONC + env interpolation)", () => {
   test("example config loads with NO provider keys (bedrock + zai skipped, not fatal)", async () => {
     // The fresh-clone path: only the inbound key exists. ${VAR:-} defaults make
     // the unset provider keys resolve empty instead of failing the config.
-    const cfg = await loadConfig("config.example.jsonc", { PROXY_INBOUND_KEY: "inbound-123" });
+    const cfg = await loadConfig("config.example.jsonc", {
+      PROXY_INBOUND_KEY_FILE: "secrets/proxy_inbound_key",
+    });
     expect(cfg.providers.bedrock?.credential).toBe("");
     expect(cfg.providers.external.zai?.credential).toBe("");
   });
 
   test("example config with NO env boots: ephemeral inbound key + warnings, no crash", async () => {
-    // The zero-env scenario: the bare ${PROXY_INBOUND_KEY} is an env ref whose
-    // env var is missing, so it cannot resolve -> an ephemeral key is minted;
-    // ${VAR:-} provider creds resolve empty. No crash.
+    // The zero-env scenario: the bare ${PROXY_INBOUND_KEY_FILE} ref is an env
+    // ref whose env var is missing, so it cannot resolve -> an ephemeral key is
+    // minted; ${VAR:-} provider creds resolve empty. No crash.
     const cfg = await loadConfig("config.example.jsonc", {});
     expect(cfg.inboundAuth.ephemeralKey).toBe(true);
     expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
     const secret = cfg.inboundAuth.keys[0]?.secret;
     expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(cfg.providers.bedrock?.credential).toBe("");
-    expect(cfg.loadWarnings).toEqual(["PROXY_INBOUND_KEY", "legacy_env_secret:PROXY_INBOUND_KEY"]);
+    expect(cfg.loadWarnings).toEqual(["secret_env_missing:PROXY_INBOUND_KEY_FILE"]);
   });
 
   test("missing file throws ConfigError", async () => {

@@ -963,7 +963,7 @@ describe("index: command bodies (injected boundary)", () => {
     writeFileSync(join(dir, "logs", "proxy.pid"), `${process.pid}\n`);
     const { stdout } = captureOutput(() => cmdStatus(dir, "local", makeIo()));
     expect(stdout).toContain(`Local proxy running (pid ${process.pid}).`);
-    expect(stdout).toContain("Registry (local): http://127.0.0.1:8787/");
+    expect(stdout).toContain("Admin UI (local): http://127.0.0.1:8788/");
   });
 
   test("cmdStatus --local reports not running with no pid file", () => {
@@ -1019,11 +1019,11 @@ describe("index: command bodies (injected boundary)", () => {
     expect(stdout).toContain("Stopped.");
   });
 
-  test("cmdStatus --docker composes ps and prints the registry URL", () => {
+  test("cmdStatus --docker composes ps and prints the admin URL", () => {
     // cmdStatus reads .env directly (it does not bootstrap one first).
-    writeFileSync(join(dir, ".env"), "BIND_IP=10.0.0.5\nPORT=8787\n");
+    writeFileSync(join(dir, ".env"), "BIND_IP=10.0.0.5\nPORT=8787\nADMIN_PORT=8899\n");
     const { stdout } = captureOutput(() => cmdStatus(dir, "docker", dockerIo()));
-    expect(stdout).toContain("Registry: http://10.0.0.5:8787/");
+    expect(stdout).toContain("Admin UI: http://127.0.0.1:8899/");
   });
 
   test("cmdLogs --local warns when no log file exists, tails it when it does", () => {
@@ -1089,7 +1089,7 @@ describe("index: command bodies (injected boundary)", () => {
     const { stdout } = captureOutput(() => cmdSetup(dir, "local", false, io));
 
     expect(stdout).toContain("[1/4] Checking dependencies");
-    expect(stdout).toContain("Generated proxy auth token (PROXY_INBOUND_KEY).");
+    expect(stdout).toContain("Generated proxy auth token (PROXY_INBOUND_KEY_FILE).");
     expect(stdout).toContain("Claude Code is installed.");
     expect(stdout).toContain("[4/4] Local mode — no image build needed.");
     expect(stdout).toContain("Setup complete.");
@@ -1122,7 +1122,7 @@ describe("index: command bodies (injected boundary)", () => {
       claudeSettingsFile: join(dir, "s.json"),
     });
     const { stdout } = captureOutput(() => cmdSetup(dir, "local", true, io));
-    expect(stdout).toContain("Rotated proxy auth token (PROXY_INBOUND_KEY).");
+    expect(stdout).toContain("Rotated proxy auth token (PROXY_INBOUND_KEY_FILE).");
     const token = getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY");
     expect(token).not.toBe("ccpp_original");
   });
@@ -1162,7 +1162,7 @@ describe("index: command bodies (injected boundary)", () => {
       cmdConfigClaude(dir, makeIo({ commandExists: () => true })),
     );
     expect(code).toBe(1);
-    expect(stderr).toContain("PROXY_INBOUND_KEY not set in .env");
+    expect(stderr).toContain("No inbound key in .env");
   });
 
   test("cmdConfigClaude --base-url flag writes the URL and preserves unrelated settings keys", () => {
@@ -1610,6 +1610,13 @@ describe("index: additional command branches", () => {
 // src/cli/index.ts — the ping watcher (cmdPing), driven through main()
 // ---------------------------------------------------------------------------
 
+/** Seed ADMIN_KEY_FILE + a 0600 admin key file the ping watcher reads. */
+function seedPingEnv(): void {
+  mkdirSync(join(dir, "secrets"), { recursive: true });
+  writeFileSync(join(dir, "secrets", "admin_key"), "ccpp-ping-admin-key\n", { mode: 0o600 });
+  writeFileSync(join(dir, ".env"), "ADMIN_KEY_FILE=secrets/admin_key\n");
+}
+
 /** One scripted poll answer: a payload, "DOWN" (poll rejects), or "NOTOK" (non-2xx). */
 type PingResponse = { servingAccount?: string | null } | "DOWN" | "NOTOK";
 
@@ -1651,6 +1658,7 @@ async function runPing(
     if (play === "throw") throw new Error("player not found");
     return play === "null" ? null : "played";
   };
+  seedPingEnv();
   const out: string[] = [];
   const restore = captureSink(process.stdout, out);
   let code = -1;
@@ -1668,6 +1676,7 @@ async function runPing(
 }
 
 describe("index: ping watcher (cmdPing via main dispatch)", () => {
+  beforeEach(() => seedPingEnv());
   test("baselines silently, then announces a later account change, plays the sound, and stops", async () => {
     const sound = join(dir, "Glass.aiff");
     writeFileSync(sound, "not-really-audio");
@@ -1676,7 +1685,7 @@ describe("index: ping watcher (cmdPing via main dispatch)", () => {
       { servingAccount: "zai-account-2" },
     ]);
     expect(code).toBe(0); // a clean shutdown returns 0, never hangs
-    expect(stdout).toContain("Watching http://127.0.0.1:8787/status.json");
+    expect(stdout).toContain("Watching http://127.0.0.1:8788/status.json");
     expect(stdout).toContain("Ping watcher stopped.");
     // The first tick only sets the baseline: exactly one change is announced,
     // and it names the transition the SECOND poll produced.
@@ -1716,7 +1725,7 @@ describe("index: ping watcher (cmdPing via main dispatch)", () => {
     expect(code).toBe(0);
     // The old loop emitted NOTHING when the very first poll failed; the fixed
     // reachability tracking announces the opening outage.
-    expect(stdout).toContain("proxy unreachable at http://127.0.0.1:8787, waiting…");
+    expect(stdout).toContain("proxy unreachable at http://127.0.0.1:8788, waiting…");
     expect((stdout.match(/proxy unreachable at/g) ?? []).length).toBe(1);
   });
 

@@ -12,12 +12,16 @@
  * exactly as before.
  *
  * Token chain (all three carry the SAME generated secret):
- *   .env PROXY_INBOUND_KEY
- *     -> config.local.jsonc inboundAuth.keys via ${PROXY_INBOUND_KEY}
+ *   .env PROXY_INBOUND_KEY_FILE -> secrets/proxy_inbound_key (0600)
+ *     -> config.local.jsonc inboundAuth.keys via ${PROXY_INBOUND_KEY_FILE}
  *     -> ~/.claude/settings.json ANTHROPIC_AUTH_TOKEN
+ * The legacy inline PROXY_INBOUND_KEY is still read (with a warning).
  */
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
 import { INBOUND_KEY_PLACEHOLDER, isPlaceholderInboundKey } from "../auth/inbound.ts";
+import { DEFAULT_ADMIN_PORT } from "../config.ts";
+import { readSecret } from "../secrets.ts";
 
 export { INBOUND_KEY_PLACEHOLDER };
 
@@ -186,4 +190,174 @@ export function setEnvValue(envPath: string, key: string, value: string): void {
 /** True if the inbound key is unset, empty, or still the shipped placeholder. */
 export function isInboundKeyUnset(value: string | undefined): boolean {
   return value === undefined || value.trim() === "" || isPlaceholderInboundKey(value);
+}
+
+// ---------------------------------------------------------------------------
+// Secret-file and admin-client resolution (swarm requirements §1.5, R23)
+// ---------------------------------------------------------------------------
+
+/** Where a resolved key came from: a `*_FILE` path (preferred) or inline env. */
+export type KeySource = "file" | "env";
+
+/** Outcome of resolving a key from `.env` (never carries the path on failure). */
+export type ResolvedKey =
+  | { readonly ok: true; readonly value: string; readonly source: KeySource }
+  | { readonly ok: false; readonly reason: string };
+
+/** Resolve a `.env` file path relative to the directory holding `.env`. */
+function envFilePath(envPath: string, raw: string): string {
+  const trimmed = raw.trim();
+  return isAbsolute(trimmed) ? trimmed : join(dirname(envPath), trimmed);
+}
+
+/** Human-readable cause for a failed secret-file read (never a path). */
+function describeReadError(error: string | undefined): string {
+  if (error === "bad-mode") return "permissions are not owner-only (0600/0400 required)";
+  if (error === "missing-file") return "file is missing";
+  return "file could not be read";
+}
+
+function readEnvKeyFile(envPath: string, raw: string, varName: string): ResolvedKey {
+  const result = readSecret({ kind: "file", path: envFilePath(envPath, raw) });
+  if (result.value === null) {
+    return { ok: false, reason: `${varName} is unreadable: ${describeReadError(result.error)}.` };
+  }
+  if (result.value === "" || isPlaceholderInboundKey(result.value)) {
+    return {
+      ok: false,
+      reason: `${varName} holds an empty or placeholder key. Run setup to generate a real key.`,
+    };
+  }
+  return { ok: true, value: result.value, source: "file" };
+}
+
+/**
+ * Resolve the effective inference (inbound) key from `.env`, reading the file
+ * at call time: `PROXY_INBOUND_KEY_FILE` (preferred) or the legacy inline
+ * `PROXY_INBOUND_KEY` (callers warn when source === "env").
+ */
+export function resolveInboundKey(envPath: string): ResolvedKey {
+  const fileRaw = getEnvValue(envPath, "PROXY_INBOUND_KEY_FILE");
+  if (fileRaw !== undefined && fileRaw.trim() !== "") {
+    return readEnvKeyFile(envPath, fileRaw, "PROXY_INBOUND_KEY_FILE");
+  }
+  const legacy = getEnvValue(envPath, "PROXY_INBOUND_KEY");
+  if (legacy === undefined || legacy.trim() === "") {
+    return {
+      ok: false,
+      reason:
+        "No inbound key in .env: set PROXY_INBOUND_KEY_FILE (preferred) or PROXY_INBOUND_KEY. Run setup first (it generates one).",
+    };
+  }
+  const value = legacy.trim();
+  if (isPlaceholderInboundKey(value)) {
+    return {
+      ok: false,
+      reason:
+        "PROXY_INBOUND_KEY is still the shipped placeholder in .env. Run setup (or up) to generate a real token.",
+    };
+  }
+  return { ok: true, value, source: "env" };
+}
+
+/**
+ * Resolve the admin listener key from `.env` `ADMIN_KEY_FILE`, reading the
+ * file at call time (mode 0600/0400 enforced by readSecret).
+ */
+export function resolveAdminKey(envPath: string): ResolvedKey {
+  const fileRaw = getEnvValue(envPath, "ADMIN_KEY_FILE");
+  if (fileRaw === undefined || fileRaw.trim() === "") {
+    return {
+      ok: false,
+      reason:
+        "ADMIN_KEY_FILE is not set in .env. Run setup to generate the admin key file (secrets/admin_key).",
+    };
+  }
+  return readEnvKeyFile(envPath, fileRaw, "ADMIN_KEY_FILE");
+}
+
+/** Resolved admin listener client target. */
+export interface AdminEndpoint {
+  readonly baseUrl: string;
+  /** CA PEM content from CCPP_TLS_CA_FILE (for Bun fetch `tls: { ca }`). */
+  readonly ca?: string;
+  /** Resolved CA file path (diagnostics). */
+  readonly caFile?: string;
+}
+
+export type AdminEndpointResult =
+  | ({ readonly ok: true } & AdminEndpoint)
+  | { readonly ok: false; readonly reason: string };
+
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
+function loadCaFile(
+  envPath: string,
+): { ok: true; ca: string; caFile: string } | { ok: false; reason: string } | undefined {
+  const raw = getEnvValue(envPath, "CCPP_TLS_CA_FILE");
+  if (raw === undefined || raw.trim() === "") return undefined;
+  const caFile = envFilePath(envPath, raw);
+  try {
+    return { ok: true, ca: readFileSync(caFile, "utf8"), caFile };
+  } catch {
+    return { ok: false, reason: "CCPP_TLS_CA_FILE is not readable." };
+  }
+}
+
+/**
+ * Resolve the admin listener client base URL + TLS CA:
+ *   - `CCPP_ADMIN_URL` override (http:// only allowed on loopback; https://
+ *     otherwise), else
+ *   - `https://127.0.0.1:<ADMIN_PORT>` when a CA bundle is configured,
+ *     `http://127.0.0.1:<ADMIN_PORT>` otherwise (ADMIN_PORT default 8788).
+ */
+export function resolveAdminEndpoint(envPath: string): AdminEndpointResult {
+  const ca = loadCaFile(envPath);
+  if (ca !== undefined && !ca.ok) return ca;
+  const withCa = (baseUrl: string): AdminEndpointResult =>
+    ca !== undefined ? { ok: true, baseUrl, ca: ca.ca, caFile: ca.caFile } : { ok: true, baseUrl };
+
+  const override = getEnvValue(envPath, "CCPP_ADMIN_URL")?.trim();
+  if (override !== undefined && override !== "") {
+    let parsed: URL;
+    try {
+      parsed = new URL(override);
+    } catch {
+      return {
+        ok: false,
+        reason: `Invalid CCPP_ADMIN_URL: ${JSON.stringify(override)}. Expected an http(s) URL.`,
+      };
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return {
+        ok: false,
+        reason: `Invalid CCPP_ADMIN_URL: ${JSON.stringify(override)}. Expected an http(s) URL.`,
+      };
+    }
+    if (parsed.protocol === "http:" && !isLoopbackHost(parsed.hostname)) {
+      return {
+        ok: false,
+        reason:
+          "CCPP_ADMIN_URL uses http:// for a non-loopback host; use https:// (admin TLS is required off-loopback).",
+      };
+    }
+    return withCa(override.replace(/\/+$/, ""));
+  }
+
+  const rawPort = getEnvValue(envPath, "ADMIN_PORT")?.trim();
+  let port = DEFAULT_ADMIN_PORT;
+  if (rawPort !== undefined && rawPort !== "") {
+    const n = Number(rawPort);
+    if (!Number.isInteger(n) || n <= 0 || n >= 65536) {
+      return {
+        ok: false,
+        reason: `Invalid ADMIN_PORT value ${JSON.stringify(rawPort)}: must be an integer in (1, 65535).`,
+      };
+    }
+    port = n;
+  }
+  return withCa(`${ca !== undefined ? "https" : "http"}://127.0.0.1:${port}`);
 }

@@ -87,6 +87,7 @@ function handler(config = makeConfig()) {
   return createFetchHandler(
     () => runtime,
     async () => undefined,
+    "inference",
   );
 }
 
@@ -611,6 +612,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     return createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
   }
 
@@ -812,6 +814,7 @@ describe("cross-request 429 cooldown (CredentialCooldownStore)", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     for (const _ of [1, 2]) {
       const mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
@@ -886,6 +889,7 @@ describe("request-completed log enrichment (serving info)", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock([{ status: 429, json: {} }, ANTHROPIC_OK]);
     try {
@@ -965,6 +969,7 @@ describe("z.ai 1210 conversion-bug failover", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock([ZAI_1210, ANTHROPIC_OK]);
     try {
@@ -1058,6 +1063,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock([ZAI_429_RESET, ANTHROPIC_OK]);
     try {
@@ -1090,6 +1096,7 @@ describe("quota-reset-aware cooldown (z.ai 1310)", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock([
       { status: 429, json: { error: { message: "rate limited" } } },
@@ -1207,6 +1214,7 @@ describe("account-scoped 429 cooldown (provider accountScoped)", () => {
     return createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
   }
 
@@ -1443,6 +1451,7 @@ describe("credential-pool entry identity", () => {
     return createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
   }
 
@@ -1648,6 +1657,7 @@ describe("fully-cooled count_tokens", () => {
     const handle = createFetchHandler(
       () => runtime,
       async () => undefined,
+      "inference",
     );
     try {
       const res = await handle(

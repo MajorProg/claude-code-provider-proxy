@@ -83,7 +83,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/env.ts",
-    lines: "180",
+    lines: "184",
     reason:
       "Best-effort chmodSync(0o600) on the freshly written .env temp file — POSIX chmod on an " +
       "owned temp file cannot fail hermetically; the catch exists only for non-POSIX " +
@@ -91,7 +91,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/index.ts",
-    lines: "1297",
+    lines: "1342",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +
@@ -110,19 +110,19 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "945,991,1074,1569-1571,2367,2371-2373,2375,2377-2383,2385-2391,2394-2407,2410," +
-      "2419-2433,2435-2436,2439,2444-2448,2450-2453,2456-2457,2461,2463-2465,2471," +
-      "2473-2476",
-    funcs: 4,
+      "947,993,1077,1580-1582,2446,2450-2452,2454,2456-2462,2464-2470,2473-2486," +
+      "2489,2498-2512,2514-2515,2518,2523-2527,2529-2532,2535-2536,2540,2542-2544," +
+      "2550,2552-2555",
+    funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 945 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 946 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 991 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 992 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1074 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1076 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1569-1571 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2367-2476 are main(), the nested " +
+      "1579-1581 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2449-2554 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 permitted " +

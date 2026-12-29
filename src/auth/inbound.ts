@@ -11,10 +11,10 @@
  * NOTE (documented in README): client-side, ANTHROPIC_API_KEY MUST be empty or
  * Claude Code prefers it over ANTHROPIC_AUTH_TOKEN and bypasses the gateway.
  */
-import type { InboundKeyEntry } from "../config.ts";
+import type { AdminKeyEntry, InboundKeyEntry, ProxyConfig } from "../config.ts";
 import { UnauthorizedError } from "../errors.ts";
 import { logger } from "../logging/logger.ts";
-import { resolveSecret } from "../secrets.ts";
+import { resolveSecret, type SecretRef } from "../secrets.ts";
 
 /** Reused across all comparisons — a fresh TextEncoder per call is wasteful. */
 const utf8Encoder = new TextEncoder();
@@ -91,11 +91,17 @@ function constantTimeEquals(a: string, b: string): boolean {
   return diff === 0;
 }
 
+/** Shared shape of inbound/admin key entries (label + call-time secret). */
+export interface KeyEntryLike {
+  readonly label: string;
+  readonly secret: SecretRef;
+}
+
 /**
- * Validate the request's inbound credential against the configured key entries,
- * resolving each entry's secret at REQUEST TIME (a rotated key file is observed
- * without a restart). A read failure resolves to "" and simply cannot match
- * (the secret module logs a rate-limited warn; auth fails closed with 401).
+ * Validate the request's credential against a key list, resolving each entry's
+ * secret at REQUEST TIME (a rotated key file is observed without a restart). A
+ * read failure resolves to "" and simply cannot match (the secret module logs a
+ * rate-limited warn; auth fails closed with 401).
  *
  * Every entry is compared constant-time with no early return (the match/no-match
  * decision is not timing-observable) and the matched entry is returned so
@@ -103,10 +109,11 @@ function constantTimeEquals(a: string, b: string): boolean {
  *
  * @throws UnauthorizedError when no credential is presented or none match.
  */
-export function authenticateInbound(
+function authenticateEntries<T extends KeyEntryLike>(
   headers: HeaderReader,
-  allowedKeys: readonly InboundKeyEntry[],
-): InboundKeyEntry {
+  allowedKeys: readonly T[],
+  allowLiteralEphemeral: boolean,
+): T {
   const presented = extractInboundCredential(headers);
   if (presented === null) {
     logger.warn("auth failure", { reason: "missing_credential" });
@@ -114,14 +121,16 @@ export function authenticateInbound(
   }
   // Resolve every secret and compare every key (no early return) so neither a
   // match nor a read failure short-circuits in a timing-observable way.
-  let matched: InboundKeyEntry | undefined;
+  let matched: T | undefined;
   for (const key of allowedKeys) {
     const resolved = resolveSecret(key.secret);
     // Fail closed for unusable resolved values: empty/read-failure, the shipped
     // placeholder, and stale process-minted ephemeral keys NEVER authenticate —
     // even if a file rotates to such a value after load. Only the CURRENT
-    // process-minted ephemeral literal entry (label "ephemeral") is accepted.
-    const allowedEphemeral = key.secret.kind === "literal" && key.label === "ephemeral";
+    // process-minted ephemeral literal entry (label "ephemeral") is accepted,
+    // and only for the inference surface (admin keys never allow ephemeral).
+    const allowedEphemeral =
+      allowLiteralEphemeral && key.secret.kind === "literal" && key.label === "ephemeral";
     const usable =
       resolved !== "" &&
       !isPlaceholderInboundKey(resolved) &&
@@ -135,4 +144,32 @@ export function authenticateInbound(
     throw new UnauthorizedError("Invalid credential");
   }
   return matched;
+}
+
+/**
+ * Validate an INFERENCE listener credential against the configured inbound key
+ * entries. Returns the matched entry (label/limits/defaultEffort).
+ *
+ * @throws UnauthorizedError when no credential is presented or none match.
+ */
+export function authenticateInbound(
+  headers: HeaderReader,
+  allowedKeys: readonly InboundKeyEntry[],
+): InboundKeyEntry {
+  return authenticateEntries(headers, allowedKeys, true);
+}
+
+/**
+ * Validate an ADMIN listener credential against `config.admin.keys` ONLY
+ * (inference keys never authorize management). Returns the matched
+ * AdminKeyEntry. Without an `admin` block the key list is empty, so every
+ * credential fails closed with 401.
+ *
+ * @throws UnauthorizedError when no credential is presented or none match.
+ */
+export function authenticateAdmin(
+  req: { readonly headers: HeaderReader },
+  config: ProxyConfig,
+): AdminKeyEntry {
+  return authenticateEntries(req.headers, config.admin?.keys ?? [], false);
 }

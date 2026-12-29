@@ -55,16 +55,13 @@ describe("loadConfigResilient bootstrap tiers", () => {
     expect(source).toBe("copied-example");
     expect(existsSync(path)).toBe(true);
     expect(statSync(path).isFile()).toBe(true);
-    // The example's bare ${PROXY_INBOUND_KEY} is a missing-env ref -> an
-    // ephemeral key is minted and the missing/legacy warnings are surfaced.
+    // The example's bare ${PROXY_INBOUND_KEY_FILE} is a missing-env ref -> an
+    // ephemeral key is minted and the missing warning is surfaced.
     expect(config.inboundAuth.ephemeralKey).toBe(true);
     expect(config.inboundAuth.keys[0]?.label).toBe("ephemeral");
     const secret = config.inboundAuth.keys[0]?.secret;
     expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
-    expect(config.loadWarnings).toEqual([
-      "PROXY_INBOUND_KEY",
-      "legacy_env_secret:PROXY_INBOUND_KEY",
-    ]);
+    expect(config.loadWarnings).toEqual(["secret_env_missing:PROXY_INBOUND_KEY_FILE"]);
   });
 
   test("DIRECTORY at the config path (Docker bind-mount artifact): in-memory example, never written", async () => {

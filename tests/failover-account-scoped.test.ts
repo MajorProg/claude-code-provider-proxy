@@ -112,6 +112,7 @@ function handlerWithStore(config: ProxyConfig, store: CredentialCooldownStore) {
   return createFetchHandler(
     () => runtime,
     async () => undefined,
+    "inference",
   );
 }
 

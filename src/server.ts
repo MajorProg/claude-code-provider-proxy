@@ -1,31 +1,32 @@
 /**
  * HTTP server entrypoint (DESIGN §9).
  *
- * Wires config loading, outbound token provisioning, and live model discovery,
- * and serves:
- *   - GET  /                         registry status page (HTML)
- *   - GET  /status.json              registry snapshot (JSON)
- *   - GET  /v1/models                discovered canonical model ids
+ * Wires config loading, outbound token provisioning, and live model discovery.
+ * createFetchHandler serves one of two listener surfaces (design §1.5):
+ *   Inference listener (PORT, default 8787):
+ *   - GET  /v1/models                canonical models + virtual tier candidates
+ *   - GET  /v1/tiers                 virtual tier routing view (drift checks)
  *   - POST /v1/messages              inference (translation paths P/C/M)
  *   - POST /v1/messages/count_tokens token counting
  *   - HEAD /api/hello                connection-warming probe -> 204 (unlogged)
  *   - GET  /api/hello                health/version JSON (unlogged)
- *   - GET  /providers                providers status page (HTML)
- *   - GET  /api/providers/status     per-provider discovery + key-cooldown state
- *   - GET  /metrics                  Prometheus counters (key-gated)
- *   - GET  /api/logs/analytics       day × tier × provider token analytics + optimizer A/B readout
+ *   Admin listener (ADMIN_PORT, default 8788):
+ *   - GET  /                         registry status page (HTML)
+ *   - GET  /status.json              registry snapshot (JSON, admin-key gated)
+ *   - GET  /config, /logs, /providers, /chat  management HTML shells
+ *   - GET  /api/config*, /api/providers/status, /api/logs/*, /metrics
+ *   - POST /api/config, /api/chat    (admin key + CSRF)
  *
  * All inference translation handlers (Paths P/C/M) are fully wired. All
  * model/registry data shown is real, discovered at runtime — never hardcoded.
- *
- * Auth surfaces (DESIGN §8.1): the inference endpoints AND the entire
- * management/observability surface (/config, /api/config*, /logs, /api/logs/*,
- * /api/chat) require the inbound key. LAN-only bind is an additional mitigation,
- * not the access control itself.
+ * Inference routes authenticate with config.inboundAuth.keys; admin routes
+ * authenticate with config.admin.keys ONLY (inference keys never authorize
+ * management) and 404 without an admin block. LAN-only bind is an additional
+ * mitigation, not the access control itself.
  */
 import { credentialState, resolveBedrockMode } from "./auth/bedrock-mode.ts";
 import { generateShortLivedBedrockToken } from "./auth/bedrock-token.ts";
-import { authenticateInbound } from "./auth/inbound.ts";
+import { authenticateAdmin, authenticateInbound } from "./auth/inbound.ts";
 import { BEDROCK_DEV_SENTINELS } from "./auth/token-provider.ts";
 import {
   type CredentialPoolEntry,
@@ -106,7 +107,7 @@ import {
   parseJsonObject,
   readBodyWithLimit,
 } from "./paths/relay.ts";
-import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
+import { publicTierStatuses, type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
 import { resolveSecret } from "./secrets.ts";
 import { SessionAffinityStore, selectOptimizerArm } from "./session-affinity.ts";
 import { commitSha, VERSION } from "./version.ts";
@@ -279,17 +280,17 @@ export function errorResponse(
 }
 
 /**
- * Gate the management/observability API (config, logs, chat) behind the same
- * inbound key that protects inference. Returning resolved credentials to the
- * config UI is only acceptable because this check runs first — an
- * unauthenticated network client can neither read nor overwrite the config,
- * whether reached over loopback or the LAN (e.g. a Docker-published port).
- * The HTML shells that call these endpoints are public markup carrying no
- * secret; they attach the key from the browser session on each fetch.
- * Throws UnauthorizedError (-> 401) when the key is missing/invalid.
+ * Gate the management/observability API (config, logs, chat, metrics) behind
+ * the ADMIN key (`config.admin.keys` ONLY — inference keys never authorize
+ * management). Returning resolved credentials to the config UI is only
+ * acceptable because this check runs first — an unauthenticated network client
+ * can neither read nor overwrite the config. The HTML shells that call these
+ * endpoints are public markup carrying no secret; they attach the key from the
+ * browser session on each fetch. Throws UnauthorizedError (-> 401) when the key
+ * is missing/invalid.
  */
-function authenticateManagement(req: Request, config: ProxyConfig): void {
-  authenticateInbound(req.headers, config.inboundAuth.keys);
+function authenticateManagement(req: Request, config: ProxyConfig) {
+  return authenticateAdmin(req, config);
 }
 
 /**
@@ -748,7 +749,8 @@ async function dispatchMessages(
   sessionAffinityStore?: SessionAffinityStore,
   compactionFrontierStore?: CompactionFrontierStore,
 ): Promise<Response> {
-  authenticateInbound(req.headers, config.inboundAuth.keys);
+  const caller = authenticateInbound(req.headers, config.inboundAuth.keys);
+  updateRequestContext({ callerKeyLabel: caller.label });
   const requestedAt = new Date().toISOString();
   // Parse the inbound body ONCE here; thread the parsed object through
   // inference and capture (no re-parse in extractModel/safeParse/the handler).
@@ -1047,7 +1049,8 @@ async function dispatchCountTokens(
   req: Request,
   cooldownStore?: CredentialCooldownStore,
 ): Promise<Response> {
-  authenticateInbound(req.headers, config.inboundAuth.keys);
+  const caller = authenticateInbound(req.headers, config.inboundAuth.keys);
+  updateRequestContext({ callerKeyLabel: caller.label });
   const parsed = parseJsonObject((await readBodyWithLimit(req)).text);
   assertInboundLimits(parsed, config.limits);
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
@@ -1309,7 +1312,7 @@ function handleModelsList({ config, catalogManager }: RouteContext): Response {
       }),
     }))
     .filter((m) => !isBlockedCanonicalId(m.id, config.blockedModels));
-  const tiers = virtualTierStatuses(config, catalog)
+  const tiers = publicTierStatuses(config, catalog)
     .map((t) => ({
       id: formatCanonicalId({
         provider: VIRTUAL_PROVIDER,
@@ -1318,12 +1321,20 @@ function handleModelsList({ config, catalogManager }: RouteContext): Response {
         nativeModelId: t.name,
       }),
       aliasOf: t.resolution,
+      candidates: t.candidates,
+      available: t.available,
+      reasons: t.reasons,
     }))
     // A blocked tier id is omitted; blocked candidates were already excluded
-    // from `resolution` by virtualTierStatuses.
+    // from the public view's candidates/available/reasons.
     .filter((t) => !isBlockedCanonicalId(t.id, config.blockedModels));
   const data = models.concat(tiers).sort((a, b) => a.id.localeCompare(b.id));
   return Response.json({ data });
+}
+
+/** GET /v1/tiers — configured virtual tiers in config order (R3 drift check). */
+function handleTiersList({ config, catalogManager }: RouteContext): Response {
+  return Response.json({ tiers: publicTierStatuses(config, catalogManager.current()) });
 }
 
 /** Parse a route turn segment (a decimal `seq`) or null when not a positive int. */
@@ -1871,7 +1882,16 @@ function warmUpstreamConnections(config: ProxyConfig): void {
   }
 }
 
-const ROUTES: Route[] = [
+/** Which listener surface a handler serves (design §1.5, R23). */
+export type Surface = "inference" | "admin";
+
+/**
+ * Inference listener routes (PORT, default 8787): the Anthropic Messages API,
+ * count_tokens, the key-gated model/tier listings, and the public health probe.
+ * Everything else 404s on this listener. Management routes are never reachable
+ * here (and inference keys never authorize them).
+ */
+export const INFERENCE_ROUTES: Route[] = [
   // Connection-warming probe (DESIGN §9.4).
   {
     method: "HEAD",
@@ -1894,34 +1914,21 @@ const ROUTES: Route[] = [
     requiresAuth: false,
     handler: () => Response.json({ status: "ok", version: VERSION, commit: commitSha() }),
   },
-  // Public registry / discovery surface.
-  {
-    method: "GET",
-    name: "registry",
-    match: exact("/", "/status"),
-    requiresAuth: false,
-    handler: handleRegistryPage,
-  },
-  {
-    method: "GET",
-    name: "status.json",
-    match: exact("/status.json"),
-    requiresAuth: false,
-    handler: handleRegistryJson,
-  },
-  {
-    method: "GET",
-    name: "metrics",
-    match: exact("/metrics"),
-    requiresAuth: true,
-    handler: handleMetrics,
-  },
+  // Model listing — inference-key gated (no longer public on any listener).
   {
     method: "GET",
     name: "models",
     match: exact("/v1/models"),
-    requiresAuth: false,
+    requiresAuth: true,
     handler: handleModelsList,
+  },
+  // Tier routing view — inference-key gated (R3 drift checks).
+  {
+    method: "GET",
+    name: "tiers",
+    match: exact("/v1/tiers"),
+    requiresAuth: true,
+    handler: handleTiersList,
   },
   // Inference (dispatchers self-authenticate with the inbound key).
   {
@@ -1938,7 +1945,43 @@ const ROUTES: Route[] = [
     requiresAuth: false,
     handler: handleCountTokens,
   },
-  // Management HTML shells — public markup, no embedded secret.
+];
+
+/**
+ * Admin listener routes (ADMIN_PORT, default 8788): the entire management /
+ * observability surface. Every authenticated route accepts `config.admin.keys`
+ * ONLY; without an `admin` block no admin listener starts and this whole
+ * surface 404s (the public health probe aside).
+ */
+export const ADMIN_ROUTES: Route[] = [
+  // Connection-warming probe (also present on the admin listener).
+  {
+    method: "HEAD",
+    name: "hello",
+    match: exact("/api/hello"),
+    requiresAuth: false,
+    handler: ({ config }) => {
+      warmUpstreamConnections(config);
+      return new Response(null, { status: 204 });
+    },
+  },
+  // Health/version JSON (R26); HEAD above stays the cheap 204 probe.
+  {
+    method: "GET",
+    name: "hello",
+    match: exact("/api/hello"),
+    requiresAuth: false,
+    handler: () => Response.json({ status: "ok", version: VERSION, commit: commitSha() }),
+  },
+  // Management HTML shells — public markup, no embedded secret (admin-key gated
+  // APIs are called same-origin from the browser session).
+  {
+    method: "GET",
+    name: "registry",
+    match: exact("/", "/status"),
+    requiresAuth: false,
+    handler: handleRegistryPage,
+  },
   {
     method: "GET",
     name: "logs-page",
@@ -1955,7 +1998,6 @@ const ROUTES: Route[] = [
     handler: ({ config }) =>
       new Response(renderConfigPageHtml(config.chatPage.enabled), { headers: htmlHeaders }),
   },
-  // Providers serving-state page (discovery + per-key cooldown view).
   {
     method: "GET",
     name: "providers-page",
@@ -1963,6 +2005,21 @@ const ROUTES: Route[] = [
     requiresAuth: false,
     handler: ({ config }) =>
       new Response(renderProvidersPageHtml(config.chatPage.enabled), { headers: htmlHeaders }),
+  },
+  // Registry snapshot + metrics — admin-key gated (no longer public).
+  {
+    method: "GET",
+    name: "status.json",
+    match: exact("/status.json"),
+    requiresAuth: true,
+    handler: handleRegistryJson,
+  },
+  {
+    method: "GET",
+    name: "metrics",
+    match: exact("/metrics"),
+    requiresAuth: true,
+    handler: handleMetrics,
   },
   // Log observability API — gated. Reads the SQLite turn index (no directory scan).
   {
@@ -2014,7 +2071,7 @@ const ROUTES: Route[] = [
     requiresAuth: true,
     handler: handleLogsSessionDetail,
   },
-  // Config management API — gated.
+  // Config management API — gated (admin key only).
   {
     method: "GET",
     name: "config-get",
@@ -2051,9 +2108,10 @@ const ROUTES: Route[] = [
     requiresAuth: true,
     handler: ({ config }) => describeAuth(config),
   },
-  // Chat test API — gated (dispatcher also enforces config.chatPage.enabled).
-  // CSRF-gated like config-save: it runs real server-side-credentialed
-  // inference, so a same-origin-ish page must not be able to drive it.
+  // Chat test API — gated by the ADMIN key (dispatcher also enforces
+  // config.chatPage.enabled). CSRF-gated like config-save: it runs real
+  // server-side-credentialed inference, so a same-origin-ish page must not be
+  // able to drive it.
   {
     method: "POST",
     name: "chat",
@@ -2072,10 +2130,13 @@ const ROUTES: Route[] = [
  *
  * @param getRuntime  reads the live runtime (swapped atomically on hot-reload)
  * @param reloadRuntime validates + persists + hot-reloads a posted config
+ * @param surface     which listener surface this handler serves ("inference"
+ *                    routes on PORT, "admin" management routes on ADMIN_PORT)
  */
 export function createFetchHandler(
   getRuntime: () => Runtime,
   reloadRuntime: (rawConfig: unknown) => Promise<ReloadOutcome | undefined>,
+  surface: Surface,
 ): (req: Request) => Promise<Response> {
   return async function handle(req: Request): Promise<Response> {
     const url = new URL(req.url);
@@ -2087,27 +2148,38 @@ export function createFetchHandler(
 
     try {
       const runtime = getRuntime(); // live reference (swapped on reload)
+      const isAdmin = surface === "admin";
+      // Without an admin block no admin listener starts; every admin route
+      // 404s (the public health probe is the one exception, matching the
+      // inference listener's always-public /api/hello).
+      const adminDisabled = isAdmin && runtime.config.admin === undefined;
       // The chat page is opt-in; register its shell route only when enabled so
       // a disabled deployment returns 404 (the /api/chat dispatcher likewise
       // enforces the flag). Kept out of the static table to avoid a stale flag.
-      const chatPageRoute: Route | undefined = runtime.config.chatPage.enabled
-        ? {
-            method: "GET",
-            name: "chat-page",
-            match: exact("/chat"),
-            requiresAuth: false,
-            handler: () => new Response(renderChatPageHtml(), { headers: htmlHeaders }),
-          }
-        : undefined;
+      // It lives on the admin surface only.
+      const chatPageRoute: Route | undefined =
+        isAdmin && runtime.config.chatPage.enabled
+          ? {
+              method: "GET",
+              name: "chat-page",
+              match: exact("/chat"),
+              requiresAuth: false,
+              handler: () => new Response(renderChatPageHtml(), { headers: htmlHeaders }),
+            }
+          : undefined;
+      const routes = isAdmin ? ADMIN_ROUTES : INFERENCE_ROUTES;
 
       let matched: { route: Route; params: string[] } | undefined;
-      for (const route of chatPageRoute ? [...ROUTES, chatPageRoute] : ROUTES) {
+      for (const route of chatPageRoute ? [...routes, chatPageRoute] : routes) {
         if (route.method !== method) continue;
         const params = route.match(pathname);
         if (params !== null) {
           matched = { route, params };
           break;
         }
+      }
+      if (matched !== undefined && adminDisabled && matched.route.name !== "hello") {
+        matched = undefined;
       }
 
       let res: Response;
@@ -2118,8 +2190,13 @@ export function createFetchHandler(
       if (!matched) {
         res = notFound();
       } else {
+        let callerKeyLabel: string | undefined;
         if (matched.route.requiresAuth) {
-          authenticateManagement(req, runtime.config);
+          // The two listeners never share credentials: admin routes accept
+          // config.admin.keys only, inference routes config.inboundAuth.keys.
+          callerKeyLabel = isAdmin
+            ? authenticateManagement(req, runtime.config).label
+            : authenticateInbound(req.headers, runtime.config.inboundAuth.keys).label;
         }
         if (matched.route.requiresCsrf) {
           assertCsrf(req, url);
@@ -2139,7 +2216,7 @@ export function createFetchHandler(
           params: matched.params,
         };
         const handle = matched.route.handler;
-        serving = { requestId };
+        serving = callerKeyLabel !== undefined ? { requestId, callerKeyLabel } : { requestId };
         // Errors are rendered INSIDE the request-context scope so errorResponse
         // can attribute them (requested model + attempted key), same as the
         // completion line. Failed inference turns are recorded as minimal
@@ -2208,6 +2285,8 @@ export function createFetchHandler(
         ...(serving?.attempts !== undefined && serving.attempts > 1
           ? { attempts: serving.attempts }
           : {}),
+        // Caller key attribution (label only, never the key value).
+        ...(serving?.callerKeyLabel !== undefined ? { caller: serving.callerKeyLabel } : {}),
       });
       return res;
     } catch (err) {
@@ -2436,7 +2515,7 @@ async function main(): Promise<void> {
     });
   }
 
-  const handler = createFetchHandler(() => runtime, reloadRuntime);
+  const handler = createFetchHandler(() => runtime, reloadRuntime, "inference");
   // Bind host: explicit HOST env (LAN ${BIND_IP} in local mode / compose in
   // Docker) wins; a concrete config host is used as-is; a config of 0.0.0.0
   // WITHOUT the explicit env override is downgraded to loopback with a warning

@@ -19,6 +19,7 @@ function makeConfig(): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -74,6 +75,7 @@ describe("GET /api/providers/status", () => {
     const h = createFetchHandler(
       () => makeRuntime(makeConfig(), store),
       async () => undefined,
+      "admin",
     );
     // Deterministic rng so untilMs is exactly COOLDOWN_MS − jitter out; the
     // reset stamp is days out, so the operational cooldown clamps to 1h while
@@ -144,6 +146,7 @@ describe("GET /api/providers/status", () => {
     const h = createFetchHandler(
       () => makeRuntime(makeConfig(), store),
       async () => undefined,
+      "admin",
     );
     store.mark("zai", "primary", undefined, () => 0);
     const res = await h(get("/api/providers/status"));
@@ -166,6 +169,7 @@ describe("GET /api/providers/status", () => {
     const config = validateConfig({
       server: { host: "127.0.0.1", port: 8787 },
       inboundAuth: { keys: [KEY] },
+      admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
       primaryRegion: "us",
       profilePreference: "global",
       refreshIntervalMinutes: 60,
@@ -187,6 +191,7 @@ describe("GET /api/providers/status", () => {
     const h = createFetchHandler(
       () => makeRuntime(config, new CredentialCooldownStore()),
       async () => undefined,
+      "admin",
     );
     const res = await h(get("/api/providers/status"));
     const body = (await res.json()) as { bedrock: { enabled: boolean } };

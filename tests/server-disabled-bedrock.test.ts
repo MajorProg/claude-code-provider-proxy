@@ -11,8 +11,9 @@
 import { describe, expect, test } from "bun:test";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
-import { createFetchHandler, type Runtime } from "../src/server.ts";
+import type { Runtime } from "../src/server.ts";
 import { installFetchMock } from "./helpers/fetch-mock.ts";
+import { createDualHandler } from "./helpers/surface.ts";
 
 const KEY = "ccpp-disabled-bedrock-key";
 
@@ -20,6 +21,7 @@ function makeConfig(withBedrockBlock: boolean): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -93,10 +95,7 @@ function makeRuntime(withBedrockBlock: boolean): Runtime {
 
 function handler(withBedrockBlock = true) {
   const runtime = makeRuntime(withBedrockBlock);
-  return createFetchHandler(
-    () => runtime,
-    async () => undefined,
-  );
+  return createDualHandler(() => runtime);
 }
 
 function post(path: string, body: unknown, key = KEY): Request {
@@ -225,7 +224,7 @@ describe("management/status surfaces with Bedrock disabled", () => {
   });
 
   test("GET /status.json is 200 and carries per-source statuses", async () => {
-    const res = await handler()(new Request("http://localhost/status.json"));
+    const res = await handler()(get("/status.json"));
     expect(res.status).toBe(200);
     const json = (await res.json()) as { sources: { source: string; state: string }[] };
     const states = Object.fromEntries(json.sources.map((s) => [s.source, s.state]));

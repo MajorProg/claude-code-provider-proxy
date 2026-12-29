@@ -150,6 +150,7 @@ describe("production dispatch fingerprints the FULL instruction surface", () => 
     const handler = createFetchHandler(
       () => makeRuntime(makeConfig(), store),
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock({ text: readFixtureText("converse-text.json") });
     try {
@@ -186,6 +187,7 @@ describe("production dispatch fingerprints the FULL instruction surface", () => 
     const handler = createFetchHandler(
       () => makeRuntime(makeConfig(), store),
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock({ text: readFixtureText("converse-text.json") });
     try {
@@ -214,6 +216,7 @@ describe("production dispatch fingerprints the FULL instruction surface", () => 
     const handler = createFetchHandler(
       () => makeRuntime(makeConfig(), store),
       async () => undefined,
+      "inference",
     );
     const mock = installFetchMock({ text: readFixtureText("converse-text.json") });
     try {

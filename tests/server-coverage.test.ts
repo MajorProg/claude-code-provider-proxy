@@ -19,8 +19,9 @@ import { LogStore } from "../src/logging/log-store.ts";
 import type { TurnMeta, TurnRecord } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
-import { buildRuntime, createFetchHandler, errorResponse, type Runtime } from "../src/server.ts";
+import { buildRuntime, errorResponse, type Runtime } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
+import { createDualHandler } from "./helpers/surface.ts";
 
 const KEY = "ccpp-server-coverage-key";
 const BASE = "http://localhost";
@@ -36,6 +37,7 @@ function rawConfig(overrides: Record<string, unknown> = {}): Record<string, unkn
   return {
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -88,10 +90,7 @@ function runtimeFor(
 }
 
 function handlerFor(runtime: Runtime) {
-  return createFetchHandler(
-    () => runtime,
-    async () => undefined,
-  );
+  return createDualHandler(() => runtime);
 }
 
 function get(path: string, key = KEY): Request {

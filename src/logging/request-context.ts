@@ -28,6 +28,12 @@ export interface RequestServingInfo {
   keyLabel?: string;
   /** 1-based attempts consumed (failover depth). */
   attempts?: number;
+  /**
+   * Label of the inbound caller key that authenticated the request (the matched
+   * inference InboundKeyEntry label, or the matched admin AdminKeyEntry label
+   * for `/api/chat`). Metadata only — never the key value.
+   */
+  callerKeyLabel?: string;
 }
 
 export const requestContext = new AsyncLocalStorage<RequestServingInfo>();

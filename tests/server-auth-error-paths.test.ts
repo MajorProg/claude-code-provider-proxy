@@ -73,6 +73,7 @@ function devConfig(): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -104,6 +105,7 @@ function handlerFor(config: ProxyConfig): (req: Request) => Promise<Response> {
   return createFetchHandler(
     () => runtime,
     async () => undefined,
+    "admin",
   );
 }
 

@@ -22,7 +22,6 @@ import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
 import { createCompactionFrontierStore } from "../src/paths/context-optimizer.ts";
 import {
   buildRuntime,
-  createFetchHandler,
   installShutdownHandlers,
   loggingConfigEqual,
   mapErrorClass,
@@ -32,6 +31,7 @@ import {
   shutdownGracefully,
 } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
+import { createDualHandler } from "./helpers/surface.ts";
 
 const KEY = "ccpp-wave2-key";
 
@@ -57,6 +57,7 @@ function rawConfig(overrides: Record<string, unknown> = {}): Record<string, unkn
   return {
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -87,10 +88,7 @@ function runtimeFor(
 }
 
 function handlerFor(runtime: Runtime) {
-  return createFetchHandler(
-    () => runtime,
-    async () => undefined,
-  );
+  return createDualHandler(() => runtime);
 }
 
 function post(path: string, body: unknown, key = KEY, extra: Record<string, string> = {}): Request {
@@ -402,7 +400,7 @@ describe("POST /api/config (handleConfigSave)", () => {
       received = raw;
       return { ephemeralInboundKey: "ephemeral-new-key" };
     };
-    const h = createFetchHandler(() => configRuntime(), reload);
+    const h = createDualHandler(() => configRuntime(), reload);
     const res = await h(post("/api/config", { server: { host: "127.0.0.1" } }, KEY, CSRF));
     expect(res.status).toBe(200);
     const json = (await res.json()) as {

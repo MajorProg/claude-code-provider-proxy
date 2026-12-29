@@ -19,13 +19,9 @@ import type { TurnRecord } from "../src/logging/log-types.ts";
 import { logger } from "../src/logging/logger.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import { Catalog, type DiscoveredModel } from "../src/model/catalog.ts";
-import {
-  createFetchHandler,
-  EXPORT_YIELD_INTERVAL,
-  errorResponse,
-  type Runtime,
-} from "../src/server.ts";
+import { EXPORT_YIELD_INTERVAL, errorResponse, type Runtime } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
+import { createDualHandler } from "./helpers/surface.ts";
 
 const KEY = "ccpp-dispatch-key";
 
@@ -33,6 +29,7 @@ function makeConfig(): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
     inboundAuth: { keys: [KEY] },
+    admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
     primaryRegion: "us",
     profilePreference: "global",
     refreshIntervalMinutes: 60,
@@ -80,10 +77,7 @@ function makeRuntime(config: ProxyConfig): Runtime {
 function handler() {
   const config = makeConfig();
   const runtime = makeRuntime(config);
-  return createFetchHandler(
-    () => runtime,
-    async () => undefined,
-  );
+  return createDualHandler(() => runtime);
 }
 
 function post(path: string, body: unknown, key = KEY): Request {
@@ -210,8 +204,13 @@ describe("POST /v1/messages end-to-end (Converse via fixture)", () => {
 });
 
 describe("GET /v1/models", () => {
-  test("lists the discovered model with its canonical id (no auth required)", async () => {
-    const res = await handler()(new Request("http://localhost/v1/models", { method: "GET" }));
+  test("lists the discovered model with its canonical id (inference-key gated)", async () => {
+    const res = await handler()(
+      new Request("http://localhost/v1/models", {
+        method: "GET",
+        headers: { authorization: `Bearer ${KEY}` },
+      }),
+    );
     expect(res.status).toBe(200);
     const json = (await res.json()) as { data?: Array<{ id: string }> };
     const ids = (json.data ?? []).map((m) => m.id);
@@ -252,6 +251,7 @@ describe("GET /v1/models + /api/config/status with virtual tiers & pools", () =>
     const config = validateConfig({
       server: { host: "127.0.0.1", port: 8787 },
       inboundAuth: { keys: [KEY] },
+      admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
       primaryRegion: "us",
       profilePreference: "global",
       refreshIntervalMinutes: 60,
@@ -292,14 +292,16 @@ describe("GET /v1/models + /api/config/status with virtual tiers & pools", () =>
 
   function tieredHandler() {
     const runtime = tieredRuntime();
-    return createFetchHandler(
-      () => runtime,
-      async () => undefined,
-    );
+    return createDualHandler(() => runtime);
   }
 
   test("/v1/models lists the virtual id with aliasOf naming the current resolution", async () => {
-    const res = await tieredHandler()(new Request("http://localhost/v1/models", { method: "GET" }));
+    const res = await tieredHandler()(
+      new Request("http://localhost/v1/models", {
+        method: "GET",
+        headers: { authorization: `Bearer ${KEY}` },
+      }),
+    );
     expect(res.status).toBe(200);
     const json = (await res.json()) as { data?: Array<{ id: string; aliasOf?: string | null }> };
     const entry = (json.data ?? []).find((m) => m.id === "virtual.anthropic.global.sonnet-like");
@@ -398,6 +400,7 @@ describe("log routes: traversal, malformed escapes, single-row reads, yields", (
     return validateConfig({
       server: { host: "127.0.0.1", port: 8787 },
       inboundAuth: { keys: [KEY] },
+      admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
       primaryRegion: "us",
       profilePreference: "global",
       refreshIntervalMinutes: 60,
@@ -437,10 +440,7 @@ describe("log routes: traversal, malformed escapes, single-row reads, yields", (
       catalogManager: { current: () => catalog, stop: () => {} },
       logStore: store,
     } as unknown as Runtime;
-    return createFetchHandler(
-      () => runtime,
-      async () => undefined,
-    );
+    return createDualHandler(() => runtime);
   }
 
   function turnRecord(sessionId: string, at: string): TurnRecord {
@@ -629,6 +629,7 @@ describe("GET /v1/models — blockedModels filtering (R2)", () => {
     const config = validateConfig({
       server: { host: "127.0.0.1", port: 8787 },
       inboundAuth: { keys: [KEY] },
+      admin: { port: 8788, keys: [{ label: "admin", key: KEY }] },
       primaryRegion: "us",
       profilePreference: "global",
       refreshIntervalMinutes: 60,
@@ -672,11 +673,13 @@ describe("GET /v1/models — blockedModels filtering (R2)", () => {
   }
 
   test("/v1/models omits blocked models and resolves a tier past a blocked candidate", async () => {
-    const handler = createFetchHandler(
-      () => blockedRuntime(["meta.*"]),
-      async () => undefined,
+    const handler = createDualHandler(() => blockedRuntime(["meta.*"]));
+    const res = await handler(
+      new Request("http://localhost/v1/models", {
+        method: "GET",
+        headers: { authorization: `Bearer ${KEY}` },
+      }),
     );
-    const res = await handler(new Request("http://localhost/v1/models", { method: "GET" }));
     expect(res.status).toBe(200);
     const json = (await res.json()) as {
       data?: Array<{ id: string; aliasOf?: string | null }>;
@@ -689,11 +692,15 @@ describe("GET /v1/models — blockedModels filtering (R2)", () => {
   });
 
   test("/v1/models omits a virtual tier whose own id is blocked", async () => {
-    const handler = createFetchHandler(
-      () => blockedRuntime(["meta.*", "virtual.anthropic.global.sonnet-like"]),
-      async () => undefined,
+    const handler = createDualHandler(() =>
+      blockedRuntime(["meta.*", "virtual.anthropic.global.sonnet-like"]),
     );
-    const res = await handler(new Request("http://localhost/v1/models", { method: "GET" }));
+    const res = await handler(
+      new Request("http://localhost/v1/models", {
+        method: "GET",
+        headers: { authorization: `Bearer ${KEY}` },
+      }),
+    );
     expect(res.status).toBe(200);
     const json = (await res.json()) as { data?: Array<{ id: string }> };
     const ids = (json.data ?? []).map((m) => m.id);

@@ -16,7 +16,7 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
   const body = `
   <div class="max-w-3xl">
     <h1 class="text-xl font-semibold mb-1">Configuration</h1>
-    <p class="text-sm text-slate-500 mb-4">Edits are saved to the config file and hot-reloaded (no restart). Writes are gated by the inbound key.</p>
+    <p class="text-sm text-slate-500 mb-4">Edits are saved to the config file and hot-reloaded (no restart). Writes are gated by the admin key.</p>
 
     <!-- Load failures (bad/stale key, server error) surface here instead of
          corrupting the form state. -->
@@ -28,7 +28,7 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
          on every restart AND every save — the operator must know. -->
     <div x-show="auth.inbound && auth.inbound.ephemeral" x-cloak
       class="mb-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
-      Inbound auth uses an <b>ephemeral key</b> (PROXY_INBOUND_KEY unset) — it changes on every restart <i>and every save</i>. Set PROXY_INBOUND_KEY in .env to persist one.
+      Inbound auth uses an <b>ephemeral key</b> (no persistent inbound key configured) — it changes on every restart <i>and every save</i>. Set PROXY_INBOUND_KEY_FILE in .env (or legacy PROXY_INBOUND_KEY) to persist one.
     </div>
 
     <!-- Provider / region status -->
@@ -244,13 +244,6 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
         this.auth=j; this.authError='';
       }catch(e){ console.error('config auth load failed',e); this.authError='auth load failed: '+e; }
     },
-    // Prefer a structured field from the save response; fall back to parsing
-    // the current server message until the server exposes it directly.
-    extractEphemeralKey(j){
-      if(j&&typeof j.ephemeralInboundKey==='string'&&j.ephemeralInboundKey) return j.ephemeralInboundKey;
-      const m=j&&typeof j.message==='string'?/new ephemeral inbound key:\\s*(\\S+)/.exec(j.message):null;
-      return m?m[1]:null;
-    },
     // Status-strip tones: ok=green, skipped/disabled=amber (actionable: set the
     // key), error=rose (discovery failed — detail shown on the card).
     tone(s){ return s==='ok' ? 'border-emerald-400/60 bg-emerald-50 dark:bg-emerald-900/20'
@@ -277,11 +270,9 @@ export function renderConfigPageHtml(chatEnabled: boolean): string {
         const res=await window.adminFetch('/api/config',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(this.cfg)});
         let j=null; try{ j=await res.json(); }catch(_){ j=null; }
         if(res.ok){
-          // Adopt a rotated ephemeral inbound key BEFORE any reload fetch:
-          // with PROXY_INBOUND_KEY unset every save rotates the key and the
-          // old one is rejected, so a reload with the stale key loops on 401.
-          const newKey=this.extractEphemeralKey(j);
-          if(newKey){ try{ sessionStorage.setItem('ccpp_admin_key',newKey); }catch(_){} }
+          // The admin key is independent of the inbound listener keys: a save
+          // may rotate an ephemeral INBOUND key (reported in the response for
+          // clients), but the admin credential in sessionStorage stays valid.
           await this.loadStatus(); await this.loadAuth(); await this.loadCfg();
           // Set the success message AFTER the reloads so a reload failure
           // (e.g. the operator cancelling a key prompt) cannot clobber it.

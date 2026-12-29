@@ -904,6 +904,7 @@ describe("serializeConfig secret refs + inbound key objects", () => {
       JSON.stringify({
         server: { host: "127.0.0.1", port: 8787 },
         inboundAuth: { keys: ["k"] },
+        admin: { port: 8788, keys: [{ label: "admin", key: "k" }] },
         primaryRegion: "us",
         profilePreference: "global",
         refreshIntervalMinutes: 60,
@@ -947,6 +948,7 @@ describe("serializeConfig secret refs + inbound key objects", () => {
       const handler = createFetchHandler(
         () => runtime,
         async () => undefined,
+        "admin",
       );
       const res = await handler(
         new Request("http://localhost/api/config", {
@@ -1171,6 +1173,7 @@ describe("preserveSecretRefsFrom — display→save secret ref preservation", ()
       JSON.stringify({
         server: { host: "127.0.0.1", port: 8787 },
         inboundAuth: { keys: [{ label: "swarm", keyFile: inboundPath }] },
+        admin: { port: 8788, keys: [{ label: "admin", key: "swarm-key" }] },
         primaryRegion: "us",
         profilePreference: "global",
         refreshIntervalMinutes: 60,
@@ -1219,6 +1222,7 @@ describe("preserveSecretRefsFrom — display→save secret ref preservation", ()
           latest = result.runtime;
           return result.outcome;
         },
+        "admin",
       );
       const auth = { authorization: "Bearer swarm-key" };
       const getRes = await handler(new Request("http://localhost/api/config", { headers: auth }));

@@ -121,13 +121,14 @@ export function renderShell(opts: ShellOptions): string {
     return String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   };
   // Admin key handling for the gated management API (config/logs/chat).
-  // The key is the proxy's inbound key (PROXY_INBOUND_KEY). It is held only in
-  // this tab's sessionStorage and sent as a Bearer header on each fetch — never
-  // embedded in served HTML. adminFetch prompts once, and re-prompts on 401.
+  // The key is the admin listener key (ADMIN_KEY_FILE), distinct from the
+  // inference key Claude Code uses. It is held only in this tab's
+  // sessionStorage and sent as a Bearer header on each fetch — never embedded
+  // in served HTML. adminFetch prompts once, and re-prompts on 401.
   window.getAdminKey=function(force){
     let k=sessionStorage.getItem('ccpp_admin_key');
     if(!k||force){
-      k=window.prompt('Enter proxy admin key (PROXY_INBOUND_KEY):','');
+      k=window.prompt('Enter admin key:','');
       if(k){sessionStorage.setItem('ccpp_admin_key',k);} else {throw new Error('admin key required');}
     }
     return k;
