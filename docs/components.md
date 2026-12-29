@@ -15,6 +15,7 @@ graph TB
     subgraph Core
         CONFIG["config.ts"]
         ERRORS["errors.ts"]
+        EFFORT["effort.ts"]
         ROUTER["router.ts"]
         FAILOVER["failover.ts"]
         AFFINITY["session-affinity.ts"]
@@ -77,9 +78,9 @@ graph TB
     ROUTER --> CAT
     ROUTER --> FAILOVER
     CAT --> CID
-    PP --> UP & RELAY & KAT
-    PC --> UP & IR & CE & RELAY & NORM
-    PM --> UP & IR & OSE & RELAY & NORM
+    PP --> UP & RELAY & KAT & EFFORT
+    PC --> UP & IR & CE & RELAY & NORM & EFFORT
+    PM --> UP & IR & OSE & RELAY & NORM & EFFORT
     NORM --> MCP
     SERVER --> OPT
     RELAY --> IR & ERRORS
@@ -166,13 +167,34 @@ context?)` is an exhaustiveness guard for discriminated-union switches — a
 compile error if a case is unhandled, a throw at runtime for an unexpected
 on-the-wire value.
 
+### `effort.ts`
+The reasoning-effort vocabulary and single preprocessor for external providers
+(`applyReasoningControls`; design §1.4, R4–R8). Exports the shared ladder
+`minimal|low|medium|high|xhigh|max`, the provider capability shape
+`ProviderReasoningConfig` (`wire`: `none` | `output_config` |
+`anthropic_reasoning_effort` | `openai_reasoning_effort`, complete canonical→
+wire `effortMap`, optional `defaultEffort`, `thinkingDisabled` policy),
+`resolveProviderReasoning` (explicit `reasoning` block wins; legacy
+`passthroughOutputConfig`/`mapThinkingDisabledToLow`/
+`defaultOutputConfigEffort`/`zaiWire` map onto it; absent = `wire: "none"`),
+and `applyReasoningControls`. The preprocessor runs ONCE at the top of each
+path handler (P/C/M) before translation: validates the ladder (400 on invalid
+values, unsupported explicit controls, or rejected `thinking: {type:
+"disabled"}`), applies precedence client `output_config.effort` >
+`ccpp_reasoning_effort` > thinking-disabled `to-low` rewrite > inbound-key
+`defaultEffort` > provider default, and rewrites the body per wire
+(`output_config.effort`, top-level `reasoning_effort`, or the
+`wireEffort`/`thinking` handoff for Path M's OpenAI `reasoning_effort`).
+Bedrock (`capability === undefined`) keeps native field behavior and rejects
+only `ccpp_reasoning_effort`; `count_tokens` rejects it too.
+
 ### `router.ts`
 Maps a parsed `CanonicalId` to a fully resolved `RouteTarget` (provider,
 backend, `translationPath`, origin, request/stream/count paths, resolved
 `invocationId`, external credential pool, context-window guard, capability
-flags). Uses the live catalog and config host/region derivation. Expands
-virtual tiers (`routeCandidates`/`virtualTierStatuses`) for the failover
-engine.
+flags incl. `reasoning` and `credentialScope`). Uses the live catalog and config
+host/region derivation. Expands virtual tiers
+(`routeCandidates`/`virtualTierStatuses`) for the failover engine.
 
 ### `failover.ts`
 Pre-stream failover engine (`executeWithFailover`, `buildAttempts`) plus the
@@ -244,13 +266,14 @@ across the three path handlers (P/C/M). Exports:
 `handlePassthroughMessages` / `handlePassthroughCountTokens`. Rewrites only the
 `model` field, forwards Anthropic protocol headers, relays JSON/SSE and upstream
 errors byte-for-byte (via `assertUpstreamOk` + `relayHeadersFrom` /
-`PASSTHROUGH_RELAY_HEADERS`). No IR. For external `anthropic` targets it applies
-capability flags: `ccpp_reasoning_effort` → `output_config.effort`, Meta
-`mapThinkingDisabledToLow`, `sanitizeUnsupportedServerTools`, default effort,
-and MCP-block normalization (`externalAnthropic` only); streaming passthrough
-uses `keepAliveTee` for event-boundary-safe ping injection. Message-path
-`postJson` sets `retryTransientStatus: false`/`retryRateLimit: false` (no body
-replay; failover engine owns advancement).
+`PASSTHROUGH_RELAY_HEADERS`). No IR. Effort controls are preprocessed ONCE by
+`applyReasoningControls` (`effort.ts`) from the route's resolved `reasoning`
+capability (no per-path capability flags); the path then applies only
+`externalAnthropic` MCP-block normalization and `sanitizeUnsupportedServerTools`
+(streaming passthrough uses `keepAliveTee` for event-boundary-safe ping
+injection). Message-path `postJson` sets
+`retryTransientStatus: false`/`retryRateLimit: false` (no body replay; failover
+engine owns advancement).
 
 ### `paths/normalize.ts`, `paths/mcp-blocks.ts`, `paths/context-optimizer.ts`
 - `normalize.ts` — IR-path request normalizer (Paths C/M): system-message
@@ -279,10 +302,12 @@ and the shared `irToAnthropicResponse` (imported from `relay.ts`, with the
 OpenAI-inclusive input-token form normalized to Anthropic semantics). Ignores
 Mantle's `obfuscation` padding field. Providers with a `zaiWire` config block
 (z.ai over the OpenAI wire) additionally get: assistant thinking replay as
-`reasoning_content` + Preserved Thinking activation, `ccpp_reasoning_effort` →
-z.ai `reasoning_effort`, sanitized `request_id` forwarding (echoed as
-`x-ccpp-upstream-request-id`), a required `max_tokens`, and typed
-classification of z.ai error finish_reasons (stream + JSON).
+`reasoning_content` + Preserved Thinking activation, the `wireEffort` from
+`applyReasoningControls` mapped to z.ai `reasoning_effort` (model-gated;
+deduped warn when an explicit client effort is dropped), sanitized
+`request_id` forwarding (echoed as `x-ccpp-upstream-request-id`), a required
+`max_tokens`, and typed classification of z.ai error finish_reasons (stream +
+JSON).
 
 ---
 

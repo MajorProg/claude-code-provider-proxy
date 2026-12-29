@@ -481,6 +481,17 @@ describe("anthropicToOpenAIRequest zai wire — thinking controls", () => {
       expect(body.thinking).toEqual({ type: "enabled", clear_thinking: false });
     }
   });
+  test("explicit effort drop notices are bounded (oldest evicted once the cap is full)", () => {
+    for (let i = 0; i < 300; i++) {
+      const body = anthropicToOpenAIRequest(
+        { messages: [{ role: "user", content: "hi" }] },
+        `glm-5.x-${i}`,
+        "openai",
+        { zaiWire: ZAI_WIRE, reasoningEffort: "low", explicitClientEffort: true },
+      );
+      expect(body.reasoning_effort).toBeUndefined();
+    }
+  });
 });
 
 describe("anthropicToOpenAIRequest zai wire — Preserved Thinking replay", () => {

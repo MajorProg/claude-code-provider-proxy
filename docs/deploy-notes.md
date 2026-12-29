@@ -139,13 +139,27 @@ and the Owner's explicit go while the Owner is present.
     minimal/xhigh/max + thinking disabled/enabled through the proxy).
   - Docs: AGENTS.md reasoning-effort/clone/DeepSeek facts updated (no doc
     generator; full docs sync remains Tasks 6.1/6.4).
-- **Behavior notes:** legacy provider default now applies when a client sends
-  `thinking:{type:"disabled"}` without a to-low policy (Meta configs with
-  to-low unchanged); `provider default + disabled thinking` note recorded;
-  config Web UI does not yet edit clone-only provider shapes (JSONC works).
+- **Behavior notes:** `wire: "none"` now rejects explicit client effort
+  controls (`output_config.effort`, `ccpp_reasoning_effort`) with a 400 naming
+  the provider — pre-M3 these were silently stripped; legacy provider default
+  now applies when a client sends `thinking:{type:"disabled"}` without a
+  to-low policy (Meta configs with to-low unchanged); `provider default +
+  disabled thinking` note recorded; config Web UI does not yet edit clone-only
+  provider shapes (JSONC works). DeepSeek `thinking` was live-probed only for
+  `enabled`/`disabled`; `budget_tokens`/adaptive behavior is to be verified at
+  the M6 rollout.
 - **Prerequisites:** _TBD at deploy time (none beyond existing config; new
   `ds-*` provider clones/tiers live in the M6 declaration)._
-- **Rollback:** _TBD at deploy time (revert branch; configs without
-  `reasoning`/`cloneOf` keep working via wire `none`)._
-- **Verification:** _TBD at deploy time (green DoD on deployed head; DeepSeek
-  effort per level via `ds-*` tiers and metadata `effective_effort`)._
+- **Rollback:** _TBD at deploy time (revert branch: configs without
+  `reasoning`/`cloneOf` still load and route via `wire: "none"`, but explicit
+  effort controls on those providers return to the pre-M3 silent-strip
+  behavior instead of a 400, and the DeepSeek anthropic wire returns to its
+  pre-M3 pass-through)._
+- **Verification:** Final-fix head DoD ran green on the exact tree of the M3
+  final-fix commit: `bun run format` (186 files), `bun run typecheck` (clean),
+  `bun run lint` (58 files clean), `bun run test:coverage` — 2014 pass, 51
+  skip, 0 fail across 2065 tests in 105 files; coverage gate OK (56 src files,
+  all 100% lines/functions). Exact 40-char head SHA: see the M3 final-fix
+  commit on `feat/m3-reasoning` (and `task-3-final-fix-report.md`; the commit's
+  own SHA cannot be embedded in a file it hashes). _Deploy-time TBD: DeepSeek
+  effort per level via `ds-*` tiers and metadata `effective_effort`._

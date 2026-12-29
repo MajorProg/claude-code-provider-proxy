@@ -176,6 +176,9 @@ classDiagram
         +boolean countTokens
         +string modelsUrl
         +string? accountScoped? / passthroughOutputConfig? / mapThinkingDisabledToLow?
+        +ProviderReasoningConfig? reasoning?
+        +string? cloneOf?
+        +string? name?
         +ContextWindowRule[]? contextWindows?
         +ZaiWireConfig? zaiWire?
     }

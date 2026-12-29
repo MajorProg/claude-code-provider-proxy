@@ -5,7 +5,7 @@
  * dispatch chain for the per-key default) with only `globalThis.fetch` mocked.
  * Captured fixtures are replayed for upstream responses.
  */
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import type { ZaiWireConfig } from "../src/config.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import type { ReasoningEffort } from "../src/effort.ts";
@@ -803,6 +803,61 @@ describe("Path M — openai_reasoning_effort wire", () => {
       } finally {
         mock.restore();
       }
+    }
+  });
+
+  test("zaiWire: explicit client effort dropped by model gate warns once; defaults and matching models stay silent", async () => {
+    const dropTarget = targetFor(CONFIG, "zai.openai.global.glm-5-drop-explicit");
+    const defaultTarget = targetFor(CONFIG, "zai.openai.global.glm-5-drop-default");
+    const matchTarget = targetFor(CONFIG, "zai.openai.global.glm-5.3-flash");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const mock = fixtureMock("openai-text.json");
+    try {
+      // Explicit ccpp_reasoning_effort on a model outside reasoningEffortModels:
+      // dropped and warned once (deduped across repeats and the equivalent
+      // output_config.effort control).
+      for (const extra of [
+        { ccpp_reasoning_effort: "low" },
+        { ccpp_reasoning_effort: "low" },
+        { output_config: { effort: "low" } },
+      ]) {
+        const res = await handleMantleMessages(dropTarget, "test-zai-key", openaiRequest(extra));
+        expect(res.status).toBe(200);
+        const sent = sentBody(mock);
+        expect("reasoning_effort" in sent).toBe(false);
+      }
+      const dropped = warn.mock.calls
+        .map((c) => String(c[0]))
+        .filter((line) => line.includes("zai_reasoning_effort_dropped"));
+      expect(dropped).toHaveLength(1);
+      expect(dropped[0]).toContain("model=glm-5-drop-explicit");
+      expect(dropped[0]).toContain("reasoning_effort=low");
+
+      // A key default dropped by the same gate stays silent.
+      const defaultRes = await handleMantleMessages(
+        defaultTarget,
+        "test-zai-key",
+        openaiRequest(),
+        undefined,
+        { callerKey: { defaultEffort: "low" } },
+      );
+      expect(defaultRes.status).toBe(200);
+      expect("reasoning_effort" in sentBody(mock, 3)).toBe(false);
+
+      // A matching model emits the effort and logs nothing.
+      const matchRes = await handleMantleMessages(
+        matchTarget,
+        "test-zai-key",
+        openaiRequest({ ccpp_reasoning_effort: "high" }),
+      );
+      expect(matchRes.status).toBe(200);
+      expect(sentBody(mock, 4).reasoning_effort).toBe("high");
+      expect(
+        warn.mock.calls.filter((c) => String(c[0]).includes("zai_reasoning_effort_dropped")),
+      ).toHaveLength(1);
+    } finally {
+      mock.restore();
+      warn.mockRestore();
     }
   });
 

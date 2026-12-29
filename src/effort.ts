@@ -286,6 +286,12 @@ export interface ApplyReasoningControlsResult {
   /** The effort actually emitted after precedence + canonical→wire mapping. */
   readonly effectiveEffort?: ReasoningEffort;
   /**
+   * True when the client supplied an explicit effort control
+   * (`output_config.effort` or `ccpp_reasoning_effort`) — never set for
+   * key/provider defaults or the thinking-disabled `to-low` rewrite.
+   */
+  readonly explicitClientEffort?: true;
+  /**
    * Mapped OpenAI-wire effort for `openai_reasoning_effort` (mantle applies it
    * to its own OpenAI body as `reasoning_effort`).
    */
@@ -431,12 +437,19 @@ export function applyReasoningControls(
     capability.defaultEffort;
   const mapped = chosen !== undefined ? capability.effortMap[chosen] : undefined;
 
+  const explicit =
+    explicitClientEffort !== undefined ? { explicitClientEffort: true as const } : {};
+
   if (wire === "output_config") {
     if (mapped !== undefined) {
       const base = isPlainObject(next[OUTPUT_CONFIG_FIELD]) ? next[OUTPUT_CONFIG_FIELD] : {};
       next = { ...next, [OUTPUT_CONFIG_FIELD]: { ...base, effort: mapped } };
     }
-    return { body: next, ...(mapped !== undefined ? { effectiveEffort: mapped } : {}) };
+    return {
+      body: next,
+      ...(mapped !== undefined ? { effectiveEffort: mapped } : {}),
+      ...explicit,
+    };
   }
 
   if (wire === "anthropic_reasoning_effort") {
@@ -445,7 +458,11 @@ export function applyReasoningControls(
     if (mapped !== undefined) {
       next = { ...next, [REASONING_EFFORT_FIELD]: mapped };
     }
-    return { body: next, ...(mapped !== undefined ? { effectiveEffort: mapped } : {}) };
+    return {
+      body: next,
+      ...(mapped !== undefined ? { effectiveEffort: mapped } : {}),
+      ...explicit,
+    };
   }
 
   // wire === "openai_reasoning_effort": expose wireEffort + thinking for mantle.
@@ -454,5 +471,6 @@ export function applyReasoningControls(
     body: next,
     ...(mapped !== undefined ? { effectiveEffort: mapped, wireEffort: mapped } : {}),
     ...(thinkingForMantle !== undefined ? { thinking: thinkingForMantle } : {}),
+    ...explicit,
   };
 }

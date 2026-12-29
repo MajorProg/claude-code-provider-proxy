@@ -213,13 +213,17 @@ Returns a region-agnostic long-term key, or a per-region minted dev token.
 ### `RouteTarget` (`router.ts`)
 The resolved outbound target for a single request: `provider`, `backend`,
 `translationPath`, `awsRegion`, `origin`, `path`, `streamPath`,
-`countTokensPath`, `invocationId`, `isAnthropic`, plus optional capability /
-routing fields: `strictTools` (OpenAI strict function calling), Path P
-passthrough flags (`passthroughOutputConfig`, `mapThinkingDisabledToLow`,
-`sanitizeUnsupportedServerTools`, `defaultOutputConfigEffort`),
-`externalAnthropic`, `zaiWire`, `credentials` (external credential pool in
-failover order), and `contextWindowTokens` (smallest matching
-`contextWindows` guard).
+`countTokensPath`, `invocationId`, `isAnthropic`, `credentialScope`
+(`cloneOf ?? provider` for external targets — a clone shares its base pool's
+cooldown/quota/serving state — and `"bedrock"` for Bedrock), plus optional
+capability / routing fields: `strictTools` (OpenAI strict function calling),
+`sanitizeUnsupportedServerTools` (Path P server-tool sanitization),
+`externalAnthropic`, `zaiWire`, `reasoning` (the resolved
+`ProviderReasoningConfig` — `wire`, mapped `effortMap`, `defaultEffort`,
+`thinkingDisabled` — set for external targets only; absent for Bedrock, which
+keeps native effort-field behavior), `credentials` (external credential pool in
+failover order), and `contextWindowTokens` (smallest matching `contextWindows`
+guard).
 
 ---
 

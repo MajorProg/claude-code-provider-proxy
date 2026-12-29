@@ -232,6 +232,20 @@ function noteForcedThinkingDrop(model: string): void {
   logger.warn("zai_forced_thinking_disable_dropped", { model });
 }
 
+/** Explicit client effort dropped by the model gate: warn ONCE per model+effort. */
+const reasoningEffortDropLogged = new Set<string>();
+
+function noteReasoningEffortDrop(model: string, effort: ReasoningEffort): void {
+  const key = `${model}\u0000${effort}`;
+  if (reasoningEffortDropLogged.has(key)) return;
+  if (reasoningEffortDropLogged.size >= FORCED_THINKING_DROP_LOG_MAX) {
+    const oldest = reasoningEffortDropLogged.keys().next().value;
+    if (oldest !== undefined) reasoningEffortDropLogged.delete(oldest);
+  }
+  reasoningEffortDropLogged.add(key);
+  logger.warn("zai_reasoning_effort_dropped", { model, reasoning_effort: effort });
+}
+
 /* ------------------------------------------------------------------ *
  * z.ai stream-error finish_reasons
  * ------------------------------------------------------------------ */
@@ -338,6 +352,12 @@ export interface ZaiWireOptions {
    * (`openai_reasoning_effort` capability); emitted as `reasoning_effort`.
    */
   reasoningEffort?: ReasoningEffort;
+  /**
+   * True when the client itself supplied the effort control (not a key or
+   * provider default); an explicit effort dropped by the zaiWire model gate
+   * earns a deduped warn line naming model + effort, defaults stay silent.
+   */
+  explicitClientEffort?: boolean;
 }
 
 /** Per-message translation options (threaded from {@link ZaiWireOptions}). */
@@ -616,6 +636,8 @@ export function anthropicToOpenAIRequest(
       if (zaiSupportsReasoningEffort(model, cfg)) {
         body.reasoning_effort = effort;
         logger.debug("zai_reasoning_effort_mapped", { reasoning_effort: effort, model });
+      } else if (zaiOpts.explicitClientEffort === true) {
+        noteReasoningEffortDrop(model, effort);
       } else {
         logger.debug("zai_reasoning_effort_unsupported_model", { reasoning_effort: effort, model });
       }
@@ -761,6 +783,7 @@ export async function handleMantleMessages(
       ? {
           ...(zaiWire !== undefined ? { zaiWire, requestId: callerRequestId } : {}),
           ...(controls.wireEffort !== undefined ? { reasoningEffort: controls.wireEffort } : {}),
+          ...(controls.explicitClientEffort === true ? { explicitClientEffort: true } : {}),
         }
       : undefined,
   );

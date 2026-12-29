@@ -532,6 +532,7 @@ describe("applyReasoningControls — output_config wire (Meta legacy)", () => {
     );
     expect(provRes.body.output_config).toEqual({ effort: "xhigh" });
     expect(provRes.effectiveEffort).toBe("xhigh");
+    expect(provRes.explicitClientEffort).toBeUndefined();
   });
 
   test("no effort anywhere keeps output_config untouched and effectiveEffort undefined", () => {
@@ -598,6 +599,7 @@ describe("applyReasoningControls — openai_reasoning_effort wire (zaiWire / man
     });
     expect(res.wireEffort).toBe("max");
     expect(res.effectiveEffort).toBe("max");
+    expect(res.explicitClientEffort).toBe(true);
     expect("ccpp_reasoning_effort" in res.body).toBe(false);
     expect(res.body.reasoning_effort).toBeUndefined();
   });
@@ -617,6 +619,7 @@ describe("applyReasoningControls — openai_reasoning_effort wire (zaiWire / man
     expect(plain.thinking).toBeUndefined();
     expect(plain.wireEffort).toBeUndefined();
     expect(plain.effectiveEffort).toBeUndefined();
+    expect(plain.explicitClientEffort).toBeUndefined();
   });
 
   test("precedence output_config.effort > ccpp > key > provider default", () => {
