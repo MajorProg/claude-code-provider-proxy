@@ -110,25 +110,24 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "947,993,1077,1580-1582,2446,2450-2452,2454,2456-2462,2464-2470,2473-2486," +
-      "2489,2498-2512,2514-2515,2518,2523-2527,2529-2532,2535-2536,2540,2542-2544," +
-      "2550,2552-2555",
+      "1120,1166,1250,1753-1755,2634,2638-2640,2642,2644-2650,2652-2658,2661-2674," +
+      "2677,2686-2701,2703-2704,2707-2714,2719-2724,2726-2735,2742,2744-2747",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 947 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1120 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 993 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1166 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1077 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1250 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1580-1582 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2446-2555 are main(), the nested " +
+      "1753-1755 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2634-2747 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
-      "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 permitted " +
-      "uncovered functions are precisely those child-only functions inside this range; every other " +
-      "line of server.ts is exercised in-process and gated by the self-check that fails on " +
-      "allowlisted lines that become covered.",
+      "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +
+      "line coverage. The permitted uncovered functions are precisely those child-only functions " +
+      "inside this range; every other line of server.ts is exercised in-process and gated by the " +
+      "self-check that fails on allowlisted lines that become covered.",
   },
   {
     file: "src/logging/upstream-errors.ts",

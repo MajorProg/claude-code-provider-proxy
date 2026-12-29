@@ -17,6 +17,7 @@ import { readFileSync } from "node:fs";
 
 const exampleConfig = readFileSync("config.example.jsonc", "utf8");
 const compose = readFileSync("docker-compose.yml", "utf8");
+const dockerfile = readFileSync("Dockerfile", "utf8");
 
 function exampleEnvRefs(): Set<string> {
   const refs = [...exampleConfig.matchAll(/\$\{([A-Z_][A-Z0-9_]*)(?:::-?)?/g)].flatMap((m) =>
@@ -54,5 +55,25 @@ describe("docker-compose environment covers config.example.jsonc env refs", () =
     ]) {
       expect(mapped.has(name)).toBe(true);
     }
+  });
+});
+
+describe("HTTPS-capable /api/hello healthchecks (Task 2.4)", () => {
+  function assertHttpsProbe(text: string): void {
+    expect(text).toContain("https://127.0.0.1:8787/api/hello");
+    expect(text).toContain("method: 'HEAD'");
+    expect(text).toContain("rejectUnauthorized: false");
+    // Still 2xx-only.
+    expect(text).toContain("process.exit(ok ? 0 : 1)");
+  }
+
+  test("Dockerfile HEALTHCHECK probes HTTPS with an HTTP fallback on loopback", () => {
+    assertHttpsProbe(dockerfile);
+    expect(dockerfile).toContain("http://127.0.0.1:8787/api/hello");
+  });
+
+  test("docker-compose healthcheck probes HTTPS with an HTTP fallback on loopback", () => {
+    assertHttpsProbe(compose);
+    expect(compose).toContain("http://127.0.0.1:8787/api/hello");
   });
 });

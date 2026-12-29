@@ -110,6 +110,7 @@ import {
 import { publicTierStatuses, type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
 import { resolveSecret } from "./secrets.ts";
 import { SessionAffinityStore, selectOptimizerArm } from "./session-affinity.ts";
+import { loadTlsMaterial, type TlsMaterial } from "./tls.ts";
 import { commitSha, VERSION } from "./version.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
@@ -126,21 +127,18 @@ function ephemeralInboundKeyValue(config: ProxyConfig): string {
   return resolveSecret(entry?.secret ?? "");
 }
 
-/** Parse the bind port from env with a NaN/range guard (fail fast, not a silent NaN). */
-function resolvePort(): number {
-  const raw = Bun.env.PORT;
-  if (raw === undefined || raw === "") return 8787;
+/** Parse a port env override with a NaN/range guard (fail fast, not a silent NaN). */
+function parsePortOverride(raw: string | undefined, fallback: number, name: string): number {
+  if (raw === undefined || raw === "") return fallback;
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0 || n >= 65536) {
-    throw new Error(`Invalid PORT env value "${raw}": must be an integer in (0, 65536)`);
+    throw new Error(`Invalid ${name} env value "${raw}": must be an integer in (0, 65536)`);
   }
   return n;
 }
-const PORT = resolvePort();
-// Effective bind host: explicit HOST env (set to the LAN ${BIND_IP} by the CLI
-// in local mode, or by compose in Docker) wins; otherwise fall back to the
-// config's server.host (see main()); final fallback is loopback.
-const HOST_ENV = Bun.env.HOST;
+// Import-time guard: an invalid PORT in the process environment fails the
+// module import loudly (pre-existing behavior, covered by a test).
+parsePortOverride(Bun.env.PORT, 8787, "PORT");
 
 /** Result of {@link resolveBindHost}: the interface to bind plus a downgrade flag. */
 export interface BindHostResolution {
@@ -174,6 +172,181 @@ export function resolveBindHost(
     return { host: configHost, downgradedAllInterfaces: false };
   }
   return { host: "127.0.0.1", downgradedAllInterfaces: configHost === "0.0.0.0" };
+}
+
+/** True for loopback bind hosts (where an admin listener may speak plain HTTP). */
+function isLoopbackHost(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost";
+}
+
+/** Request handler accepted by a listener (sync or async). */
+export type ListenerHandler = (req: Request) => Response | Promise<Response>;
+
+/** Options passed to the injectable `serve` seam (mirrors the Bun.serve subset we use). */
+export interface ServeOptions {
+  readonly hostname: string;
+  readonly port: number;
+  readonly fetch: ListenerHandler;
+  readonly idleTimeout: number;
+  readonly tls?: TlsMaterial;
+}
+
+/** Minimal listening-server surface `startListeners` returns and shutdown stops. */
+export interface ListenerServer {
+  readonly hostname: string | undefined;
+  readonly port: number | undefined;
+  stop(closeActiveConnections?: boolean): void | Promise<void>;
+}
+
+/** Injectable serve function (defaults to `Bun.serve`). */
+export type ServeFn = (options: ServeOptions) => ListenerServer;
+
+/** Options for {@link startListeners}. */
+export interface StartListenersOptions {
+  readonly config: ProxyConfig;
+  readonly inferenceHandler: ListenerHandler;
+  readonly adminHandler: ListenerHandler;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly serve?: ServeFn | typeof Bun.serve;
+}
+
+/** Both listener servers returned by {@link startListeners}. */
+export interface StartedListeners {
+  readonly inference: ListenerServer;
+  readonly admin?: ListenerServer;
+}
+
+/** Default serve implementation: a real Bun HTTP/HTTPS server. */
+function bunServe(options: ServeOptions): ListenerServer {
+  return Bun.serve({
+    hostname: options.hostname,
+    port: options.port,
+    fetch: options.fetch,
+    idleTimeout: options.idleTimeout,
+    ...(options.tls !== undefined ? { tls: options.tls } : {}),
+  });
+}
+
+/**
+ * Start the inference listener (always) and the admin listener (only when
+ * `config.admin` is set) — design §1.5.
+ *
+ * - Inference binds `resolveBindHost(config.server.host, HOST)` on
+ *   `PORT` (env override) else `config.server.port`, with TLS material from
+ *   `config.server.tls`. Without TLS it stays HTTP with a warning.
+ * - Admin binds `resolveBindHost(config.admin.host ?? config.server.host,
+ *   ADMIN_HOST)` on `ADMIN_PORT` (env override) else `config.admin.port`, with
+ *   TLS from `admin.tls ?? server.tls`. When no TLS is configured the admin
+ *   listener is allowed only on loopback (warning); a non-loopback bind is
+ *   downgraded to `127.0.0.1` with a warning.
+ *
+ * `serve` is injectable so tests can assert the binding/TLS options without
+ * opening sockets; `main()` uses the real `Bun.serve`.
+ */
+export function startListeners(opts: StartListenersOptions): StartedListeners {
+  const { config, inferenceHandler, adminHandler } = opts;
+  const env = opts.env ?? Bun.env;
+  const serveFn = (opts.serve ?? bunServe) as ServeFn;
+
+  // Resolve BOTH listeners (ports, hosts, TLS files, warnings) before binding
+  // either one, so an invalid admin env/TLS config never leaves a half-started
+  // inference listener behind.
+  const inferenceBind = resolveBindHost(config.server.host, env.HOST);
+  const inferencePort = parsePortOverride(env.PORT, config.server.port, "PORT");
+  const serverTlsCfg = config.server.tls;
+  const inferenceTls = serverTlsCfg === undefined ? undefined : loadTlsMaterial(serverTlsCfg);
+
+  let adminPlan: { hostname: string; port: number; tls: TlsMaterial | undefined } | undefined;
+  const adminCfg = config.admin;
+  if (adminCfg !== undefined) {
+    const adminBind = resolveBindHost(adminCfg.host ?? config.server.host, env.ADMIN_HOST);
+    if (adminBind.downgradedAllInterfaces) {
+      logger.warn(
+        "config.admin.host resolves to 0.0.0.0 but ADMIN_HOST is not set — binding admin loopback only; set ADMIN_HOST=0.0.0.0 to explicitly expose all interfaces",
+      );
+    }
+    let adminHost = adminBind.host;
+    const adminTlsCfg = adminCfg.tls ?? serverTlsCfg;
+    if (adminTlsCfg === undefined) {
+      if (isLoopbackHost(adminHost)) {
+        logger.warn("admin listener without TLS on loopback", { host: adminHost });
+      } else {
+        logger.warn(
+          `admin listener without TLS on non-loopback host ${adminHost} — downgrading bind to 127.0.0.1`,
+        );
+        adminHost = "127.0.0.1";
+      }
+    }
+    const adminPort = parsePortOverride(env.ADMIN_PORT, adminCfg.port, "ADMIN_PORT");
+    const adminTls = adminTlsCfg === undefined ? undefined : loadTlsMaterial(adminTlsCfg);
+    adminPlan = { hostname: adminHost, port: adminPort, tls: adminTls };
+  }
+
+  if (inferenceBind.downgradedAllInterfaces) {
+    logger.warn(
+      "config.server.host is 0.0.0.0 but HOST is not set — binding loopback only; set HOST=0.0.0.0 to explicitly expose all interfaces",
+    );
+  }
+  if (serverTlsCfg === undefined) {
+    logger.warn("inference listener without TLS; HTTP is for local development only");
+  }
+
+  const inference = serveFn({
+    hostname: inferenceBind.host,
+    port: inferencePort,
+    fetch: inferenceHandler,
+    idleTimeout: 0,
+    ...(inferenceTls !== undefined ? { tls: inferenceTls } : {}),
+  });
+
+  let admin: ListenerServer | undefined;
+  if (adminPlan !== undefined) {
+    admin = serveFn({
+      hostname: adminPlan.hostname,
+      port: adminPlan.port,
+      fetch: adminHandler,
+      idleTimeout: 0,
+      ...(adminPlan.tls !== undefined ? { tls: adminPlan.tls } : {}),
+    });
+  }
+  return { inference, ...(admin !== undefined ? { admin } : {}) };
+}
+
+/**
+ * Canonical key of the listener topology (server host/port/TLS paths + admin
+ * host/port/TLS paths) used by `performConfigReload` to warn when a reload
+ * changed fields that only take effect on restart. Env HOST/PORT/ADMIN_HOST/
+ * ADMIN_PORT overrides take the same precedence as {@link startListeners}.
+ */
+export function listenerTopologyKey(
+  config: ProxyConfig,
+  env: Readonly<Record<string, string | undefined>> = {},
+): string {
+  const serverTls = config.server.tls;
+  const admin = config.admin;
+  const inferenceHost = resolveBindHost(config.server.host, env.HOST).host;
+  const inferencePort =
+    env.PORT !== undefined && env.PORT !== "" ? env.PORT : String(config.server.port);
+  const adminHost =
+    admin === undefined
+      ? null
+      : resolveBindHost(admin.host ?? config.server.host, env.ADMIN_HOST).host;
+  const adminPort =
+    admin === undefined
+      ? null
+      : env.ADMIN_PORT !== undefined && env.ADMIN_PORT !== ""
+        ? env.ADMIN_PORT
+        : String(admin.port);
+  const adminTls = admin === undefined ? null : (admin.tls ?? serverTls);
+  return JSON.stringify([
+    inferenceHost,
+    inferencePort,
+    serverTls?.certFile ?? null,
+    serverTls?.keyFile ?? null,
+    admin === undefined
+      ? null
+      : [adminHost, adminPort, adminTls?.certFile ?? null, adminTls?.keyFile ?? null],
+  ]);
 }
 
 /** Max chars of an upstream error body to include in a single log line. */
@@ -2338,9 +2511,15 @@ export async function performConfigReload(input: {
   readonly current: Runtime;
   readonly rawConfig: unknown;
   readonly save: (next: ProxyConfig) => Promise<void>;
+  readonly env?: Readonly<Record<string, string | undefined>>;
 }): Promise<ConfigReloadResult> {
-  const { current, rawConfig, save } = input;
+  const { current, rawConfig, save, env = {} } = input;
   const next = preserveSecretRefsFrom(current.config, validateConfig(rawConfig));
+  // Listener topology (server/admin host, port, TLS paths) is read at startup
+  // only; a reload that changes it saves the config but leaves the running
+  // listeners untouched, so warn the operator that a restart is required.
+  const topologyChanged =
+    listenerTopologyKey(current.config, env) !== listenerTopologyKey(next, env);
   const loggingUnchanged = loggingConfigEqual(current.config.logging, next.logging);
   let newRuntime: Runtime;
   if (loggingUnchanged) {
@@ -2365,6 +2544,9 @@ export async function performConfigReload(input: {
     throw err;
   }
   current.catalogManager.stop();
+  if (topologyChanged) {
+    logger.warn("restart required for listener changes");
+  }
   // When the store was REUSED it is now owned by the new runtime (never stop);
   // when REPLACED it was already closed above.
   return {
@@ -2386,11 +2568,14 @@ export interface StoppableServer {
  * the bound elapses the process may exit even if close() has not resolved.
  */
 export async function shutdownGracefully(
-  server: StoppableServer,
+  servers: StoppableServer | readonly StoppableServer[],
   logStore: LogStore,
   timeoutMs = 5000,
 ): Promise<void> {
-  await server.stop(true);
+  const list: readonly StoppableServer[] = Array.isArray(servers)
+    ? (servers as readonly StoppableServer[])
+    : [servers as StoppableServer];
+  await Promise.all(list.map((server) => server.stop(true)));
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<void>((resolve) => {
     timer = setTimeout(resolve, timeoutMs);
@@ -2411,6 +2596,8 @@ export interface SignalEmitter {
 /** Options for {@link installShutdownHandlers} (all injectable for tests). */
 export interface ShutdownOptions {
   readonly server: StoppableServer;
+  /** Optional second listener (the admin listener) stopped in the same shutdown. */
+  readonly adminServer?: StoppableServer;
   readonly logStore: LogStore;
   /** Final exit, called after the bounded shutdown completes (injected in tests). */
   readonly exit: (code: number) => never;
@@ -2431,7 +2618,8 @@ export function installShutdownHandlers(
   const handler = (): void => {
     if (fired) return;
     fired = true;
-    void shutdownGracefully(opts.server, opts.logStore, opts.timeoutMs).then(() => opts.exit(0));
+    const servers = opts.adminServer !== undefined ? [opts.server, opts.adminServer] : opts.server;
+    void shutdownGracefully(servers, opts.logStore, opts.timeoutMs).then(() => opts.exit(0));
   };
   processLike.on("SIGINT", handler);
   processLike.on("SIGTERM", handler);
@@ -2501,6 +2689,7 @@ async function main(): Promise<void> {
         current: runtime,
         rawConfig,
         save: saveConfig.bind(null, CONFIG_PATH),
+        env: Bun.env,
       });
       runtime = result.runtime; // atomic single-reference swap
       console.log(
@@ -2515,33 +2704,36 @@ async function main(): Promise<void> {
     });
   }
 
-  const handler = createFetchHandler(() => runtime, reloadRuntime, "inference");
-  // Bind host: explicit HOST env (LAN ${BIND_IP} in local mode / compose in
-  // Docker) wins; a concrete config host is used as-is; a config of 0.0.0.0
-  // WITHOUT the explicit env override is downgraded to loopback with a warning
-  // (never a silent all-interfaces exposure).
-  const bind = resolveBindHost(runtime.config.server.host, HOST_ENV);
-  if (bind.downgradedAllInterfaces) {
-    logger.warn(
-      "config.server.host is 0.0.0.0 but HOST is not set — binding loopback only; set HOST=0.0.0.0 to explicitly expose all interfaces",
-    );
-  }
-  const server = Bun.serve({
-    hostname: bind.host,
-    port: PORT,
-    fetch: handler,
-    // Set idle timeout to 0 (disabled) to prevent ECONNRESET errors
-    // from long-lived agent connections being closed by Bun's default 10s timeout
-    idleTimeout: 0,
+  const inferenceHandler = createFetchHandler(() => runtime, reloadRuntime, "inference");
+  const adminHandler = createFetchHandler(() => runtime, reloadRuntime, "admin");
+  const { inference: server, admin: adminServer } = startListeners({
+    config: initialConfig,
+    inferenceHandler,
+    adminHandler,
+    env: Bun.env,
   });
 
-  // Graceful shutdown: stop accepting + flush/close the log store (bounded)
-  // before exiting, so queued turn metadata and body files are not dropped.
-  installShutdownHandlers({ server, logStore: runtime.logStore, exit: process.exit });
+  // Graceful shutdown: stop accepting on BOTH listeners + flush/close the log
+  // store (bounded) before exiting, so queued turn metadata and body files are
+  // not dropped.
+  installShutdownHandlers({
+    server,
+    ...(adminServer !== undefined ? { adminServer } : {}),
+    logStore: runtime.logStore,
+    exit: process.exit,
+  });
 
+  const inferenceScheme = initialConfig.server.tls !== undefined ? "https" : "http";
   console.log(
-    `claude-code-provider-proxy listening on http://${server.hostname}:${server.port} (registry at /)`,
+    `claude-code-provider-proxy listening on ${inferenceScheme}://${server.hostname}:${server.port} (registry at /)`,
   );
+  if (adminServer !== undefined) {
+    const adminTls = initialConfig.admin?.tls ?? initialConfig.server.tls;
+    const adminScheme = adminTls !== undefined ? "https" : "http";
+    console.log(
+      `Admin listener listening on ${adminScheme}://${adminServer.hostname}:${adminServer.port}`,
+    );
+  }
 }
 
 // Only auto-start when run directly (e.g. `bun src/server.ts`), not when the
