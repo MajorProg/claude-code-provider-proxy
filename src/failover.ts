@@ -793,7 +793,9 @@ function buildAttempts(
       for (let index = 0; index < target.credentials.length; index++) {
         const entry = target.credentials[index] as CredentialPoolEntry;
         const identity = identities[index] as string;
-        if (cooldownStore?.isDegraded(target.provider, identity)) {
+        // Cooldown state is keyed by the shared credential scope (a clone
+        // shares its base provider's pool/account health, design §1.7).
+        if (cooldownStore?.isDegraded(target.credentialScope, identity)) {
           skipped++;
           continue;
         }
@@ -807,7 +809,7 @@ function buildAttempts(
           };
       }
       if (skipped > 0 && skipped === target.credentials.length) {
-        cooledProviders.add(target.provider);
+        cooledProviders.add(target.credentialScope);
         logger.warn("all credentials for provider are in cooldown, skipping candidate", {
           provider: target.provider,
           model: target.invocationId,
@@ -937,16 +939,16 @@ export async function executeWithFailover(opts: {
   }
 
   let lastError: unknown;
-  // An account-scoped 429 benches every key of its provider at once (see the
-  // catch below). Remaining planned attempts against that SAME provider are
-  // known-futile: each would burn a live upstream request only to re-learn the
-  // account-level block. Record the benched provider so those attempts are
-  // skipped, advancing straight to the next provider's attempt (or, when none
-  // remain, rethrowing the 429).
-  let skipProvider: string | undefined;
+  // An account-scoped 429 benches every key of its scope at once (see the
+  // catch below). Remaining planned attempts with that SAME credential scope
+  // (including clones of the same base provider) are known-futile: each would
+  // burn a live upstream request only to re-learn the account-level block.
+  // Record the benched scope so those attempts are skipped, advancing straight
+  // to the next provider's attempt (or, when none remain, rethrowing the 429).
+  let skipScope: string | undefined;
   for (let i = 0; i < attempts.length; i++) {
     const { target, entry, identity, sourceId } = attempts[i] as Attempt;
-    if (skipProvider !== undefined && target.provider === skipProvider) continue;
+    if (skipScope !== undefined && target.credentialScope === skipScope) continue;
     // Correlate engine lines with the inbound request (absent in unit tests).
     const reqId = currentRequestContext()?.requestId;
     try {
@@ -970,6 +972,7 @@ export async function executeWithFailover(opts: {
       updateRequestContext({
         servedModel: sourceId,
         provider: target.provider,
+        credentialScope: target.credentialScope,
         ...(keyLabel !== undefined ? { keyLabel } : {}),
         attempts: i + 1,
       });
@@ -999,7 +1002,11 @@ export async function executeWithFailover(opts: {
       // log lines / metrics attribute the failure and see failover depth.
       updateRequestContext({
         ...(entry !== undefined && identity !== undefined
-          ? { provider: target.provider, keyLabel: identity }
+          ? {
+              provider: target.provider,
+              credentialScope: target.credentialScope,
+              keyLabel: identity,
+            }
           : {}),
         attempts: i + 1,
       });
@@ -1015,20 +1022,19 @@ export async function executeWithFailover(opts: {
       if (cooldownStore !== undefined && err instanceof UpstreamError && err.status === 429) {
         const body = err.upstreamBody ?? "";
         const resetAtMs = parseQuotaResetAt(body);
+        // Cooldown/quota state keys by the base credential scope so clones of
+        // one provider share a single account health picture (design §1.7).
+        const scope = target.credentialScope;
         const accountScoped =
-          config.providers.external[target.provider]?.accountScoped === true &&
+          config.providers.external[scope]?.accountScoped === true &&
           isAccountScopedLimitBody(body, resetAtMs);
         if (accountScoped && target.credentials !== undefined) {
-          cooldownStore.markMany(
-            target.provider,
-            poolEntryIdentities(target.credentials),
-            resetAtMs,
-          );
-          // Every key of this provider's account is now benched: skip its
-          // remaining planned attempts this request (no cascade of 429s).
-          skipProvider = target.provider;
+          cooldownStore.markMany(scope, poolEntryIdentities(target.credentials), resetAtMs);
+          // Every key of this account scope is now benched: skip its remaining
+          // planned attempts this request (no cascade of 429s).
+          skipScope = scope;
         } else if (entry !== undefined && identity !== undefined) {
-          cooldownStore.mark(target.provider, identity, resetAtMs);
+          cooldownStore.mark(scope, identity, resetAtMs);
         }
       }
       if (!isFailoverEligible(err)) throw err;

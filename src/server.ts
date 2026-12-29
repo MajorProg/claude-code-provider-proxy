@@ -919,8 +919,9 @@ async function runInference(
     },
   });
   // Audible account-switch alert (config-gated): ping when this request was
-  // served by a DIFFERENT account than the previous one.
-  noteServing(config, outcome.target.provider, outcome.keyLabel, outcome.servedModel);
+  // served by a DIFFERENT account than the previous one. Identity is the shared
+  // credential scope (clone providers share their base account, design §1.7).
+  noteServing(config, outcome.target.credentialScope, outcome.keyLabel, outcome.servedModel);
   return {
     response: outcome.response,
     canonicalId,
@@ -1881,7 +1882,9 @@ function handleConfigStatus({ config, catalogManager }: RouteContext): Response 
   });
   const external = Object.entries(config.providers.external).map(([key, p]) => {
     const models = cat.models.filter((m) => m.provider === key);
-    const src = sources.get(key);
+    // A clone's discovery runs via its base provider: join the base source's
+    // status (source per base, design §1.7) so failures surface identically.
+    const src = sources.get(p.cloneOf ?? key);
     // Pool summary: LABELS only, never values (this surface is auth-gated but
     // labels suffice for "which key is serving" visibility).
     const poolSummary = (pool: readonly CredentialPoolEntry[]) => ({
@@ -1893,7 +1896,7 @@ function handleConfigStatus({ config, catalogManager }: RouteContext): Response 
     // aggregated so a dead region (skipped) is visible next to live siblings.
     const regionStates = p.regions
       ? Object.entries(p.regions).map(([regionKey, r]) => {
-          const rsrc = sources.get(`${key}:${regionKey}`);
+          const rsrc = sources.get(`${p.cloneOf ?? key}:${regionKey}`);
           return {
             key: regionKey,
             ...(r.billingMode ? { billingMode: r.billingMode } : {}),
@@ -1986,7 +1989,10 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
   };
   const providers = Object.entries(config.providers.external).map(([key, p]) => {
     const models = cat.models.filter((m) => m.provider === key);
-    const src = sources.get(key);
+    // Clones share the base credential scope (cooldown/quota keys) and the
+    // base discovery source; their model count still uses the clone id.
+    const scope = p.cloneOf ?? key;
+    const src = sources.get(scope);
     const base = {
       key,
       type: p.type,
@@ -2003,17 +2009,17 @@ function handleProvidersStatus({ config, catalogManager, cooldownStore }: RouteC
         ...base,
         regions: Object.entries(p.regions).map(([regionKey, r]) => ({
           region: regionKey,
-          state: (sources.get(`${key}:${regionKey}`)?.state ?? "skipped") as
+          state: (sources.get(`${scope}:${regionKey}`)?.state ?? "skipped") as
             | "ok"
             | "error"
             | "skipped"
             | "disabled",
           ...(r.inactiveReason ? { inactiveReason: r.inactiveReason } : {}),
-          keys: keyPool(key, r.credentials ?? []),
+          keys: keyPool(scope, r.credentials ?? []),
         })),
       };
     }
-    return { ...base, keys: keyPool(key, p.credentials) };
+    return { ...base, keys: keyPool(scope, p.credentials) };
   });
   return Response.json({
     serverNow: Date.now(),

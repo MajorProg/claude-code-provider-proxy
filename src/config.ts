@@ -74,6 +74,16 @@ function assertSafeMapKey(key: string, path: string): void {
   );
 }
 
+/**
+ * Provider ids (and clone `cloneOf` targets) must be canonical-id-safe: no
+ * dots (the canonical id delimiter) or whitespace. Hyphens/underscores are
+ * common in provider ids (e.g. "deepseek-max", "zai-explicit").
+ */
+const PROVIDER_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
+/** Fields a clone entry may declare; everything else is inherited from its base. */
+const CLONE_ALLOWED_FIELDS: ReadonlySet<string> = new Set(["cloneOf", "reasoning", "name"]);
+
 export type RegionKey = "us" | "eu";
 export type ProfilePreference = "global" | "regional" | "auto";
 
@@ -687,6 +697,19 @@ export interface ExternalProviderConfig {
    * host. Discovery authenticates with a bearer token by convention.
    */
   readonly modelsUrl: string;
+  /**
+   * Clone provider (design §1.7): id of the external base provider this entry
+   * inherits its transport/credential/capability fields from. Present only on
+   * a clone entry (absent on a normal provider). A clone's canonical ids use
+   * the clone's own provider id; cooldown/quota/serving-account state keys by
+   * the base `credentialScope` (`cloneOf ?? provider`).
+   */
+  readonly cloneOf?: string;
+  /**
+   * Optional display-only label for a clone provider (never routing-visible,
+   * never sent upstream). Only meaningful together with `cloneOf`.
+   */
+  readonly name?: string;
   /**
    * Optional regional endpoint configuration. When present, the provider
    * supports multi-regional routing via region codes in the canonical ID
@@ -2224,15 +2247,103 @@ function validateExternalProvider(
   };
 }
 
+/**
+ * Validate a clone provider entry (design §1.7): `{cloneOf, reasoning?, name?}`
+ * only. A clone inherits every transport/credential/capability field from its
+ * base provider BY REFERENCE (so the credential pool object is literally the
+ * base's pool), may override only `reasoning` (validated against the inherited
+ * `type`) and an optional display `name`, and may not declare any inherited
+ * field (structural error naming the field). Chains are rejected: the base
+ * must be a non-clone external provider.
+ */
+function validateCloneProvider(
+  key: string,
+  raw: Record<string, unknown>,
+  bases: Record<string, ExternalProviderConfig>,
+  rawEntries: Map<string, Record<string, unknown>>,
+  ctx: ValidationContext,
+): ExternalProviderConfig {
+  const where = `config.providers.${key}`;
+  const cloneOfRaw =
+    typeof raw.cloneOf === "string" ? decodeMarkers(raw.cloneOf, ctx.table) : raw.cloneOf;
+  assert(
+    typeof cloneOfRaw === "string" && cloneOfRaw.length > 0,
+    `${where}.cloneOf must be a non-empty provider id`,
+  );
+  assert(
+    PROVIDER_ID_PATTERN.test(cloneOfRaw),
+    `${where}.cloneOf "${cloneOfRaw}" must match ^[a-zA-Z0-9_-]+$`,
+  );
+  // Chains (including a self-reference) are rejected against the RAW entries:
+  // a clone already validated earlier in this pass is present in `bases`, so
+  // the raw check must run first.
+  assert(
+    rawEntries.get(cloneOfRaw)?.cloneOf === undefined,
+    `${where}.cloneOf "${cloneOfRaw}" is itself a clone (clone chains are not allowed)`,
+  );
+  const base = bases[cloneOfRaw];
+  if (base === undefined) {
+    if (cloneOfRaw === "bedrock") {
+      throw new ConfigError(`${where}.cloneOf must reference an external provider, not "bedrock"`);
+    }
+    throw new ConfigError(`${where}.cloneOf references unknown base provider "${cloneOfRaw}"`);
+  }
+  for (const field of Object.keys(raw)) {
+    assert(
+      CLONE_ALLOWED_FIELDS.has(field),
+      `${where}.${field} cannot be declared on a clone provider (it inherits from "${cloneOfRaw}"; only cloneOf, reasoning, name are allowed)`,
+    );
+  }
+  let name: string | undefined;
+  if (raw.name !== undefined) {
+    assert(
+      typeof raw.name === "string" && raw.name.length > 0,
+      `${where}.name must be a non-empty string`,
+    );
+    name = raw.name;
+  }
+  // A clone without its own `reasoning` block inherits the base capability
+  // object; a declared block is validated against the inherited provider type.
+  const reasoning =
+    raw.reasoning !== undefined
+      ? validateExplicitReasoning(raw.reasoning, base.type, where)
+      : base.reasoning;
+  return {
+    ...base,
+    cloneOf: cloneOfRaw,
+    ...(name !== undefined ? { name } : {}),
+    ...(reasoning !== undefined ? { reasoning } : {}),
+  };
+}
+
 function validateExternalProviders(
   providers: Record<string, unknown>,
   ctx: ValidationContext,
 ): Record<string, ExternalProviderConfig> {
   const external: Record<string, ExternalProviderConfig> = Object.create(null);
+  const rawEntries = new Map<string, Record<string, unknown>>();
   for (const [key, rawProvider] of Object.entries(providers)) {
     if (key === "bedrock") continue;
     assertSafeMapKey(key, "config.providers");
-    external[key] = validateExternalProvider(key, rawProvider, ctx);
+    assert(
+      PROVIDER_ID_PATTERN.test(key),
+      `config.providers key "${key}" must match ^[a-zA-Z0-9_-]+$`,
+    );
+    assert(isRecord(rawProvider), `config.providers.${key} must be an object`);
+    rawEntries.set(key, rawProvider);
+  }
+  // Base providers validate first (a clone may reference a base declared later
+  // in the object); clones validate second, seeing the raw entry set so a
+  // reference to another clone is reported as a chain rather than unknown.
+  for (const [key, rawProvider] of rawEntries) {
+    if (rawProvider.cloneOf === undefined) {
+      external[key] = validateExternalProvider(key, rawProvider, ctx);
+    }
+  }
+  for (const [key, rawProvider] of rawEntries) {
+    if (rawProvider.cloneOf !== undefined) {
+      external[key] = validateCloneProvider(key, rawProvider, external, rawEntries, ctx);
+    }
   }
   return external;
 }
@@ -3273,7 +3384,10 @@ export function preserveSecretRefsFrom(
     };
   }
   const external: Record<string, ExternalProviderConfig> = Object.create(null);
+  // Base providers first: clones inherit the RESTORED base fields (pool/regions
+  // object references) in the second pass, so a shared pool stays one object.
   for (const [key, p] of Object.entries(next.providers.external)) {
+    if (p.cloneOf !== undefined) continue;
     const cur = current.providers.external[key];
     if (cur === undefined) {
       external[key] = p;
@@ -3315,6 +3429,21 @@ export function preserveSecretRefsFrom(
       credential:
         credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : p.credential,
       ...(regions !== undefined ? { regions } : {}),
+    };
+  }
+  for (const [key, p] of Object.entries(next.providers.external)) {
+    if (p.cloneOf === undefined) continue;
+    // Validation guarantees a clone's base is a configured non-clone external
+    // provider, so the restored base exists in this map.
+    const base = external[p.cloneOf] as ExternalProviderConfig;
+    // Rebuild the clone from the RESTORED base so shared fields stay shared,
+    // keeping the clone-only overrides (identity, display name, reasoning).
+    external[key] = {
+      ...base,
+      cloneOf: p.cloneOf,
+      ...(p.name !== undefined ? { name: p.name } : {}),
+      ...(p.reasoning !== undefined ? { reasoning: p.reasoning } : {}),
+      ...(p.inactiveReason !== undefined ? { inactiveReason: p.inactiveReason } : {}),
     };
   }
   const keys = restoreInboundKeys(current.inboundAuth.keys, next.inboundAuth.keys, env);
@@ -3526,6 +3655,23 @@ export function serializeConfig(
     };
   }
   for (const [key, p] of Object.entries(config.providers.external)) {
+    // A clone round-trips in its RAW clone-only shape (design §1.7): inherited
+    // transport/credential fields are never re-emitted and the base's secret
+    // refs are not duplicated. Only an explicit clone `reasoning` block (one
+    // that differs from the inherited base capability object) is emitted.
+    if (p.cloneOf !== undefined) {
+      const base = config.providers.external[p.cloneOf];
+      const reasoningRaw =
+        p.reasoning !== undefined && p.reasoning !== base?.reasoning
+          ? explicitReasoningInputs.get(p.reasoning)
+          : undefined;
+      providers[key] = {
+        cloneOf: p.cloneOf,
+        ...(p.name !== undefined ? { name: p.name } : {}),
+        ...(reasoningRaw !== undefined ? { reasoning: reasoningRaw } : {}),
+      };
+      continue;
+    }
     // An explicit `reasoning` block round-trips with the ORIGINAL user fields
     // (partial effortMap stays partial); legacy-derived capabilities emit none.
     const reasoningRaw =

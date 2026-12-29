@@ -84,8 +84,8 @@ export interface RouteTarget {
   /**
    * Credential/account ownership scope for shared pool health (cooldown/quota
    * marks, `accountScoped` benching, serving-account alert): `cloneOf ??
-   * provider` for external targets (clone resolution lands in Task 3.4; today
-   * every external provider is its own scope) and `"bedrock"` for Bedrock.
+   * provider` for external targets (a clone shares its base provider's pool
+   * and account health) and `"bedrock"` for Bedrock.
    */
   readonly credentialScope: string;
   /**
@@ -284,8 +284,8 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       isAnthropic: true,
       externalAnthropic: true,
       ...(provider.reasoning !== undefined ? { reasoning: provider.reasoning } : {}),
-      // cloneOf ?? provider lands with clone providers (Task 3.4).
-      credentialScope: id.provider,
+      // Clone providers share the base provider's credential/account scope.
+      credentialScope: provider.cloneOf ?? id.provider,
       ...(provider.sanitizeUnsupportedServerTools ? { sanitizeUnsupportedServerTools: true } : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
       credentials: usable,
@@ -303,8 +303,8 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
     isAnthropic: false,
     credentials: usable,
     ...(provider.reasoning !== undefined ? { reasoning: provider.reasoning } : {}),
-    // cloneOf ?? provider lands with clone providers (Task 3.4).
-    credentialScope: id.provider,
+    // Clone providers share the base provider's credential/account scope.
+    credentialScope: provider.cloneOf ?? id.provider,
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(provider.strictTools ? { strictTools: true } : {}),
     ...(provider.zaiWire ? { zaiWire: provider.zaiWire } : {}),

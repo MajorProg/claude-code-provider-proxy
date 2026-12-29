@@ -22,8 +22,14 @@ export interface RequestServingInfo {
   requestedModel?: string;
   /** REAL canonical id that served the request (resolved tier candidate). */
   servedModel?: string;
-  /** Serving provider id (e.g. "zai"). */
+  /** Serving provider id (e.g. "zai", or a clone provider id like "zai-max"). */
   provider?: string;
+  /**
+   * Shared credential/account scope of the serving target (`cloneOf ??
+   * provider` for external providers, `"bedrock"` for Bedrock) — the key used
+   * for cooldown/quota state and the serving-account change alert.
+   */
+  credentialScope?: string;
   /** Serving pool-entry label (e.g. "secondary"); absent for bedrock. */
   keyLabel?: string;
   /** 1-based attempts consumed (failover depth). */

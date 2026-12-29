@@ -135,12 +135,20 @@ export function buildRegistrySnapshot(config: ProxyConfig, catalog: Catalog): Re
       : {}),
     servingAccount: config.servingChangePing === true ? currentServingKey() : null,
     ...(() => {
-      const pools = Object.entries(config.providers.external)
-        .filter(([, p]) => p.credentials.length > 1)
-        .map(([provider, p]) => ({
-          provider,
-          labels: p.credentials.map((e) => e.label ?? "default"),
-        }));
+      // Pool identity is the shared credential scope (cloneOf ?? provider) so a
+      // clone reusing its base pool does not list the same pool twice.
+      const byScope = new Map<string, string[]>();
+      for (const [provider, p] of Object.entries(config.providers.external)) {
+        if (p.credentials.length <= 1) continue;
+        const scope = p.cloneOf ?? provider;
+        if (!byScope.has(scope)) {
+          byScope.set(
+            scope,
+            p.credentials.map((e) => e.label ?? "default"),
+          );
+        }
+      }
+      const pools = [...byScope].map(([provider, labels]) => ({ provider, labels }));
       return pools.length > 0 ? { pools } : {};
     })(),
     counts: {

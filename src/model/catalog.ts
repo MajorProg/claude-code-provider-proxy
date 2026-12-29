@@ -15,6 +15,7 @@ import {
   assertSafeExternalOrigin,
   awsRegionForKey,
   type CredentialPoolEntry,
+  type ExternalProviderConfig,
   hostForRegion,
   type ProfilePreference,
   type ProxyConfig,
@@ -502,11 +503,51 @@ function discoveryErrorDetail(result: { status: number; attempted: number }): st
 }
 
 /**
+ * Append discovered external models for a base provider id AND every clone
+ * provider id that inherits from it (design §1.7): discovery fetches the base
+ * endpoint once, and the same model list is addressable under each clone's
+ * canonical provider id. The `models/` namespace prefix is stripped (some
+ * OpenAI-compatible endpoints namespace ids, e.g. Gemini returns
+ * "models/gemini-3.6-flash" but chat/completions wants the bare id).
+ */
+function pushExternalModels(
+  out: DiscoveredModel[],
+  providerIds: readonly string[],
+  provider: ExternalProviderConfig,
+  regionKey: string,
+  data: { id: string }[],
+): void {
+  const backend: Backend = provider.type === "anthropic" ? "anthropic" : "openai";
+  for (const m of data) {
+    if (!m.id) continue;
+    const nativeModelId = m.id.startsWith("models/") ? m.id.slice("models/".length) : m.id;
+    for (const providerId of providerIds) {
+      out.push({
+        provider: providerId,
+        awsRegion: "",
+        regionKey,
+        backend,
+        nativeModelId,
+        isAnthropic: provider.type === "anthropic",
+        supportsOnDemand: true,
+        profiles: [],
+        streaming: true,
+      });
+    }
+  }
+}
+
+/**
  * Discover external (non-Bedrock) provider models at runtime by fetching each
  * provider's configured `modelsUrl` (an OpenAI-style `/models` endpoint). NO
  * model ids are hardcoded anywhere — they come from the live endpoint, exactly
  * like Bedrock discovery. Each model becomes a single `global`-prefix entry
  * addressable as `<provider>.<backend>.global.<nativeModelId>`.
+ *
+ * Clone providers (`cloneOf`) share their base provider's endpoint and
+ * credentials: discovery runs ONCE per base provider (source status per base)
+ * and maps the discovered models under both the base and every clone provider
+ * id, so `/v1/models` lists clone canonical ids too (design §1.7).
  *
  * A provider whose credential pool is empty/placeholder-only is skipped WITHOUT
  * a network call (`skipped` status) — that is the "configured but inactive"
@@ -523,9 +564,19 @@ export async function discoverExternalCatalog(
   const out: DiscoveredModel[] = [];
   const statuses: SourceStatus[] = [];
   const entries = Object.entries(config.providers.external);
+  // Map each base provider id to its clone provider ids (validation rules out
+  // chains, so every clone hangs off a base).
+  const clonesByBase = new Map<string, string[]>();
+  for (const [key, provider] of entries) {
+    if (provider.cloneOf === undefined) continue;
+    const list = clonesByBase.get(provider.cloneOf) ?? [];
+    list.push(key);
+    clonesByBase.set(provider.cloneOf, list);
+  }
+  const providerIdsFor = (key: string): string[] => [key, ...(clonesByBase.get(key) ?? [])];
   await Promise.all(
     entries.map(async ([providerKey, provider]) => {
-      const backend: Backend = provider.type === "anthropic" ? "anthropic" : "openai";
+      if (provider.cloneOf !== undefined) return; // discovered via its base only
 
       // Multi-region provider: discover from each configured region
       if (provider.regions) {
@@ -593,25 +644,13 @@ export async function discoverExternalCatalog(
                 return;
               }
 
-              const data = result.data;
-              for (const m of data) {
-                if (!m.id) continue;
-                const nativeModelId = m.id.startsWith("models/")
-                  ? m.id.slice("models/".length)
-                  : m.id;
-
-                out.push({
-                  provider: providerKey,
-                  awsRegion: "",
-                  regionKey: regionCode, // ← Region code instead of "global"
-                  backend,
-                  nativeModelId,
-                  isAnthropic: provider.type === "anthropic",
-                  supportsOnDemand: true,
-                  profiles: [],
-                  streaming: true,
-                });
-              }
+              pushExternalModels(
+                out,
+                providerIdsFor(providerKey),
+                provider,
+                regionCode, // ← Region code instead of "global"
+                result.data,
+              );
 
               backoff?.recordSuccess(sourceId);
               statuses.push({ source: sourceId, state: "ok" });
@@ -697,24 +736,7 @@ export async function discoverExternalCatalog(
           });
           return;
         }
-        for (const m of result.data) {
-          if (!m.id) continue;
-          // Some OpenAI-compatible /models endpoints namespace ids (e.g. Gemini
-          // returns "models/gemini-3.6-flash" but chat/completions wants the
-          // bare "gemini-3.6-flash"). Normalize to the bare id.
-          const nativeModelId = m.id.startsWith("models/") ? m.id.slice("models/".length) : m.id;
-          out.push({
-            provider: providerKey,
-            awsRegion: "",
-            regionKey: "global",
-            backend,
-            nativeModelId,
-            isAnthropic: provider.type === "anthropic",
-            supportsOnDemand: true,
-            profiles: [],
-            streaming: true,
-          });
-        }
+        pushExternalModels(out, providerIdsFor(providerKey), provider, "global", result.data);
         backoff?.recordSuccess(providerKey);
         statuses.push({ source: providerKey, state: "ok" });
       } catch (err) {
