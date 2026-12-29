@@ -668,6 +668,28 @@ function maybeCaptureTurn(
 }
 
 /**
+ * R22: tag a successful inference response with the canonical id of the
+ * candidate that actually served it (`x-ccpp-served-model`), so clients can
+ * see failover results without inspecting the body. Copies status/headers
+ * (content-type and any existing headers preserved) and passes the body
+ * stream through untouched — never buffered, so SSE streaming is unaffected.
+ * Applied AFTER {@link maybeCaptureTurn}: the capture tee rebuilds the
+ * response carrying only content-type/cache-control, so a header set before
+ * capture would be dropped on the captured path. Errors never reach this
+ * helper (dispatch throws through the error renderer), so they carry no
+ * header.
+ */
+export function withServedModel(response: Response, servedModel: string): Response {
+  const headers = new Headers(response.headers);
+  headers.set("x-ccpp-served-model", servedModel);
+  return new Response(response.body, {
+    status: response.status,
+    ...(response.statusText ? { statusText: response.statusText } : {}),
+    headers,
+  });
+}
+
+/**
  * Map a dispatch error to a typed {@link ErrorClass} for the failure-turn index
  * row (feeds `/api/logs/analytics` `errors`). Returns null when the failure has
  * no meaningful inference class (auth, malformed body, missing max_tokens, …) —
@@ -1107,35 +1129,38 @@ async function dispatchMessages(
         messages: parsed.messages,
       })
     : undefined;
-  return maybeCaptureTurn(
-    store,
-    response,
-    {
-      sessionId: sessionId ?? `anon-${crypto.randomUUID()}`,
-      canonicalModel: formatCanonicalId(canonicalId),
-      invocationModel: target.invocationId,
-      backend: target.backend,
-      translationPath: target.translationPath,
-      system: parsed.system,
-      messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-      // Whole inbound body size: the capture layer omits an oversized
-      // conversation (storing `messagesOmitted`) rather than blowing the body
-      // budget on one giant request.
-      inboundBytes: bytes,
-      ...(promptSurface ? { promptSurface } : {}),
-      ...(toolTrace ? { tools: toolTrace } : {}),
-      ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
-      modelServed: servedModel,
-      ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
-      ...(requestTelemetry.thinkingType !== undefined
-        ? { thinkingType: requestTelemetry.thinkingType }
-        : {}),
-      // Per-turn token-optimizer row (absent while the optimizer is disabled).
-      ...(optimizer ? { optimizer } : {}),
-      failoverAttempts,
-      requestedAt,
-    },
-    req.signal,
+  return withServedModel(
+    maybeCaptureTurn(
+      store,
+      response,
+      {
+        sessionId: sessionId ?? `anon-${crypto.randomUUID()}`,
+        canonicalModel: formatCanonicalId(canonicalId),
+        invocationModel: target.invocationId,
+        backend: target.backend,
+        translationPath: target.translationPath,
+        system: parsed.system,
+        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+        // Whole inbound body size: the capture layer omits an oversized
+        // conversation (storing `messagesOmitted`) rather than blowing the body
+        // budget on one giant request.
+        inboundBytes: bytes,
+        ...(promptSurface ? { promptSurface } : {}),
+        ...(toolTrace ? { tools: toolTrace } : {}),
+        ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+        modelServed: servedModel,
+        ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
+        ...(requestTelemetry.thinkingType !== undefined
+          ? { thinkingType: requestTelemetry.thinkingType }
+          : {}),
+        // Per-turn token-optimizer row (absent while the optimizer is disabled).
+        ...(optimizer ? { optimizer } : {}),
+        failoverAttempts,
+        requestedAt,
+      },
+      req.signal,
+    ),
+    servedModel,
   );
 }
 
@@ -1204,41 +1229,44 @@ async function dispatchChat(
       undefined,
     );
 
-  return maybeCaptureTurn(
-    store,
-    response,
-    {
-      sessionId: "chat-ui",
-      canonicalModel: formatCanonicalId(canonicalId),
-      invocationModel: target.invocationId,
-      backend: target.backend,
-      translationPath: target.translationPath,
-      system: raw.system ?? "You are a helpful assistant.",
-      messages: Array.isArray(raw.messages) ? raw.messages : [],
-      // Whole inbound body size for the messagesOmitted decision (E4).
-      inboundBytes: bodyBytes,
-      // The chat page offers no tools, so the tool part of the surface is
-      // genuinely empty; injected instruction envelopes are still extracted.
-      // Deferred (a thunk) so the canonicalization stays off the response path.
-      // The chat body never carries effort/thinking fields (the builder above
-      // drops them), so no telemetry enums are forwarded here.
-      ...(store.captureActive()
-        ? {
-            promptSurface: deferredPromptSurface({
-              system: body.system,
-              tools: undefined,
-              messages: body.messages,
-            }),
-          }
-        : {}),
-      ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
-      modelServed: servedModel,
-      // Per-turn token-optimizer row (absent while the optimizer is disabled).
-      ...(optimizer ? { optimizer } : {}),
-      failoverAttempts,
-      requestedAt,
-    },
-    req.signal,
+  return withServedModel(
+    maybeCaptureTurn(
+      store,
+      response,
+      {
+        sessionId: "chat-ui",
+        canonicalModel: formatCanonicalId(canonicalId),
+        invocationModel: target.invocationId,
+        backend: target.backend,
+        translationPath: target.translationPath,
+        system: raw.system ?? "You are a helpful assistant.",
+        messages: Array.isArray(raw.messages) ? raw.messages : [],
+        // Whole inbound body size for the messagesOmitted decision (E4).
+        inboundBytes: bodyBytes,
+        // The chat page offers no tools, so the tool part of the surface is
+        // genuinely empty; injected instruction envelopes are still extracted.
+        // Deferred (a thunk) so the canonicalization stays off the response path.
+        // The chat body never carries effort/thinking fields (the builder above
+        // drops them), so no telemetry enums are forwarded here.
+        ...(store.captureActive()
+          ? {
+              promptSurface: deferredPromptSurface({
+                system: body.system,
+                tools: undefined,
+                messages: body.messages,
+              }),
+            }
+          : {}),
+        ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+        modelServed: servedModel,
+        // Per-turn token-optimizer row (absent while the optimizer is disabled).
+        ...(optimizer ? { optimizer } : {}),
+        failoverAttempts,
+        requestedAt,
+      },
+      req.signal,
+    ),
+    servedModel,
   );
 }
 
