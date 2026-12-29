@@ -4,7 +4,7 @@
  * Centralizes calling upstream providers: injects the outbound Bedrock bearer
  * credential and forwards the Anthropic protocol headers the upstream needs.
  */
-import { UpstreamError } from "../errors.ts";
+import { UpstreamError, UpstreamTimeoutError, UpstreamUnreachableError } from "../errors.ts";
 import { errorMessage, logger } from "../logging/logger.ts";
 
 const DEFAULT_ANTHROPIC_VERSION = "2023-06-01";
@@ -110,6 +110,22 @@ const MAX_RETRY_AFTER_MS = 30_000;
  */
 const DEFAULT_TIME_TO_HEADERS_MS = 120_000;
 /**
+ * Abort-reason message for the time-to-headers timeout (PC1). Exported so the
+ * transport classifier (`classifyTransportFailure`) and tests share the exact
+ * wording.
+ */
+export const UPSTREAM_HEADER_TIMEOUT_MESSAGE = "Upstream timed out waiting for response headers";
+
+/** Build the header-timeout abort error (named TimeoutError for classification). */
+function headerTimeoutError(cause?: unknown): Error {
+  const err =
+    cause === undefined
+      ? new Error(UPSTREAM_HEADER_TIMEOUT_MESSAGE)
+      : new Error(UPSTREAM_HEADER_TIMEOUT_MESSAGE, { cause });
+  err.name = "TimeoutError";
+  return err;
+}
+/**
  * Per-chunk idle-read timeout (PC1): the maximum gap allowed BETWEEN streamed
  * chunks. Resets on every chunk, so it protects against a hung/stalled upstream
  * mid-stream without capping total stream duration. Generous enough to cover a
@@ -196,10 +212,11 @@ export async function postJson(
     // PC1: this timer bounds only time-to-headers. We clear it the moment fetch
     // resolves (headers arrived), so a long streaming body is never aborted by
     // it; inter-chunk idle is bounded separately by readWithIdleTimeout.
-    const timer = setTimeout(
-      () => controller.abort(new Error("Upstream timed out waiting for response headers")),
-      timeoutMs,
-    );
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(headerTimeoutError());
+    }, timeoutMs);
     let handoffListener = false;
     try {
       const res = await fetch(url, {
@@ -267,7 +284,9 @@ export async function postJson(
       // retry would just re-hit the same redirecting endpoint (and a redirect
       // is not a transport hiccup). Rethrow before the retry bookkeeping.
       if (err instanceof UpstreamRedirectError) throw err;
-      lastError = err;
+      // A header timeout is typed even when the runtime discards the abort
+      // reason and rejects with a reasonless AbortError.
+      lastError = timedOut ? headerTimeoutError(err) : err;
       // A client-driven abort is terminal — don't retry it.
       if (options.signal?.aborted) throw err;
       if (!retryConnectionErrors || attempt >= maxRetries) break;
@@ -289,10 +308,10 @@ export async function postJson(
 /**
  * postJson exhaustion: every attempt failed at the network/connect level
  * (DNS, TLS, refused, timeout-to-headers) — no HTTP status was ever received.
- * Deliberately NOT a ProxyError subclass: when this is the error a client
- * finally sees, it renders exactly as the historical plain-Error 500 (with
- * server-side stack + correlation id). The failover engine matches on this
- * type to advance to the next key/model/provider (VIRTUAL_MODELS.md).
+ * The failover engine matches on this type to advance to the next key/model/
+ * provider (VIRTUAL_MODELS.md). Only the FINAL surfaced instance is converted
+ * into a typed client error via {@link toTransportError} (R15: 504 timeout /
+ * 502 unreachable); intermediate ones drive failover unchanged.
  */
 export class UpstreamRequestError extends Error {
   readonly url: string;
@@ -305,6 +324,44 @@ export class UpstreamRequestError extends Error {
     this.url = url;
     this.attempts = attempts;
   }
+}
+
+/** Transport failure classification (R15). */
+export type TransportFailureKind = "timeout" | "unreachable";
+
+/** True when this link in a cause chain is a timeout abort. */
+function isTimeoutCause(err: object): boolean {
+  const { name, message } = err as { name?: unknown; message?: unknown };
+  if (name === "TimeoutError") return true;
+  return typeof message === "string" && message.includes(UPSTREAM_HEADER_TIMEOUT_MESSAGE);
+}
+
+/**
+ * Classify a transport-level failure (no HTTP response ever arrived) by walking
+ * the Error.cause chain: a header-timeout abort (header-timeout message or
+ * TimeoutError name) is "timeout"; everything else (DNS, connect, TLS, refused)
+ * is "unreachable". Client-disconnect aborts never reach this — they stay on
+ * the 499 path.
+ */
+export function classifyTransportFailure(err: unknown): TransportFailureKind {
+  const seen = new Set<object>();
+  let current: unknown = err;
+  while (typeof current === "object" && current !== null) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (isTimeoutCause(current)) return "timeout";
+    current = (current as { cause?: unknown }).cause;
+  }
+  return "unreachable";
+}
+
+/** Convert a final UpstreamRequestError into its typed client-facing error. */
+export function toTransportError(
+  err: UpstreamRequestError,
+): UpstreamTimeoutError | UpstreamUnreachableError {
+  return classifyTransportFailure(err) === "timeout"
+    ? new UpstreamTimeoutError({ cause: err })
+    : new UpstreamUnreachableError({ cause: err });
 }
 
 /**

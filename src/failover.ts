@@ -45,7 +45,7 @@ import {
   ProviderDisabledError,
   UpstreamError,
 } from "./errors.ts";
-import { UpstreamRequestError } from "./http/upstream.ts";
+import { toTransportError, UpstreamRequestError } from "./http/upstream.ts";
 import { errorMessage, logger } from "./logging/logger.ts";
 import {
   currentRequestContext,
@@ -536,6 +536,57 @@ export function isContextTooLong(err: UpstreamError): boolean {
   if (err.status !== 400) return false;
   const body = (err.upstreamBody ?? "").toLowerCase();
   return CONTEXT_TOO_LONG_PATTERNS.some((re) => re.test(body));
+}
+
+/** Bound on upstream wording embedded in the client-facing 413 message. */
+const MAX_CONTEXT_WORDING_CHARS = 500;
+
+/**
+ * Extract the human-readable wording from an upstream context-too-long error
+ * body: JSON `error.message` (or top-level `message`) when present, else the
+ * bounded raw text for non-JSON bodies (some providers return SSE-shaped error
+ * text). A JSON body with no message field yields undefined so the raw JSON
+ * envelope is never echoed to the client.
+ */
+function extractUpstreamWording(body: string | undefined): string | undefined {
+  if (body === undefined) return undefined;
+  const raw = body.trim();
+  if (raw === "") return undefined;
+  let wording: string | undefined = raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === "object") {
+      const record = parsed as Record<string, unknown>;
+      const errorField = record.error;
+      const nested =
+        errorField !== null && typeof errorField === "object"
+          ? (errorField as { message?: unknown }).message
+          : undefined;
+      if (typeof nested === "string" && nested.trim() !== "") {
+        wording = nested.trim();
+      } else if (typeof record.message === "string" && record.message.trim() !== "") {
+        wording = record.message.trim();
+      } else {
+        wording = undefined;
+      }
+    }
+  } catch {
+    // Non-JSON body (e.g. SSE-shaped provider error): keep the bounded raw text.
+  }
+  if (wording === undefined) return undefined;
+  return wording.length > MAX_CONTEXT_WORDING_CHARS
+    ? `${wording.slice(0, MAX_CONTEXT_WORDING_CHARS)}…`
+    : wording;
+}
+
+/**
+ * Render the final context-too-long error as an Anthropic 413 message (R14):
+ * preserves the upstream wording/context without echoing the raw JSON body.
+ */
+export function contextTooLongMessage(err: UpstreamError): string {
+  const wording = extractUpstreamWording(err.upstreamBody);
+  const base = `Request exceeds the model's context window (Upstream ${err.status})`;
+  return wording !== undefined ? `${base}: ${wording}` : base;
 }
 
 /**
@@ -1188,6 +1239,16 @@ export async function executeWithFailover(opts: {
     throw new PayloadTooLargeError(
       `Exact input size exceeds the configured context window of every candidate (${detail})`,
     );
+  }
+  // R15: only the FINAL surfaced transport failure is typed (504 timeout /
+  // 502 unreachable); intermediate ones already drove failover above.
+  if (lastError instanceof UpstreamRequestError) {
+    throw toTransportError(lastError);
+  }
+  // R14: a context-too-long 400 that survived every failover candidate is a
+  // request-size limit — answer 413 request_too_large preserving upstream wording.
+  if (lastError instanceof UpstreamError && isContextTooLong(lastError)) {
+    throw new PayloadTooLargeError(contextTooLongMessage(lastError));
   }
   throw lastError;
 }

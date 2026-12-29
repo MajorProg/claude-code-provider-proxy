@@ -50,6 +50,8 @@ import {
   ProxyError,
   UnauthorizedError,
   UpstreamError,
+  UpstreamTimeoutError,
+  UpstreamUnreachableError,
 } from "./errors.ts";
 import {
   CredentialCooldownStore,
@@ -69,7 +71,7 @@ import {
   emptyRegistrySnapshot,
   renderRegistryHtml,
 } from "./http/registry-page.ts";
-import { preconnectOrigin, UpstreamRequestError } from "./http/upstream.ts";
+import { preconnectOrigin, toTransportError, UpstreamRequestError } from "./http/upstream.ts";
 import { buildZip, ZipLimitError } from "./http/zip.ts";
 import {
   type CaptureContext,
@@ -389,6 +391,12 @@ export function errorResponse(
       { status: 499 },
     );
   }
+  // Defense in depth (R15): the failover engine already converts a final
+  // UpstreamRequestError into a typed 504/502 error; any residual instance
+  // surfacing here is classified the same way instead of the generic 500.
+  if (err instanceof UpstreamRequestError) {
+    err = toTransportError(err);
+  }
   if (err instanceof ProxyError) {
     // Serving enrichment, same as the completion line: which key/model the
     // failing attempt used (read from the request context, when present).
@@ -677,6 +685,9 @@ export function mapErrorClass(err: unknown): ErrorClass | null {
   }
   if (err instanceof ProviderCooldownError) return "rate_limit";
   if (err instanceof PayloadTooLargeError) return "context_overflow";
+  if (err instanceof UpstreamTimeoutError || err instanceof UpstreamUnreachableError) {
+    return "network";
+  }
   if (err instanceof UpstreamRequestError) return "network";
   return null;
 }

@@ -589,13 +589,16 @@ describe("context-too-long failover", () => {
     }
   });
 
-  test("context-too-long exhaustion relays the last 400", async () => {
+  test("context-too-long exhaustion maps the final 400 to 413 request_too_large", async () => {
     const mock = installFetchMock([{ status: 400, text: CONTEXT_TOO_LONG_BODY }]);
     try {
       const res = await handler()(
         postMessages({ model: TIER, max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
       );
-      expect(res.status).toBe(400);
+      expect(res.status).toBe(413);
+      const body = (await res.json()) as { error?: { type?: string; message?: string } };
+      expect(body.error?.type).toBe("request_too_large");
+      expect(body.error?.message).toContain("Range of input length");
       expect(mock.requests).toHaveLength(3); // zai(2 keys) + alibaba(1 key)
     } finally {
       mock.restore();

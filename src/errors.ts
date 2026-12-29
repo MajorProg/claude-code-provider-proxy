@@ -175,6 +175,27 @@ export class UpstreamError extends ProxyError {
   }
 }
 
+/**
+ * 504 — the upstream never returned response headers before the timeout (R15).
+ * A typed transport failure so clients can distinguish a proxy/upstream timeout
+ * from a generic 500 and retry on a fresh connection.
+ */
+export class UpstreamTimeoutError extends ProxyError {
+  constructor(options?: { cause?: unknown }) {
+    super(504, "api_error", "Upstream timeout (upstream_timeout)", options);
+  }
+}
+
+/**
+ * 502 — the upstream was unreachable (DNS, connect, TLS, refused) before any
+ * HTTP status arrived (R15). Typed counterpart of the timeout error.
+ */
+export class UpstreamUnreachableError extends ProxyError {
+  constructor(options?: { cause?: unknown }) {
+    super(502, "api_error", "Upstream unreachable (upstream_unreachable)", options);
+  }
+}
+
 /** 500 — misconfiguration detected at startup or request time (DESIGN §10). */
 export class ConfigError extends ProxyError {
   constructor(message: string, options?: { cause?: unknown }) {
