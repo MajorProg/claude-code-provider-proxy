@@ -1,0 +1,24 @@
+{
+  "id": "7fb825a6-3566-40e0-967b-918ecaf4178f",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek-flash",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "We need answer exactly one word: OK. Need not more.",
+      "signature": "7fb825a6-3566-40e0-967b-918ecaf4178f"
+    },
+    { "type": "text", "text": "OK" }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 37,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 15,
+    "service_tier": "standard",
+    "output_tokens_details": { "thinking_tokens": 13, "safety_tokens": 0 }
+  }
+}

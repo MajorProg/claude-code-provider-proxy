@@ -1,0 +1,24 @@
+{
+  "id": "9e42d89d-2f0d-41b8-911b-8cb64f2feee6",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek-flash",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "We need answer exactly one word: OK. Need comply.",
+      "signature": "9e42d89d-2f0d-41b8-911b-8cb64f2feee6"
+    },
+    { "type": "text", "text": "OK" }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 37,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 14,
+    "service_tier": "standard",
+    "output_tokens_details": { "thinking_tokens": 12, "safety_tokens": 0 }
+  }
+}

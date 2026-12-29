@@ -1,0 +1,24 @@
+{
+  "id": "c51a2553-7f27-45ee-9075-f9b9d1829e9f",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek-flash",
+  "content": [
+    {
+      "type": "thinking",
+      "thinking": "The user wants me to reply with exactly one word: OK. I should just say OK.",
+      "signature": "c51a2553-7f27-45ee-9075-f9b9d1829e9f"
+    },
+    { "type": "text", "text": "OK" }
+  ],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 37,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 21,
+    "service_tier": "standard",
+    "output_tokens_details": { "thinking_tokens": 19, "safety_tokens": 0 }
+  }
+}

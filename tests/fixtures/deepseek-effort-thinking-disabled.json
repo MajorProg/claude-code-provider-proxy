@@ -1,0 +1,17 @@
+{
+  "id": "c33cf48d-ff13-4bc3-8760-2bf70717430d",
+  "type": "message",
+  "role": "assistant",
+  "model": "deepseek-flash",
+  "content": [{ "type": "text", "text": "OK" }],
+  "stop_reason": "end_turn",
+  "stop_sequence": null,
+  "usage": {
+    "input_tokens": 11,
+    "cache_creation_input_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "output_tokens": 1,
+    "service_tier": "standard",
+    "output_tokens_details": { "thinking_tokens": 0, "safety_tokens": 0 }
+  }
+}

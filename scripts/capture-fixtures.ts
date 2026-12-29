@@ -35,6 +35,16 @@
  *   - meta-messages.json         200 with output_config.effort "max"
  *   - meta-error-effort-400.json 400 for an invalid effort value
  *   - meta-error-thinking-disabled-400.json 400 for thinking:{type:"disabled"}
+ *   DeepSeek effort variants (DEEPSEEK_API_KEY + DEEPSEEK_CAPTURE_MODEL;
+ *   CAPTURE_DEEPSEEK_EFFORT_ONLY=1 captures only these — small non-streaming
+ *   requests against https://api.deepseek.com/anthropic/v1/messages; the model
+ *   id MUST come from DEEPSEEK_CAPTURE_MODEL, verified against /v1/models):
+ *   - deepseek-effort-default.json          {} (no effort field)
+ *   - deepseek-effort-low.json              {reasoning_effort:"low"}
+ *   - deepseek-effort-high.json             {reasoning_effort:"high"}
+ *   - deepseek-effort-max.json              {reasoning_effort:"max"}
+ *   - deepseek-effort-thinking-disabled.json {thinking:{type:"disabled"}}
+ *   - deepseek-effort-thinking-enabled.json  {thinking:{type:"enabled"}}
  *   z.ai error bodies (ZAI_API_KEY; CAPTURE_ZAI_ERRORS_ONLY=1 captures only
  *   these — minimal non-generating requests):
  *   - zai-error-401.json         401 from an intentionally invalid key
@@ -215,6 +225,52 @@ async function captureMeta() {
 }
 
 /**
+ * DeepSeek effort fixtures — small non-streaming requests on the Anthropic
+ * surface, one per effort/thinking variant. The native model id is supplied
+ * via DEEPSEEK_CAPTURE_MODEL (operator-verified against /v1/models; never
+ * hardcoded). Live probes/fixtures stay on the DeepSeek flash model only.
+ */
+async function captureDeepSeekEffort() {
+  const key = process.env.DEEPSEEK_API_KEY;
+  if (!key) throw new Error("need DEEPSEEK_API_KEY in env");
+  const model = process.env.DEEPSEEK_CAPTURE_MODEL;
+  if (!model) throw new Error("need DEEPSEEK_CAPTURE_MODEL in env (verified model id)");
+  const url = "https://api.deepseek.com/anthropic/v1/messages";
+  const variants: Array<{ name: string; extra: Record<string, unknown> }> = [
+    { name: "default", extra: {} },
+    { name: "low", extra: { reasoning_effort: "low" } },
+    { name: "high", extra: { reasoning_effort: "high" } },
+    { name: "max", extra: { reasoning_effort: "max" } },
+    { name: "thinking-disabled", extra: { thinking: { type: "disabled" } } },
+    { name: "thinking-enabled", extra: { thinking: { type: "enabled" } } },
+  ];
+  for (const { name, extra } of variants) {
+    const res = await realFetch(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-api-key": key,
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 64,
+        messages: [{ role: "user", content: "Reply with exactly one word: OK" }],
+        ...extra,
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      throw new Error(
+        `deepseek effort fixture "${name}" failed: HTTP ${res.status} ${text.slice(0, 500)}`,
+      );
+    }
+    writeFileSync(join(FIX, `deepseek-effort-${name}.json`), text);
+    console.log(`captured deepseek-effort-${name} (${text.length} bytes)`);
+  }
+}
+
+/**
  * z.ai error fixtures — minimal requests that fail WITHOUT generating tokens:
  *   401  intentionally invalid Authorization key (token-expired/incorrect body)
  *   400  code 1211 unknown model (valid key)
@@ -294,6 +350,11 @@ async function main() {
     await captureMeta();
     await new Promise((r) => setTimeout(r, 500));
     console.log("done (meta). Fixtures in tests/fixtures/");
+    return;
+  }
+  if (process.env.CAPTURE_DEEPSEEK_EFFORT_ONLY === "1") {
+    await captureDeepSeekEffort();
+    console.log("done (deepseek effort). Fixtures in tests/fixtures/");
     return;
   }
   if (process.env.CAPTURE_ZAI_ERRORS_ONLY === "1") {
