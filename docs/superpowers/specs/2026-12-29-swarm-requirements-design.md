@@ -1,0 +1,613 @@
+# Swarm requirements R1–R26 — design
+
+Date: 2026-12-29. Source: Gitea `chimera/chimera-swarm#1055` handoff (R1–R26, hard
+rules) + owner decisions (below). Repo base: `main` @ `e2ad057`.
+
+## Intent
+
+The Chimera swarm routes all role traffic through ccpp. The swarm requires
+routing/policy, reasoning-effort, context-limit, error-contract, measurement,
+security and operations guarantees from the proxy. This document turns the 26
+requirements into one shippable design.
+
+## Owner decisions (fixed)
+
+| ID | Decision |
+|----|----------|
+| H1 | Keep the four existing virtual tiers (Meta/Ember removed everywhere) **and** add `ds-max` / `ds-high` / `ds-low` tiers backed by DeepSeek provider clones with provider-default effort. |
+| H2 | Legal gate 2026-12-27: no Meta/Ember lane. DeepSeek and z.ai stay (development under conditions). |
+| H3 | Native TLS in ccpp (`Bun.serve` `tls`), no Caddy. |
+| H4 | The agent builds and rolls to `.90` after the full gate is green (with image/config/secret backups + rollback tag + live verification). |
+| R4/R5/R7 | Full effort implementation including provider defaults/DeepSeek clones. |
+| R23 | Separate admin listener on its own port with TLS and its own admin credential; inference keys never authorize management. |
+| R12 | Exact `countTokens` only near a limit (estimate ≥ 90 % of an applicable limit); otherwise estimate, and always record estimate + upstream-reported input tokens for calibration. |
+| Approach | Layered branches/PRs on `main`, each with green DoD (100 % line/function coverage) + independent subagent review; one production rollout at the end. |
+
+## Hard rules (from handoff)
+
+1. No Meta/Ember lane, not primary and not fallback (enforced in config + `blockedModels`).
+2. Secrets only as file paths (`${NAME_FILE}`, mode 0600, read at call time), never as env values.
+3. No capture by default: no prompts, bodies, headers or credentials logged.
+4. TLS on every listener.
+5. No model IDs in `src/` (config/tests only).
+6. Owner decisions above govern rollout; build/rollout only after full green gate.
+
+## Non-goals / anti-goals
+
+- No changes to the swarm itself (`chimera-swarm`), no Gitea writes.
+- Do not change existing tier names/reservations (`virtual.anthropic.global.{opus-like,sonnet-like,haiku-like,fable-like}` remain addressable and listed).
+- Do not keep body/prompt capture enabled in production; do not log content as part of the new metadata record.
+- Do not cache secrets at load time (must be read at call time for rotation).
+- No semantic response caching, no cost management.
+
+## Architecture overview (what changes)
+
+1. **Config & secrets** (`src/config.ts`, new `src/secrets.ts`): inbound keys
+   become objects, secret refs (`${NAME_FILE}`, `keyFile`), `blockedModels`,
+   per-provider `reasoning` capability, TLS config, admin config, declaration
+   support, version metadata.
+2. **Auth & listeners** (`src/server.ts`, `src/auth/inbound.ts`, `src/cli/*`):
+   inference listener vs admin listener, separate admin credential, TLS on both,
+   inference-key auth on `/v1/models` + new tier endpoint, `/status.json` admin.
+3. **Effort abstraction** (new `src/effort.ts`, `src/router.ts`,
+   `src/paths/passthrough.ts`, `src/paths/mantle.ts`): one ladder
+   `minimal|low|medium|high|xhigh|max`, provider-type capability, documented
+   mapping or explicit 400, DeepSeek `reasoning_effort` wire, precedence chain.
+4. **Limits & error contract** (`src/failover.ts`, `src/errors.ts`,
+   `src/paths/relay.ts`, `src/server.ts`, `src/http/upstream.ts`): per-key and
+   per-provider limits, exact count near limit, status-preserving errors,
+   504/502 transport split, Retry-After pinning, served-model header.
+5. **Telemetry** (`src/logging/*`, `src/server.ts`): always-on lightweight
+   request metadata row (independent of body capture), TTFB, estimated +
+   reported tokens, JSON logs with caller key label, metrics labels, capture
+   defaults off.
+6. **Ops** (`deploy/`, `docs/deploy-notes.md`, `docker-compose.yml`,
+   `Dockerfile`, `src/cli/*`): secret files/`*_FILE`, TLS cert files, config
+   declaration in repo, doctor validation, `--version`/health version+commit.
+
+## Detailed design
+
+### 1. Config schema (additive; existing configs keep loading with warnings)
+
+#### 1.1 Secrets (`src/secrets.ts`)
+
+New module owning secret references:
+
+```ts
+export type SecretRef =
+  | { readonly kind: "literal"; readonly value: string }
+  | { readonly kind: "env"; readonly envVar: string }          // legacy ${VAR}
+  | { readonly kind: "file"; readonly envVar: string; readonly path?: string };
+export type SecretInput = string | SecretRef;
+export function parseSecretInput(raw: string): SecretRef;
+export function readSecret(ref: SecretRef): { value: string | null; error?: string };
+export function resolveSecretString(raw: SecretInput): string | null; // call-time
+```
+
+Rules:
+- `${NAME_FILE}` in a secret position becomes `{kind:"file", envVar:"NAME_FILE"}`;
+  at call time the env var holds the file path, the file is read, trailing
+  `\r\n` stripped. `readSecret` refuses files with group/other permission bits
+  (`mode & 0o077 !== 0`) returning an error (and a rate-limited warn). Missing
+  env var/file → empty (missing-info degradation).
+- `keyFile` / `credentialFile` fields accept a literal path or `${VAR}` path
+  interpolation; the resolved path is read at call time under the same 0600
+  rule.
+- Plain `${VAR}` in a secret position remains supported for backward
+  compatibility but emits a load warning `legacy_env_secret` naming the var and
+  shows as a doctor warning. Literal secrets in config also produce a doctor
+  warning (allowed for local dev only).
+- `serializeConfig` preserves `${NAME_FILE}` / `${VAR}` refs verbatim; resolved
+  values are never persisted by UI save. `GET /api/config` remains display-only
+  resolved (admin-gated).
+- All credential reads happen at call time: inbound auth, discovery headers,
+  outbound auth resolution, Bedrock token minting. No load-time caching.
+
+Apply to: `providers.<id>.credential` / `credentials[].credential` (flat +
+`regions`), `providers.bedrock.credential`, `inboundAuth.keys[]`
+(`key` / `keyFile`), `admin.keys[]`, and provider clone pools.
+
+#### 1.2 Inbound keys (R11, R18, R6)
+
+```ts
+export interface InboundKeyEntry {
+  readonly label: string;                    // caller identity; derived "key-<sha256:8>" for legacy strings
+  readonly secret: SecretRef;                // from `key` or `keyFile`
+  readonly contextWindowTokens?: number;     // positive int; input-token ceiling for this key
+  readonly maxOutputTokens?: number;         // positive int; ceiling for request max_tokens
+  readonly defaultEffort?: ReasoningEffort;  // R6 per-key default
+}
+export interface InboundAuthConfig {
+  readonly keys: readonly InboundKeyEntry[]; // normalized; legacy strings accepted in raw config
+  readonly ephemeralKey?: true;
+}
+```
+
+- Raw `inboundAuth.keys` accepts strings (legacy: no label/limits; derived
+  label; empty/placeholder filtered as today) or objects
+  `{label, key|keyFile, contextWindowTokens?, maxOutputTokens?, defaultEffort?}`
+  (exactly one of `key`/`keyFile`; label non-empty, unique across keys).
+- `authenticateInbound(headers, keys)` resolves secrets at request time, does
+  constant-time compare over all entries, and returns the matched
+  `InboundKeyEntry` (throws `UnauthorizedError` otherwise). Callers thread the
+  entry into request context: `callerKeyLabel = entry.label`.
+- Ephemeral key (no usable key configured) becomes a labeled entry
+  `{label:"ephemeral", secret:{kind:"literal", ...}}`; marker preserved.
+- Serialization: legacy string entries without extras round-trip as strings;
+  objects round-trip as objects with refs restored.
+
+#### 1.3 `blockedModels` (R2)
+
+Top-level optional `blockedModels: readonly string[]` — glob patterns (`*` any
+sequence, `?` one char) matched against full canonical ids. New helper
+`isBlockedCanonicalId(id, globs)` in `src/model/blocklist.ts` (compiled cache;
+max pattern length 256; invalid type fails fast; empty array allowed).
+Enforcement:
+- `route()` / `routeCandidates()` reject a blocked candidate with
+  `ModelNotFoundError("Model \"<id>\" is blocked by configuration")`.
+- `virtualTierStatuses`, failover candidate expansion, `/v1/models` and
+  `/v1/tiers` omit/filter blocked candidates and record a skip reason.
+- Catalog discovery filters blocked models out of listings.
+- Config load warns when `virtualModels` references a blocked candidate or a
+  blocked pattern matches a configured provider's canonical prefix.
+
+#### 1.4 Provider reasoning capability (R4–R7)
+
+New `src/effort.ts`:
+
+```ts
+export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export const REASONING_EFFORT_LADDER: readonly ReasoningEffort[] = ["minimal","low","medium","high","xhigh","max"];
+
+export type ReasoningWire = "none" | "output_config" | "anthropic_reasoning_effort" | "openai_reasoning_effort";
+
+export interface ProviderReasoningConfig {
+  readonly wire: ReasoningWire;                      // declared capability
+  readonly effortMap?: Readonly<Partial<Record<ReasoningEffort, ReasoningEffort>>>; // canonical→wire level (null = reject)
+  readonly defaultEffort?: ReasoningEffort;          // R5 provider default
+  readonly thinkingDisabled?: "passthrough" | "to-low" | "reject";
+}
+```
+
+Raw provider field `reasoning: { wire, effortMap?, defaultEffort?, thinkingDisabled? }`
+on external providers. Built-in documented defaults by `wire` when the block is
+present (`effortMap` omitted):
+- `output_config`: identity map `low..max`; `minimal` maps to `low` (R7); levels
+  allowed on the wire: `low|medium|high|xhigh|max`; `thinkingDisabled:"to-low"`
+  maps `thinking:{type:"disabled"}` to `output_config.effort:"low"` unless an
+  explicit client effort exists.
+- `anthropic_reasoning_effort` (DeepSeek anthropic wire): map
+  `{minimal:low, low:low, medium:high, high:high, xhigh:max, max:max}`; emits
+  top-level `reasoning_effort`; `thinking.type` (`enabled|disabled`) is passed
+  through verbatim; `output_config` is always removed from the outbound body;
+  `ccpp_reasoning_effort` always removed.
+- `openai_reasoning_effort` (z.ai `zaiWire`): map
+  `{minimal:low, low:low, medium:high, high:high, xhigh:max, max:max}` to
+  `reasoning_effort` (same as existing zaiWire mapping, plus minimal→low).
+- `none`: no effort wire. Explicit client effort control (`ccpp_reasoning_effort`
+  or `output_config.effort`) is **rejected** with 400
+  `invalid_request_error` naming the provider and "reasoning effort is not
+  supported"; `output_config` non-effort fields keep existing stripping rules.
+
+Backward compatibility: the old flags (`passthroughOutputConfig`,
+`mapThinkingDisabledToLow`, `defaultOutputConfigEffort`) map internally to the
+equivalent `ProviderReasoningConfig` when `reasoning` is absent (Meta behavior
+unchanged); new configs should prefer `reasoning`. `zaiWire` keeps implying
+`openai_reasoning_effort` unless `reasoning.wire` explicitly overrides.
+
+Routing/processing:
+- `RouteTarget` carries the resolved `ProviderReasoningConfig` (one capability
+  object from router) plus the inbound-key `defaultEffort`.
+- One shared preprocessor `applyReasoningControls(body, capability, defaults, ctx)`
+  used by passthrough and mantle (zaiWire) replaces the scattered per-path
+  effort branches. It returns `{body, effectiveEffort?}` or throws
+  `BadRequestError` for unsupported/invalid controls (400).
+- Precedence: valid client `output_config.effort` > valid `ccpp_reasoning_effort`
+  > inbound-key `defaultEffort` > provider `reasoning.defaultEffort` > none.
+  Invalid ladder values in either client field → 400 (not silently ignored).
+  `thinkingDisabled` policy applies only when no explicit effort was chosen.
+- `minimal` is accepted everywhere in the client ladder; providers lacking it
+  map to `low` per the documented map.
+- `extractRequestTelemetry` records the client effort plus the effective emitted
+  effort (new `effectiveEffort` telemetry field).
+
+#### 1.5 Server TLS + admin listener (R23, R25)
+
+```ts
+export interface TlsConfig { readonly certFile: string; readonly keyFile: string; }
+// ProxyConfig:
+readonly server: { host: string; port: number; tls?: TlsConfig };
+readonly admin?: {
+  readonly port: number;          // default 8788
+  readonly host?: string;         // default: same bind resolution as server
+  readonly tls?: TlsConfig;       // default: inherit server.tls
+  readonly keys: readonly AdminKeyEntry[]; // {label, key|keyFile}
+};
+```
+
+- Paths in `certFile`/`keyFile` may be `${ENV}` references to path env vars
+  (not secret values); files read at boot (TLS cert/private-key paths are not
+  secret values; private key file should be 0600 and is checked like secrets).
+- Inference listener (`PORT`, default 8787) serves only:
+  `POST /v1/messages`, `POST /v1/messages/count_tokens`,
+  `GET /v1/models` (inference key required), `GET /v1/tiers` (inference key
+  required, new), `HEAD|GET /api/hello` (public: HEAD 204; GET JSON
+  `{status:"ok", version, commit}`). Everything else → 404.
+- Admin listener (`ADMIN_PORT` env override, default `admin.port` = 8788) serves
+  the entire management surface: HTML shells, `/status.json`,
+  `/api/config*`, `/api/providers/status`, `/api/logs/*`, `/api/chat`,
+  `/metrics`, `/healthz` (HEAD/GET `/api/hello` too). All management API routes
+  authenticate against `admin.keys` only; inference keys are rejected.
+  `/status.json` and `/v1/models` are no longer public on any listener.
+  Admin requires TLS (admin.tls or server.tls); if neither is configured, the
+  admin listener is not started and management routes return 404 on the
+  inference listener (refuse to serve admin over plaintext).
+- `ADMIN_HOST` env override mirrors `HOST`; `resolveBindHost` applies to both.
+- HTTP/HTTPS: when TLS is configured the server logs `https://` and workers for
+  CLI/healthcheck use HTTPS. Without server.tls (local dev) the inference
+  listener stays HTTP with a load warning + doctor warning; production
+  declaration always sets TLS.
+- CLI: `.env` gains `ADMIN_PORT`, `CCPP_ADMIN_URL` (optional override),
+  `CCPP_TLS_CA_FILE` (CA bundle for self-signed/private CA). `status`, `ping`,
+  `doctor`, `config-claude` talk to the admin listener over HTTPS with the admin
+  key read at call time from `ADMIN_KEY_FILE` (file path in `.env`).
+  Web UI prompt says "admin key"; storage key stays `ccpp_admin_key`.
+- `setup` generates `secrets/proxy_inbound_key` and `secrets/admin_key` (0600)
+  and writes `PROXY_INBOUND_KEY_FILE` / `ADMIN_KEY_FILE` to `.env`; legacy
+  `PROXY_INBOUND_KEY` env continues to work with a warning. `config-claude`
+  reads the effective key from file or env.
+- CSRF checks remain on `POST /api/config` and `POST /api/chat` (admin
+  listener).
+
+#### 1.6 Health/version (R26)
+
+- New `src/version.ts`: `VERSION` from `package.json` (import) and `COMMIT` from
+  env `CCPP_COMMIT` or, if absent, `git rev-parse --short HEAD` at startup
+  (cached; `"unknown"` in containers without build args).
+- `GET /api/hello` returns `{status:"ok", version, commit}` (HEAD 204 unchanged;
+  healthcheck still HEAD).
+- CLI `--version` (and `ccpp version`) prints `ccpp <version> (<commit>)`.
+- Dockerfile accepts build args `CCPP_VERSION`/`CCPP_COMMIT` and bakes them as
+  ENV.
+
+### 2. Limits & exact counting (R9–R12, R13)
+
+- **Trust-boundary key limits** (in `dispatchMessages`, before routing/upstream):
+  - Resolve matched inbound key entry; at least one of `authenticateInbound`
+    and error rendering know `callerKeyLabel`.
+  - `assertKeyLimits(parsed, keyEntry, estimatedInputTokens)`:
+    - if `keyEntry.contextWindowTokens !== undefined && estimate > limit` →
+      `PayloadTooLargeError` (413 `request_too_large`) message contains key
+      label, estimate and limit, e.g.
+      `Request exceeds contextWindowTokens of key "compliance" (estimated 200123 tokens, limit 200000)`.
+    - if `keyEntry.maxOutputTokens !== undefined && typeof parsed.max_tokens === "number" && parsed.max_tokens > limit` → 400
+      `invalid_request_error` naming label + limit.
+    - if `max_tokens` is absent and `assertMaxTokens` requires it: unchanged.
+- **Per-provider window guard** (existing, R9): `contextWindows` on every
+  configured external provider in the live declaration (DeepSeek + clones:
+  `[{"pattern":"^deepseek-","tokens":600000}]`; other providers: verified
+  documented windows per provider, values recorded in AGENTS.md). Guard checks
+  estimate before dispatch as today; when all candidates are skipped → 413.
+- **Exact count near limit (R12)**: per candidate attempt inside
+  `executeWithFailover`'s `exec`, before posting the message body, when
+  `canCountTokens(target)` and the estimate is ≥ 90 % of an applicable limit
+  (key `contextWindowTokens` or target `contextWindowTokens`):
+  call the provider's count_tokens surface (shared helper extracted from
+  `dispatchCountTokens`) once per candidate; record `exactInputTokens`; enforce
+  the surviving limit:
+  - exact > key limit → 413 immediately (no message call, no further candidates).
+  - exact > provider window → treat candidate as context-skipped (continue);
+    if all candidates skipped → 413 naming the exact count.
+  - count_tokens failure (401/403/429/transport) → fail over/ignore? Per
+    candidate: if the exact-count call itself fails with a transport/upstream
+    error, fall back to the estimate (do not block the request) and log a
+    warning; auth errors still surface through the normal message attempt.
+  - Providers without countTokens never invoke it.
+  Exact count only runs on the messages path (never count_tokens requests).
+- **R13**: fix `config.example.jsonc` line 95 comment to `ceil(bytes / 2) × 1.1`
+  (matching `estimateInputTokensFromBytes`), and scan for other `/4` mentions.
+
+### 3. Error contract (R14–R16, R22)
+
+- **R14**: add `tests/error-contract.test.ts` pinning:
+  - upstream 402 → client HTTP 402, body `Upstream 402`;
+  - upstream 429 / 500 / 502 / 503 / 504 → same status, `Upstream <status>`;
+  - 400 with context-too-long wording (captured fixture) after failover
+    exhausts → 413 `request_too_large` (map final `isContextTooLong` errors via
+    `PayloadTooLargeError`; message preserves upstream wording);
+  - guard overflow (key/provider) → 413 `request_too_large`;
+  - upstream body raw is never forwarded in the client body, only logged.
+- **R15**: new typed errors in `src/errors.ts`:
+  - `UpstreamTimeoutError` → status 504, type `api_error`, message
+    `Upstream timeout (upstream_timeout)`.
+  - `UpstreamUnreachableError` → status 502, type `api_error`, message
+    `Upstream unreachable (upstream_unreachable)`.
+  Classification of final `UpstreamRequestError` (walking `cause` chain):
+  timeout when any cause is an abort/timeout carrying the header-timeout
+  message or `TimeoutError`; unreachable for DNS/connect/TLS/refused.
+  Client-disconnect abort keeps 499 handling. Failover still treats
+  `UpstreamRequestError` as eligible and fails over; only the final surfaced
+  error is typed. `mapErrorClass` maps both to `network`.
+- **R16**: pin with tests: direct provider and virtual tier with every pool key
+  in cooldown → 429 + `Retry-After` integer seconds equal to earliest
+  reinstatement (ceil), both on message path and count_tokens path; behavior
+  unchanged otherwise.
+- **R22**: successful `/v1/messages` responses carry
+  `x-ccpp-served-model: <served canonical id>` (streaming and non-streaming;
+  built by copying the final `Response` with the added header, preserving body
+  stream). Errors do not carry it. `/api/chat` responses carry it too.
+
+### 4. Telemetry & logging (R17–R21)
+
+#### 4.1 JSON logs (R19, R18)
+
+- `src/logging/logger.ts` emits one JSON object per line:
+  `{"ts":"<ISO>","level":"info","msg":"request completed", ...fields}` to
+  stdout/stderr by level. API stays `logger.info(msg, fields)`.
+- Request-scoped enrichment: `logger` merges context from
+  `request-context.ts` (AsyncLocalStorage) when present: `requestId` and
+  `callerKeyLabel` (field name `keyLabel`) are added automatically to every
+  request-scoped line unless overridden; serving provider key remains `key`
+  (`provider/label`) on completion/failover/error lines. Never log secrets,
+  headers, bodies, prompts.
+- Tests parse JSON lines and assert shape + enrichment.
+
+#### 4.2 Always-on request metadata record (R17, R10, R20)
+
+- New SQLite table via `CREATE TABLE IF NOT EXISTS` (no column migration):
+
+```sql
+CREATE TABLE IF NOT EXISTS request_metadata (
+  request_id TEXT PRIMARY KEY,
+  requested_at TEXT NOT NULL,
+  responded_at TEXT,
+  session_id TEXT,
+  caller_key_label TEXT NOT NULL,
+  serving_key_label TEXT,
+  model_requested TEXT NOT NULL,
+  model_served TEXT,
+  provider TEXT,
+  tier TEXT,                       -- virtual tier name or NULL when direct
+  status INTEGER,
+  error_class TEXT,
+  input_tokens INTEGER,
+  output_tokens INTEGER,
+  cache_read_tokens INTEGER,
+  cache_creation_tokens INTEGER,
+  thinking_tokens INTEGER,
+  estimated_input_tokens INTEGER,
+  exact_input_tokens INTEGER,
+  ttfb_ms INTEGER,
+  latency_ms INTEGER,
+  failover_attempts INTEGER NOT NULL DEFAULT 0,
+  streamed INTEGER,
+  backend TEXT,
+  translation_path TEXT
+);
+```
+
+- One row per authenticated inference request (`POST /v1/messages` and
+  `/api/chat`), success or error, whenever `logging.enabled` is true —
+  **independent of `logging.capture.*`** (works with all capture modules off).
+  Request-id is the server `requestId`; no prompt/body/header content is stored.
+- Recording path: when `logging.enabled`, the response is wrapped by a
+  lightweight, non-buffering observer (`src/logging/request-metadata.ts`) that
+  tees the response stream, extracts ONLY usage/stop_reason/first-chunk time
+  (same Anthropic SSE/JSON parsing helpers as capture), and enqueues the
+  metadata row through the existing writer worker (new metadata job kind,
+  flushed by the same batch timer; graceful shutdown flushes). Client response
+  and backpressure unchanged. When `chatTurns` capture is also enabled, the
+  same tee feeds both turn capture and metadata (no double tee). On dispatch
+  error, the server records a metadata row with status/error class and null
+  usage/ttfb.
+- Fields populated:
+  - `caller_key_label` from authenticated inbound key; `serving_key_label`
+    from pool identity; `model_requested` = canonical requested id;
+    `model_served` = canonical served candidate; `provider`, `backend`,
+    `translation_path`; `tier` = requested tier name when virtual;
+  - `status` = client response status; `error_class` same mapping as failure
+    turns; `failover_attempts` = attempts − 1;
+  - usage: `input_tokens`, `output_tokens`, `cache_read_tokens`,
+    `cache_creation_tokens` (new extraction from `cache_creation_input_tokens`),
+    `thinking_tokens`;
+  - `estimated_input_tokens`: the guard estimate (`estimateInputTokensFromBytes`
+    of the guard bytes); `exact_input_tokens`: set only when R12 near-limit
+    countTokens ran;
+  - `ttfb_ms`: ms from request receipt (`requestedAt`) to the first response
+    body chunk passed to the client (JSON body or first SSE chunk); null on
+    error with no body;
+  - `latency_ms`: request receipt to response completion;
+  - `requested_at`/`responded_at`; `session_id`; `streamed`.
+- New read API on admin listener: `GET /api/logs/metadata?days=7&key=&tier=`
+  returns `{days, rows, byKey: [{keyLabel, requests, inputTokens,
+  outputTokens, cacheReadTokens, cacheCreationTokens, thinkingTokens,
+  avgEstimatedInputTokens, avgInputTokens, avgTtfbMs, errors}]}`; `LogStore`
+  exposes `listRequestMetadata` / `requestMetadataSummary`.
+- Turn capture (existing `turns`/`turn_telemetry`) keeps working when
+  `chatTurns` is on; add `cacheCreationTokens` extraction there too.
+
+#### 4.3 Metrics (R18–R20)
+
+Extend `MetricsRegistry` (in-memory, bounded):
+- `ccpp_requests_total{provider,model,status,key_label,tier}` where
+  `key_label` = caller key label, `tier` = virtual tier name or `direct`.
+  Existing (provider, model) admission/cap stays; additionally bound distinct
+  (key_label, tier) combinations per request family at 100 (overflow
+  `other`/`other`) so cardinality cannot grow unboundedly.
+- Token counters add `key_label` and `tier` labels (same bounded admission).
+- New global TTFB pair: `ccpp_ttfb_ms_sum` / `ccpp_ttfb_ms_count` (only finite
+  non-negative observations counted), plus `ccpp_request_latency_ms_sum/count`
+  remains (one definition: time-to-response/completion).
+- Metadata observer feeds TTFB/usage/metrics; the server completion hook
+  continues as single owner of request/latency/failover counters (avoid double
+  counting when capture/metadata observer also completes — define metrics
+  recording exclusively in the completion hook plus TTFB/usage from the
+  observer; update tests accordingly).
+- `/metrics` remains admin-listener gated (admin key).
+
+#### 4.4 Capture defaults (R21)
+
+- `DEFAULT_LOG_CAPTURE = { systemPrompts: false, chatTurns: false, upstreamErrors: false }`.
+- `config.example.jsonc` capture block all false + updated comment; test
+  defaults updated.
+- Production declaration sets `logging.enabled: true`, capture all false.
+
+### 5. Tier endpoint + models listing (R1, R2, R3)
+
+- `/v1/models` (inference-key gated):
+  - canonical model ids as today (blocked models filtered);
+  - virtual entries keep `id` + `aliasOf` (current resolution, null when none)
+    and gain `candidates` (config order, blocked excluded),
+    `available` (routable candidates in config order), `reasons` (parallel to
+    candidates for unavailable ones).
+- New `GET /v1/tiers` (inference-key gated): `{ tiers: [{ name, candidates,
+  available, resolution, reasons }] }` in config order for drift checks
+  (R3).
+- `virtualTierStatuses` powers both; `/status.json` (admin) keeps its view.
+- Tier addresses `virtual.anthropic.global.{opus-like,sonnet-like,haiku-like,fable-like}`
+  remain (R1).
+
+### 6. Ops: declaration, doctor, deploy notes, version (R26)
+
+- **Declaration**: `deploy/config.jsonc` in the repo, secret-free (all secrets
+  via `${*_FILE}` / `keyFile` path refs; non-secret URLs/paths from env refs or
+  literals). `.90`'s `/volume1/docker/ccpp/config.local.jsonc` is a copy of the
+  declaration (rollout copies it after backup; compose still mounts
+  `config.local.jsonc`).
+  Declaration contents:
+  - providers: bedrock, deepseek (+ `reasoning` capability
+    `anthropic_reasoning_effort`), clones `deepseek-max`/`deepseek-high`/
+    `deepseek-low` (same baseUrl/modelsUrl/credential, `reasoning.defaultEffort`
+    max/high/low), eurouter, gemini, mistral, zai (zaiWire + reasoning);
+    **no meta provider**;
+  - `blockedModels: ["meta.*", "*muse-ember*"]`;
+  - `virtualModels`:
+    - `sonnet-like`: [`deepseek.anthropic.global.deepseek-flash`]
+    - `haiku-like`: [`deepseek.anthropic.global.deepseek-flash`]
+    - `opus-like` / `fable-like`: [`zai.anthropic.global.glm-5.4`,
+      `deepseek.anthropic.global.deepseek-flash`,
+      `eurouter.openai.global.kimi-k3.1-pro`]
+    - `ds-max` / `ds-high` / `ds-low`: the matching clone's
+      `deepseek-*` + `deepseek-flash` canonical id
+  - `contextWindows` on every external provider (DeepSeek + clones 600000;
+    others with verified documented windows recorded in AGENTS.md);
+  - `inboundAuth.keys`: owner key (legacy `PROXY_INBOUND_KEY_FILE`, no limits)
+    + role keys with labels/limits/defaultEffort from the handoff matrix:
+    orchestrator 400000/high, worker-1..3 400000/high, security-review
+    300000/max, code-review 300000/max, reliability 300000/high, ai-review
+    256000/high, design 256000/high, improver 256000/high, compliance
+    200000/high, performance 256000/low — each `keyFile:
+    "${CCPP_KEY_<ROLE>_FILE}"` (paths only);
+  - `admin`: port 8788, owner admin key file ref, TLS inherited;
+  - `server.tls`: cert/key file refs; `server.port` 8787;
+  - `logging`: enabled true, capture all false, dir `./logs`.
+- **Compose/env**: compose passes only `*_FILE` path variables (never secret
+  values) + non-secret settings; mounts `./secrets:/app/secrets:ro` and
+  `./tls:/app/tls:ro`; publishes inference port and admin port on `${BIND_IP}`
+  + `127.0.0.1`; healthcheck probes HTTPS `/api/hello` HEAD (loopback, CA
+  aware / TLS options) and remains 2xx-only. `.env.example` documents
+  `*_FILE` vars, `ADMIN_PORT`, `CCPP_TLS_CA_FILE`, `CCPP_COMMIT`.
+- **Doctor**: validates the effective config (existing checks) plus:
+  - secret file refs: file exists, readable, mode 0600/0400, no legacy
+    `${VAR}` secrets (warning), no literal secrets in the declaration
+    (warning), missing env/file (warning/error);
+  - TLS files present/readable when TLS configured; warning when missing;
+  - admin configured with TLS and admin keys;
+  - external providers without `contextWindows` (warning);
+  - `blockedModels` matches in `virtualModels` (warning);
+  - `--config <path>` flag validates a specific declaration file with the
+    process env (for pre-deploy checks on a laptop).
+- **Deploy notes**: `docs/deploy-notes.md` with a dated entry per change
+  (what changed, config/secret/TLS prerequisites, backup/rollback tag, live
+  verification commands/results). Every PR in this program adds/updates an
+  entry; the rollout entry records .90 backup tags and verification.
+- **AGENTS.md**: update verified facts (DeepSeek effort ladder verified live,
+  new config fields, TLS/admin, secrets, metadata, metrics labels, error
+  classes) and remove Meta/Ember from example tiers.
+
+### 7. Rollout to `.90` (H4, at the end only)
+
+1. Full gate green on `main` (`format`, `typecheck`, `lint`, `test:coverage`,
+   independent review).
+2. Backups on `.90`: current image tag → rollback tag; config backup; `.env`
+   backup; `~/.claude/settings.json` backup (local).
+3. Migrate secrets: read current `.env` provider/inbound values on `.90`
+   (never printed), write to `/volume1/docker/ccpp/secrets/*` mode 0600, write
+   `*_FILE` paths into `.env` (only paths), generate admin key file + role key
+   files; generate/install TLS cert+key (private CA + server cert for
+   `192.168.1.90`; CA cert placed where clients trust it).
+4. Copy `deploy/config.jsonc` → `.90:/volume1/docker/ccpp/config.local.jsonc`
+   (backup existing), sync compose/Dockerfile changes, build new image with
+   `CCPP_VERSION`/`CCPP_COMMIT` build args.
+5. Update local `~/.claude/settings.json`: base URL `https://192.168.1.90:8787`,
+   trust CA (`NODE_EXTRA_CA_CERTS=<ca path>`), keep existing token (same
+   `PROXY_INBOUND_KEY_FILE` content), `ENABLE_TOOL_SEARCH=true`; backup first.
+6. Restart, verify live:
+   - health `/api/hello` reports version+commit over HTTPS;
+   - `/v1/models` + `/v1/tiers` with inference key show tier candidate lists;
+     unauthenticated `/status.json` on inference + admin rejected (401 on
+     admin, 404/401 on inference);
+   - 413 over 600000 estimated tokens (deepseek) and over each role-key band
+     (with that key); below-limit request succeeds on deepseek;
+   - metadata row present per request with capture off; `/api/logs/metadata`
+     shows rows; logs JSON with keyLabel; `/metrics` labels;
+   - `x-ccpp-served-model` header present;
+   - `docker inspect` environment shows only `*_FILE` names (no secret
+     values);
+   - DeepSeek effort levels live via `ds-high`/`ds-low`/`ds-max` clone tiers
+     (check request accepted, effective effort logged);
+   - existing sessions (sonnet/haiku/opus/fable) work; WebSearch/WebFetch
+     checked (note: with Meta/Ember removed, server-side `web_search` has no
+     supporting provider unless DeepSeek supports it — verify and report
+     honestly; do not re-enable Meta);
+   - logs contain no prompts/bodies.
+7. Record deploy note; rollback procedure if any check fails.
+
+## Risks / constraints to verify during build
+
+- **DeepSeek `reasoning_effort` live behavior**: verify before finalizing
+  mapping (small live probe on the anthropic surface, `DEEPSEEK_API_KEY`);
+  capture fixtures for effort responses (`scripts/capture-fixtures.ts` gains a
+  DeepSeek effort mode). If DeepSeek rejects a mapped value, record the real
+  behavior and adjust the documented ladder (no silent drop).
+- **Bun native TLS**: verify `Bun.serve({tls:{cert,key}})` and HTTPS healthcheck
+  fetch options on the pinned Bun 1.4.5; ensure `HEALTHCHECK` works without
+  external tools.
+- **WebSearch loss**: Meta was the only verified provider for server-side
+  `web_search`; after banning Meta the `haiku-like` tier routes to DeepSeek.
+  Verify what DeepSeek does with `web_search`/`web_fetch` tools; if it rejects
+  or cannot execute them, report the consequence (do not re-enable Meta and do
+  not fake tool executions). A clean 400/typed rejection is acceptable per R4,
+  but WebSearch capability may effectively be unavailable.
+- **Cardinality**: metrics label additions bounded and tested.
+- **Coverage gate**: every new module 100 % line/function; allowlist only for
+  provably unreachable defense with stale-mask self-check.
+- **Existing production logs**: `.90` has historical captured prompts/bodies
+  from before R21; rollout does not delete them without owner instruction
+  (note in deploy note).
+
+## Test plan (summary)
+
+- Hermetic (fetch mock + captured fixtures): blocklist globs, inbound key
+  objects/limits/labels, secret refs incl. 0600 rejection and call-time
+  rotation, effort translation tables incl. minimal/unsupported 400/precedence,
+  DeepSeek wire bodies (fixtures replayed), error contract statuses/504/502/
+  413/Retry-After, metadata table rows/independent-of-capture, TTFB, JSON log
+  format + keyLabel enrichment, metrics labels/bounds, tier endpoint, admin vs
+  inference listener auth, TLS config validation, doctor checks, config
+  serialization round-trips (`${NAME_FILE}`, key objects), version/health.
+- Live (RUN_LIVE=1, gated per key): `tests/deepseek.test.ts` effort ladder per
+  level (minimal/low/medium/high/xhigh/max) + default clone behavior; existing
+  provider suites unchanged; TLS smoke on `.90` during rollout.
+- DoD per package: `bun run format && bun run typecheck && bun run lint &&
+  bun run test:coverage` green, then independent review subagent.
+
+## Open items for the implementation plan (builder may decide)
+
+- Exact writer-worker job shape for metadata (new job union member vs separate
+  queue) — must preserve ordering/flush/shutdown semantics and 100 % coverage.
+- Exact `--config` doctor flag wiring and CLI `version` alias naming.
+- Concrete verified `contextWindows` values for non-DeepSeek external providers
+  (research provider docs; record sources in AGENTS.md/config comment).
+- `x-ccpp-served-model` header on `/api/chat` and metadata endpoint query
+  parameter validation details.
