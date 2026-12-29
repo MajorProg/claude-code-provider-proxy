@@ -6,9 +6,21 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadConfig, saveConfig, serializeConfig, validateConfig } from "../src/config.ts";
+import {
+  loadConfig,
+  preserveSecretRefsFrom,
+  saveConfig,
+  serializeConfig,
+  validateConfig,
+} from "../src/config.ts";
 import { Catalog } from "../src/model/catalog.ts";
-import { createFetchHandler, type Runtime } from "../src/server.ts";
+import {
+  buildRuntime,
+  createFetchHandler,
+  performConfigReload,
+  type Runtime,
+} from "../src/server.ts";
+import { installFetchMock } from "./helpers/fetch-mock.ts";
 
 const ENV = {
   PROXY_INBOUND_KEY: "inbound-secret-abc123",
@@ -963,5 +975,300 @@ describe("serializeConfig secret refs + inbound key objects", () => {
     expect(written).toContain("${PROVIDER_KEY}");
     expect(written).not.toContain("bedrock-display-secret");
     expect(written).not.toContain("sk-env-display-secret");
+  });
+});
+
+describe("preserveSecretRefsFrom — display→save secret ref preservation", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "ccpp-preserve-refs-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("restores refs for bedrock/provider/pool/region/flatfile/inbound entries and keeps changed values", async () => {
+    const bedrockPath = join(dir, "bedrock-ref.key");
+    writeFileSync(bedrockPath, "bedrock-secret-value\n");
+    chmodSync(bedrockPath, 0o600);
+    const keyPath = join(dir, "swarm-ref.key");
+    writeFileSync(keyPath, "swarm-secret-value\n");
+    chmodSync(keyPath, 0o600);
+    const env = {
+      BEDROCK_FILE: bedrockPath,
+      POOL_KEY: "pool-env-secret",
+      REGION_KEY: "region-env-secret",
+      PROXY_INBOUND_KEY: "legacy-env-secret",
+    };
+    const configPath = join(dir, "preserve.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        server: { host: "127.0.0.1", port: 8787 },
+        inboundAuth: {
+          keys: [
+            "${PROXY_INBOUND_KEY}",
+            { label: "env-key", key: "${POOL_KEY}", defaultEffort: "high" },
+            { label: "swarm", keyFile: keyPath },
+            { label: "literal-key", key: "literal-inbound" },
+          ],
+        },
+        primaryRegion: "us",
+        profilePreference: "global",
+        refreshIntervalMinutes: 60,
+        claudeFallbackToMantle: false,
+        regions: [{ key: "us", awsRegion: "us-east-1" }],
+        providers: {
+          bedrock: {
+            credential: "${BEDROCK_FILE}",
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+            },
+          },
+          zai: {
+            type: "anthropic",
+            credentials: [
+              { credential: "${POOL_KEY}", label: "primary" },
+              { credential: "literal-secondary", label: "secondary" },
+            ],
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+          alibaba: {
+            type: "anthropic",
+            credential: "provider-key",
+            auth: "x-api-key",
+            countTokens: true,
+            regions: {
+              "ap-southeast-1": {
+                hostTemplate: "dashscope-intl.aliyuncs.com",
+                modelsUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+                credentials: [{ credential: "${REGION_KEY}", label: "token-plan" }],
+              },
+              "eu-central-1": {
+                hostTemplate: "dashscope-intl.aliyuncs.com",
+                modelsUrl: "https://dashscope-intl.aliyuncs.com/compatible-mode/v1/models",
+              },
+            },
+          },
+          flatfile: {
+            type: "anthropic",
+            credentialFile: keyPath,
+            auth: "bearer",
+            baseUrl: "https://flat.example.com",
+            countTokens: false,
+            modelsUrl: "https://flat.example.com/v1/models",
+          },
+        },
+        logging: {
+          enabled: false,
+          dir: join(dir, "logs"),
+          systemDir: "system",
+          sessionDir: "sessions",
+        },
+        chatPage: { enabled: false },
+      }),
+    );
+    const current = await loadConfig(configPath, env);
+    const display = serializeConfig(current, env, { resolveSecrets: true }) as {
+      providers: Record<string, Record<string, unknown>>;
+      inboundAuth: { keys: unknown[] };
+    };
+    expect(display.providers.bedrock?.credential).toBe("bedrock-secret-value");
+    expect(display.inboundAuth.keys[0]).toBe("legacy-env-secret");
+
+    // Simulate UI edits: reorder + append a pool entry, add a provider, add an inbound key.
+    const zai = display.providers.zai as { credentials: Record<string, unknown>[] };
+    const primaryEntry = zai.credentials[0] as Record<string, unknown>;
+    const secondaryEntry = zai.credentials[1] as Record<string, unknown>;
+    zai.credentials = [
+      secondaryEntry,
+      primaryEntry,
+      { credential: "new-tertiary", label: "tertiary" },
+    ];
+    display.providers.fresh = {
+      type: "anthropic",
+      credential: "fresh-key",
+      auth: "bearer",
+      baseUrl: "https://fresh.example.com",
+      countTokens: false,
+      modelsUrl: "https://fresh.example.com/v1/models",
+    };
+    display.inboundAuth.keys.push({ label: "new-key", key: "new-inbound-secret" });
+
+    const next = validateConfig(display);
+    const restored = preserveSecretRefsFrom(current, next, env);
+    expect(restored.providers.bedrock?.credential).toEqual({
+      kind: "file",
+      envVar: "BEDROCK_FILE",
+    });
+    const restoredZai = restored.providers.external.zai;
+    const byLabel = (label: string) => restoredZai?.credentials.find((e) => e.label === label);
+    expect(byLabel("primary")?.credential).toEqual({ kind: "env", envVar: "POOL_KEY" });
+    expect(byLabel("secondary")?.credential).toBe("literal-secondary");
+    expect(byLabel("tertiary")?.credential).toBe("new-tertiary");
+    expect(restored.providers.external.alibaba?.regions?.["ap-southeast-1"]?.credentials).toEqual([
+      { credential: { kind: "env", envVar: "REGION_KEY" }, label: "token-plan" },
+    ]);
+    expect(restored.providers.external.alibaba?.regions?.["ap-southeast-1"]?.credential).toEqual({
+      kind: "env",
+      envVar: "REGION_KEY",
+    });
+    expect(
+      restored.providers.external.alibaba?.regions?.["eu-central-1"]?.credentials,
+    ).toBeUndefined();
+    expect(restored.providers.external.flatfile?.credential).toEqual({
+      kind: "file",
+      path: keyPath,
+    });
+    expect(restored.providers.external.fresh?.credential).toBe("fresh-key");
+    expect(restored.inboundAuth.keys[0]?.secret).toEqual({
+      kind: "env",
+      envVar: "PROXY_INBOUND_KEY",
+    });
+    expect(restored.inboundAuth.keys[0]?.label).toBe(current.inboundAuth.keys[0]?.label);
+    expect(restored.inboundAuth.keys[1]).toEqual({
+      label: "env-key",
+      secret: { kind: "env", envVar: "POOL_KEY" },
+      defaultEffort: "high",
+    });
+    expect(restored.inboundAuth.keys[2]?.secret).toEqual({ kind: "file", path: keyPath });
+    expect(restored.inboundAuth.keys[3]?.secret).toEqual({
+      kind: "literal",
+      value: "literal-inbound",
+    });
+    expect(restored.inboundAuth.keys[4]).toEqual({
+      label: "new-key",
+      secret: { kind: "literal", value: "new-inbound-secret" },
+    });
+
+    const savedJson = JSON.stringify(serializeConfig(restored, env));
+    expect(savedJson).toContain("${BEDROCK_FILE}");
+    expect(savedJson).toContain("${POOL_KEY}");
+    expect(savedJson).toContain("${REGION_KEY}");
+    expect(savedJson).toContain("${PROXY_INBOUND_KEY}");
+    expect(savedJson).toContain(keyPath);
+    expect(savedJson).not.toContain("bedrock-secret-value");
+    expect(savedJson).not.toContain("pool-env-secret");
+    expect(savedJson).not.toContain("region-env-secret");
+    expect(savedJson).not.toContain("legacy-env-secret");
+  });
+
+  test("GET /api/config -> POST /api/config preserves ${NAME_FILE} and keyFile refs; changed value saves literal", async () => {
+    const secretPath = join(dir, "zai-save.key");
+    writeFileSync(secretPath, "sk-file-secret\n");
+    chmodSync(secretPath, 0o600);
+    const inboundPath = join(dir, "swarm-save.key");
+    writeFileSync(inboundPath, "swarm-key\n");
+    chmodSync(inboundPath, 0o600);
+    const configPath = join(dir, "handler-config.json");
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        server: { host: "127.0.0.1", port: 8787 },
+        inboundAuth: { keys: [{ label: "swarm", keyFile: inboundPath }] },
+        primaryRegion: "us",
+        profilePreference: "global",
+        refreshIntervalMinutes: 60,
+        claudeFallbackToMantle: false,
+        regions: [{ key: "us", awsRegion: "us-east-1" }],
+        providers: {
+          zai: {
+            type: "anthropic",
+            credential: "${ZAI_KEY_FILE}",
+            auth: "bearer",
+            baseUrl: "https://api.z.ai/api/anthropic",
+            countTokens: true,
+            modelsUrl: "https://api.z.ai/api/paas/v4/models",
+          },
+        },
+        logging: {
+          enabled: false,
+          dir: join(dir, "logs"),
+          systemDir: "system",
+          sessionDir: "sessions",
+        },
+        chatPage: { enabled: false },
+      }),
+    );
+    const env = { ZAI_KEY_FILE: secretPath };
+    const initialConfig = await loadConfig(configPath, env);
+    const savedEnv = process.env.ZAI_KEY_FILE;
+    process.env.ZAI_KEY_FILE = secretPath;
+    const mock = installFetchMock({ json: { data: [] } });
+    let current: Runtime | undefined;
+    let latest: Runtime | undefined;
+    try {
+      current = await buildRuntime(initialConfig);
+      latest = current;
+      const savePath = join(dir, "posted-save.json");
+      const handler = createFetchHandler(
+        () => latest as Runtime,
+        async (raw) => {
+          const result = await performConfigReload({
+            current: latest as Runtime,
+            rawConfig: raw,
+            save: async (next) => {
+              await saveConfig(savePath, next, env);
+            },
+          });
+          latest = result.runtime;
+          return result.outcome;
+        },
+      );
+      const auth = { authorization: "Bearer swarm-key" };
+      const getRes = await handler(new Request("http://localhost/api/config", { headers: auth }));
+      expect(getRes.status).toBe(200);
+      const displayBody = (await getRes.json()) as {
+        providers: Record<string, Record<string, unknown>>;
+        inboundAuth: { keys: unknown[] };
+      };
+      expect(displayBody.providers.zai?.credential).toBe("sk-file-secret");
+      expect(displayBody.inboundAuth.keys).toEqual([{ label: "swarm", keyFile: inboundPath }]);
+
+      const postReq = (body: unknown) =>
+        new Request("http://localhost/api/config", {
+          method: "POST",
+          headers: {
+            ...auth,
+            "content-type": "application/json",
+            "x-ccpp-csrf": "1",
+            origin: "http://localhost",
+          },
+          body: JSON.stringify(body),
+        });
+      const postRes = await handler(postReq(displayBody));
+      expect(postRes.status).toBe(200);
+      const savedText = await Bun.file(savePath).text();
+      expect(savedText).toContain("${ZAI_KEY_FILE}");
+      expect(savedText).toContain(inboundPath);
+      expect(savedText).not.toContain("sk-file-secret");
+
+      // Changed credential value saves the new literal, not the old ref.
+      const changed = structuredClone(displayBody);
+      (changed.providers.zai as Record<string, unknown>).credential = "sk-new-literal";
+      const postChanged = await handler(postReq(changed));
+      expect(postChanged.status).toBe(200);
+      const changedText = await Bun.file(savePath).text();
+      expect(changedText).toContain("sk-new-literal");
+      expect(changedText).not.toContain("${ZAI_KEY_FILE}");
+      expect(changedText).not.toContain("sk-file-secret");
+    } finally {
+      mock.restore();
+      if (latest !== undefined) latest.catalogManager.stop();
+      if (current !== undefined && current.catalogManager !== latest?.catalogManager) {
+        current.catalogManager.stop();
+      }
+      const stores = new Set<Runtime["logStore"]>();
+      if (current !== undefined) stores.add(current.logStore);
+      if (latest !== undefined) stores.add(latest.logStore);
+      for (const store of stores) await store.close();
+      if (savedEnv === undefined) delete process.env.ZAI_KEY_FILE;
+      else process.env.ZAI_KEY_FILE = savedEnv;
+    }
   });
 });

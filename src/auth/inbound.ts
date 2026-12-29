@@ -32,6 +32,30 @@ export function isPlaceholderInboundKey(value: string | undefined): boolean {
   return value !== undefined && value.trim() === INBOUND_KEY_PLACEHOLDER;
 }
 
+/**
+ * Reserved prefix for process-minted inbound keys (`PROXY_INBOUND_KEY` unset).
+ * Distinct from the `ccpp_` prefix used by the CLI's `generateAuthToken`, so
+ * prefix-based handling is unambiguous. Validation treats any entry carrying
+ * this prefix as a runtime artifact — stripped and re-minted, never operator
+ * input — and serialization rewrites it to the bare `${PROXY_INBOUND_KEY}` ref
+ * so an ephemeral key is never persisted. Defined here (single source) so both
+ * config validation and request-time auth can reject stale ephemeral values.
+ */
+export const EPHEMERAL_INBOUND_KEY_PREFIX = "ccpp-ephemeral-";
+
+/** True when `key` is a process-minted ephemeral inbound key. */
+export function isEphemeralInboundKey(key: string): boolean {
+  return key.startsWith(EPHEMERAL_INBOUND_KEY_PREFIX);
+}
+
+/** Mint a fresh random inbound key: `ccpp-ephemeral-<32 hex>` (16 random bytes). */
+export function generateEphemeralInboundKey(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${EPHEMERAL_INBOUND_KEY_PREFIX}${hex}`;
+}
+
 /** Minimal structural view of headers we depend on (decouples from DOM/undici/Bun Headers types). */
 export interface HeaderReader {
   get(name: string): string | null;
@@ -93,7 +117,17 @@ export function authenticateInbound(
   let matched: InboundKeyEntry | undefined;
   for (const key of allowedKeys) {
     const resolved = resolveSecret(key.secret);
-    if (constantTimeEquals(presented, resolved) && matched === undefined) matched = key;
+    // Fail closed for unusable resolved values: empty/read-failure, the shipped
+    // placeholder, and stale process-minted ephemeral keys NEVER authenticate —
+    // even if a file rotates to such a value after load. Only the CURRENT
+    // process-minted ephemeral literal entry (label "ephemeral") is accepted.
+    const allowedEphemeral = key.secret.kind === "literal" && key.label === "ephemeral";
+    const usable =
+      resolved !== "" &&
+      !isPlaceholderInboundKey(resolved) &&
+      (allowedEphemeral || !isEphemeralInboundKey(resolved));
+    const candidate = usable ? resolved : "";
+    if (constantTimeEquals(presented, candidate) && matched === undefined) matched = key;
   }
   if (matched === undefined) {
     // Security event — never log the presented credential value.

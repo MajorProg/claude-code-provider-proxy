@@ -32,6 +32,7 @@ import {
   type LoggingConfig,
   loadConfigResilient,
   type ProxyConfig,
+  preserveSecretRefsFrom,
   saveConfig,
   serializeConfig,
   validateConfig,
@@ -2248,7 +2249,7 @@ export async function performConfigReload(input: {
   readonly save: (next: ProxyConfig) => Promise<void>;
 }): Promise<ConfigReloadResult> {
   const { current, rawConfig, save } = input;
-  const next = validateConfig(rawConfig);
+  const next = preserveSecretRefsFrom(current.config, validateConfig(rawConfig));
   const loggingUnchanged = loggingConfigEqual(current.config.logging, next.logging);
   let newRuntime: Runtime;
   if (loggingUnchanged) {

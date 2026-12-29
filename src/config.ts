@@ -18,7 +18,12 @@ import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { copyFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { INBOUND_KEY_PLACEHOLDER } from "./cli/env.ts";
+import {
+  EPHEMERAL_INBOUND_KEY_PREFIX,
+  generateEphemeralInboundKey,
+  isEphemeralInboundKey,
+  isPlaceholderInboundKey,
+} from "./auth/inbound.ts";
 import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
 import { ConfigError } from "./errors.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
@@ -29,6 +34,8 @@ import {
   type SecretRef,
   secretEnvRef,
 } from "./secrets.ts";
+
+export { EPHEMERAL_INBOUND_KEY_PREFIX, generateEphemeralInboundKey, isEphemeralInboundKey };
 
 /**
  * Upper bound on an operator-supplied model-id regex source (`zaiWire` lists
@@ -171,21 +178,28 @@ function derivedKeyLabel(secret: SecretRef): string {
 function isFilteredLiteralSecret(secret: SecretRef): boolean {
   if (secret.kind !== "literal") return false;
   const value = secret.value;
-  return value === "" || value === INBOUND_KEY_PLACEHOLDER || isEphemeralInboundKey(value);
+  return value === "" || isPlaceholderInboundKey(value) || isEphemeralInboundKey(value);
 }
 
 /**
- * True when an inbound key entry is an env ref (`${VAR}` or `${NAME_FILE}`)
- * whose env var was missing/empty at load. Process env does not change at
- * runtime, so such a key can never resolve — it must not suppress ephemeral
- * key minting. A literal-path file ref (keyFile/credentialFile) or a file ref
- * whose env var points at a missing/loose file still STAYS (runtime
- * fail-closed / rotation).
+ * True when an inbound key entry is unusable at load:
+ * - an env ref (`${VAR}` or `${NAME_FILE}`) whose env var was missing/empty
+ *   (process env is fixed at runtime, so it can never resolve), or
+ * - a plain env ref whose already-set env value is the shipped placeholder or
+ *   a stale process-minted `ccpp-ephemeral-…` key.
+ * Such entries must not suppress ephemeral key minting. A literal-path file
+ * ref (keyFile/credentialFile) or a file ref whose env var points at a
+ * missing/loose file still STAYS (runtime fail-closed / rotation; a file that
+ * later contains a placeholder/ephemeral value is rejected at auth time).
  */
-function isUnresolvableEnvRef(secret: SecretRef, table: readonly MarkerEntry[]): boolean {
+function isUnusableEnvSecret(secret: SecretRef, table: readonly MarkerEntry[]): boolean {
   if (secret.kind === "literal" || "path" in secret) return false;
   const entry = table.find((e) => e.name === secret.envVar);
-  return entry === undefined || entry.resolved === "";
+  if (entry === undefined || entry.resolved === "") return true;
+  return (
+    secret.kind === "env" &&
+    (isPlaceholderInboundKey(entry.resolved) || isEphemeralInboundKey(entry.resolved))
+  );
 }
 
 /** Parse an optional positive-integer config field. */
@@ -896,29 +910,6 @@ export interface ChatPageConfig {
 }
 
 /**
- * Reserved prefix for process-minted inbound keys (`PROXY_INBOUND_KEY` unset).
- * Distinct from the `ccpp_` prefix used by the CLI's `generateAuthToken`, so
- * prefix-based handling is unambiguous. Validation treats any entry carrying
- * this prefix as a runtime artifact — stripped and re-minted, never operator
- * input — and serialization rewrites it to the bare `${PROXY_INBOUND_KEY}` ref
- * so an ephemeral key is never persisted.
- */
-export const EPHEMERAL_INBOUND_KEY_PREFIX = "ccpp-ephemeral-";
-
-/** True when `key` is a process-minted ephemeral inbound key. */
-export function isEphemeralInboundKey(key: string): boolean {
-  return key.startsWith(EPHEMERAL_INBOUND_KEY_PREFIX);
-}
-
-/** Mint a fresh random inbound key: `ccpp-ephemeral-<32 hex>` (16 random bytes). */
-export function generateEphemeralInboundKey(): string {
-  const bytes = new Uint8Array(16);
-  crypto.getRandomValues(bytes);
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
-  return `${EPHEMERAL_INBOUND_KEY_PREFIX}${hex}`;
-}
-
-/**
  * One normalized inbound key (spec §1.2): a caller identity label, the secret
  * resolved at request time (literal / `${VAR}` env ref / file ref), and
  * optional per-key limits + default reasoning effort.
@@ -1391,7 +1382,7 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
     if (typeof item === "string") {
       const parsed = parseSecretFieldWithContext(item, ctx);
       const secret = toSecretRef(parsed);
-      if (isFilteredLiteralSecret(secret) || isUnresolvableEnvRef(secret, ctx.table)) continue;
+      if (isFilteredLiteralSecret(secret) || isUnusableEnvSecret(secret, ctx.table)) continue;
       kept.push({ label: derivedKeyLabel(secret), secret });
       continue;
     }
@@ -1412,7 +1403,7 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
       const rawPath = assertString(item.keyFile, `${where}.keyFile`);
       secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
     }
-    if (isFilteredLiteralSecret(secret) || isUnresolvableEnvRef(secret, ctx.table)) continue;
+    if (isFilteredLiteralSecret(secret) || isUnusableEnvSecret(secret, ctx.table)) continue;
     const contextWindowTokens = optionalPositiveInt(
       item.contextWindowTokens,
       `${where}.contextWindowTokens`,
@@ -2611,6 +2602,161 @@ function restoreEmbedded(s: string, refs: [string, string][]): string {
     out = out.replace(pattern, (_match, prefix: string) => `${prefix}${ref}`);
   }
   return out;
+}
+
+/** Literal value of an incoming secret field (plain string or literal ref), or undefined for refs. */
+function literalSecretValue(secret: SecretInput): string | undefined {
+  if (typeof secret === "string") return secret;
+  return secret.kind === "literal" ? secret.value : undefined;
+}
+
+/**
+ * Restore the current SecretRef when an incoming literal equals the current
+ * secret's call-time resolved value (display GET → save POST round-trip).
+ * Refs in the incoming config (e.g. credentialFile path refs) stay as-is, and
+ * changed values stay the new literal.
+ */
+function restoreSecretInput(
+  currentSecret: SecretInput,
+  incomingSecret: SecretInput,
+  env?: Record<string, string | undefined>,
+): SecretInput {
+  const incoming = literalSecretValue(incomingSecret);
+  if (incoming === undefined) return incomingSecret;
+  if (typeof currentSecret === "string" || currentSecret.kind === "literal") return incomingSecret;
+  const resolved = readSecret(currentSecret, env).value ?? "";
+  return incoming === resolved ? currentSecret : incomingSecret;
+}
+
+/** Match next pool entries (positionally, then by label/name) and restore refs. */
+function restorePool(
+  currentPool: readonly CredentialPoolEntry[],
+  nextPool: readonly CredentialPoolEntry[],
+  env?: Record<string, string | undefined>,
+): CredentialPoolEntry[] {
+  return nextPool.map((entry, index) => {
+    const positional = currentPool[index];
+    const currentEntry =
+      positional !== undefined && positional.label === entry.label && positional.name === entry.name
+        ? positional
+        : currentPool.find((c) => c.label === entry.label && c.name === entry.name);
+    if (currentEntry === undefined) return entry;
+    const credential = restoreSecretInput(currentEntry.credential, entry.credential, env);
+    return credential === entry.credential ? entry : { ...entry, credential };
+  });
+}
+
+/**
+ * Match inbound entries by label, with a legacy-raw-string fallback (display
+ * loses the ref, so the derived label changes; match by resolved value shape).
+ */
+function restoreInboundKeys(
+  currentKeys: readonly InboundKeyEntry[],
+  nextKeys: readonly InboundKeyEntry[],
+  env?: Record<string, string | undefined>,
+): InboundKeyEntry[] {
+  const used = new Set<number>();
+  return nextKeys.map((entry) => {
+    let matchedIndex = -1;
+    for (let i = 0; i < currentKeys.length; i++) {
+      const candidate = currentKeys[i] as InboundKeyEntry;
+      if (!used.has(i) && candidate.label === entry.label) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex === -1 && isLegacyStringEntry(entry)) {
+      const incomingValue = literalSecretValue(entry.secret);
+      if (incomingValue !== undefined) {
+        for (let i = 0; i < currentKeys.length; i++) {
+          const candidate = currentKeys[i] as InboundKeyEntry;
+          if (used.has(i) || !isLegacyStringEntry(candidate)) continue;
+          if ((readSecret(candidate.secret, env).value ?? "") === incomingValue) {
+            matchedIndex = i;
+            break;
+          }
+        }
+      }
+    }
+    if (matchedIndex === -1) return entry;
+    used.add(matchedIndex);
+    const currentEntry = currentKeys[matchedIndex] as InboundKeyEntry;
+    const secret = restoreSecretInput(currentEntry.secret, entry.secret, env);
+    if (secret === entry.secret && currentEntry.label === entry.label) return entry;
+    return { ...entry, label: currentEntry.label, secret: toSecretRef(secret) };
+  });
+}
+
+/**
+ * Preserve secret refs across the display→save hop: GET /api/config returns
+ * resolved values, and a UI save posts them back as plain literals. For every
+ * provider/bedrock/pool/region credential and inbound key whose incoming raw
+ * value equals the current config's resolved secret value, restore the current
+ * SecretRef — so `${NAME_FILE}`/`${VAR}` refs and credentialFile/keyFile paths
+ * survive and resolved secrets are never persisted. Changed values stay literal.
+ */
+export function preserveSecretRefsFrom(
+  current: ProxyConfig,
+  next: ProxyConfig,
+  env?: Record<string, string | undefined>,
+): ProxyConfig {
+  const bedrockNext = next.providers.bedrock;
+  const bedrockCurrent = current.providers.bedrock;
+  let bedrock = bedrockNext;
+  if (bedrockNext !== undefined && bedrockCurrent !== undefined) {
+    bedrock = {
+      ...bedrockNext,
+      credential: restoreSecretInput(bedrockCurrent.credential, bedrockNext.credential, env),
+    };
+  }
+  const external: Record<string, ExternalProviderConfig> = Object.create(null);
+  for (const [key, p] of Object.entries(next.providers.external)) {
+    const cur = current.providers.external[key];
+    if (cur === undefined) {
+      external[key] = p;
+      continue;
+    }
+    const credentials = restorePool(cur.credentials, p.credentials, env);
+    let regions: Record<string, ExternalProviderRegion> | undefined;
+    if (p.regions !== undefined) {
+      const restoredRegions: Record<string, ExternalProviderRegion> = Object.create(null);
+      for (const [regionKey, r] of Object.entries(p.regions)) {
+        const curRegion = cur.regions?.[regionKey];
+        if (
+          curRegion === undefined ||
+          curRegion.credentials === undefined ||
+          r.credentials === undefined
+        ) {
+          restoredRegions[regionKey] = r;
+          continue;
+        }
+        const regionCredentials = restorePool(curRegion.credentials, r.credentials, env);
+        let restoredRegion: ExternalProviderRegion = { ...r, credentials: regionCredentials };
+        const firstRegionCredential = regionCredentials[0];
+        if (firstRegionCredential !== undefined) {
+          restoredRegion = { ...restoredRegion, credential: firstRegionCredential.credential };
+        }
+        restoredRegions[regionKey] = restoredRegion;
+      }
+      regions = restoredRegions;
+    }
+    external[key] = {
+      ...p,
+      credentials,
+      credential:
+        credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : p.credential,
+      ...(regions !== undefined ? { regions } : {}),
+    };
+  }
+  const keys = restoreInboundKeys(current.inboundAuth.keys, next.inboundAuth.keys, env);
+  return Object.freeze({
+    ...next,
+    inboundAuth: { ...next.inboundAuth, keys },
+    providers: {
+      ...(bedrock !== undefined ? { bedrock } : {}),
+      external,
+    },
+  });
 }
 
 /** Serialized shape of a provider credential: `credential` or `credentialFile`. */

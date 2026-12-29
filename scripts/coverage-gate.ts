@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "941,987,1070,1564-1566,2354,2358-2360,2362,2364-2370,2372-2378,2381-2394,2397," +
-      "2406-2420,2422-2423,2426,2431-2435,2437-2440,2443-2444,2448,2450-2452,2458,2460-2463",
+      "942,988,1071,1565-1567,2355,2359-2361,2363,2365-2371,2373-2379,2382-2395,2398," +
+      "2407-2421,2423-2424,2427,2432-2436,2438-2441,2444-2445,2449,2451-2453,2459,2461-2464",
     funcs: 4,
     reason:
-      "Line-scoped defensive/child-only guards only: line 941 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 942 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 987 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 988 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1070 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1071 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1564-1566 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2354-2463 are main(), the nested " +
+      "1565-1567 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2355-2464 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 permitted " +

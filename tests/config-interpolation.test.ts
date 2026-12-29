@@ -655,6 +655,27 @@ describe("inboundAuth key objects", () => {
     expect(cfg.loadWarnings).toContain("secret_env_missing:MISSING_FILE");
   });
 
+  test("env ref resolving to placeholder or stale ephemeral is filtered; ephemeral minted", async () => {
+    for (const badValue of [PLACEHOLDER, "ccpp-ephemeral-deadbeef"]) {
+      writeExternalConfig('"credential": "k",', '["${BAD_KEY}"]');
+      const cfg = await loadConfig(path, { BAD_KEY: badValue });
+      expect(cfg.inboundAuth.ephemeralKey).toBe(true);
+      expect(cfg.inboundAuth.keys).toHaveLength(1);
+      expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+      expect(cfg.loadWarnings).toEqual(["legacy_env_secret:BAD_KEY"]);
+    }
+    // Object-form key env ref resolving to the placeholder is filtered too.
+    writeExternalConfig(
+      '"credential": "k",',
+      '[{"label":"env-key","key":"${BAD_KEY}","defaultEffort":"high"}]',
+    );
+    const objCfg = await loadConfig(path, { BAD_KEY: PLACEHOLDER });
+    expect(objCfg.inboundAuth.ephemeralKey).toBe(true);
+    expect(objCfg.inboundAuth.keys).toHaveLength(1);
+    expect(objCfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    expect(objCfg.loadWarnings).toEqual(["legacy_env_secret:BAD_KEY"]);
+  });
+
   test("file ref whose env var is set but file is missing still stays (fail-closed, no ephemeral)", async () => {
     const missingPath = join(dir, "absent.key");
     writeExternalConfig('"credential": "k",', `[{"label":"file-ref","key":"\${KEY_FILE}"}]`);
