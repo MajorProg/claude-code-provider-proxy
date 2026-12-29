@@ -2,8 +2,11 @@
  * Config serialization tests — focus on preserving ${ENV} references on save
  * so a UI save never bakes an env-sourced secret into the file.
  */
-import { describe, expect, test } from "bun:test";
-import { serializeConfig, validateConfig } from "../src/config.ts";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadConfig, serializeConfig, validateConfig } from "../src/config.ts";
 
 const ENV = {
   PROXY_INBOUND_KEY: "inbound-secret-abc123",
@@ -662,5 +665,208 @@ describe("serializeConfig virtualModels + maxFailoverAttempts", () => {
     const out = serializeConfig(cfg, {});
     expect("virtualModels" in out).toBe(false);
     expect(out.maxFailoverAttempts).toBe(8);
+  });
+});
+
+describe("serializeConfig secret refs + inbound key objects", () => {
+  let dir: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), "ccpp-serialize-refs-"));
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  function writeRawConfig(extraInbound: string, credentialField: string): string {
+    const path = join(dir, "config.local.jsonc");
+    writeFileSync(
+      path,
+      `{
+        "server": { "host": "127.0.0.1", "port": 8787 },
+        "inboundAuth": { "keys": ${extraInbound} },
+        "primaryRegion": "us",
+        "profilePreference": "global",
+        "refreshIntervalMinutes": 60,
+        "claudeFallbackToMantle": false,
+        "regions": [{ "key": "us", "awsRegion": "us-east-1" }],
+        "providers": {
+          "zai": {
+            "type": "anthropic",
+            ${credentialField}
+            "auth": "bearer",
+            "baseUrl": "https://api.z.ai/api/anthropic",
+            "countTokens": true,
+            "modelsUrl": "https://api.z.ai/api/paas/v4/models"
+          }
+        }
+      }`,
+    );
+    return path;
+  }
+
+  test("${NAME_FILE} credential round-trips as a ref and never leaks the file content", async () => {
+    const secretPath = join(dir, "zai.key");
+    writeFileSync(secretPath, "sk-file-secret\n");
+    chmodSync(secretPath, 0o600);
+    const env = { ZAI_KEY_FILE: secretPath };
+    const path = writeRawConfig('["k"]', '"credential": "${ZAI_KEY_FILE}",');
+    const cfg = await loadConfig(path, env);
+    const out = serializeConfig(cfg, env);
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    expect(providers.zai?.credential).toBe("${ZAI_KEY_FILE}");
+    expect(JSON.stringify(out).includes("sk-file-secret")).toBe(false);
+    // Display form also preserves the ref (never resolves the secret into config text).
+    const display = serializeConfig(cfg) as { providers: Record<string, Record<string, unknown>> };
+    expect(display.providers.zai?.credential).toBe("${ZAI_KEY_FILE}");
+    // Round-trip through loadConfig yields the same file ref.
+    const roundPath = join(dir, "round.json");
+    writeFileSync(roundPath, JSON.stringify(out));
+    const reloaded = await loadConfig(roundPath, env);
+    expect(reloaded.providers.external.zai?.credential).toEqual({
+      kind: "file",
+      envVar: "ZAI_KEY_FILE",
+    });
+  });
+
+  test("plain ${VAR} credential serializes back as ${VAR} and resolves at call time", async () => {
+    const env = { PROVIDER_KEY: "sk-env-value" };
+    const path = writeRawConfig('["k"]', '"credential": "${PROVIDER_KEY}",');
+    const cfg = await loadConfig(path, env);
+    const out = serializeConfig(cfg, env);
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    expect(providers.zai?.credential).toBe("${PROVIDER_KEY}");
+    expect(JSON.stringify(out).includes("sk-env-value")).toBe(false);
+    const roundPath = join(dir, "round.json");
+    writeFileSync(roundPath, JSON.stringify(out));
+    const reloaded = await loadConfig(roundPath, { PROVIDER_KEY: "sk-rotated" });
+    expect(reloaded.providers.external.zai?.credential).toEqual({
+      kind: "env",
+      envVar: "PROVIDER_KEY",
+    });
+  });
+
+  test("credentialFile round-trips as credentialFile (flat, pool entry, bedrock)", () => {
+    const cfg = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["k"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credentialFile: "/run/secrets/bedrock",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+          },
+        },
+        zai: {
+          type: "anthropic",
+          credentialFile: "/run/secrets/zai",
+          auth: "bearer",
+          baseUrl: "https://api.z.ai/api/anthropic",
+          countTokens: true,
+          modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        },
+        pooled: {
+          type: "anthropic",
+          credentials: [{ credentialFile: "/run/secrets/a", label: "primary" }],
+          auth: "bearer",
+          baseUrl: "https://api.example.com",
+          countTokens: false,
+          modelsUrl: "https://api.example.com/v1/models",
+        },
+      },
+    });
+    const out = serializeConfig(cfg, {});
+    const providers = out.providers as Record<string, Record<string, unknown>>;
+    expect(providers.bedrock?.credentialFile).toBe("/run/secrets/bedrock");
+    expect(providers.bedrock?.credential).toBeUndefined();
+    expect(providers.zai?.credentialFile).toBe("/run/secrets/zai");
+    expect(providers.zai?.credential).toBeUndefined();
+    expect(providers.pooled?.credentials).toEqual([
+      { credentialFile: "/run/secrets/a", label: "primary" },
+    ]);
+    const reloaded = validateConfig(out);
+    expect(reloaded.providers.bedrock?.credential).toEqual({
+      kind: "file",
+      path: "/run/secrets/bedrock",
+    });
+    expect(reloaded.providers.external.zai?.credentials).toEqual([
+      { credential: { kind: "file", path: "/run/secrets/zai" }, label: "default" },
+    ]);
+    expect(reloaded.providers.external.pooled?.credentials).toEqual([
+      { credential: { kind: "file", path: "/run/secrets/a" }, label: "primary" },
+    ]);
+  });
+
+  test("inbound key objects preserve labels, limits, defaultEffort and refs; legacy strings stay strings", () => {
+    const cfg = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: {
+        keys: [
+          "legacy-key",
+          {
+            label: "obj",
+            key: "k2",
+            contextWindowTokens: 1000,
+            maxOutputTokens: 500,
+            defaultEffort: "medium",
+          },
+          { label: "file-key", keyFile: "/run/secrets/key" },
+        ],
+      },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {},
+    });
+    const out = serializeConfig(cfg, {});
+    expect((out.inboundAuth as { keys: unknown[] }).keys).toEqual([
+      "legacy-key",
+      {
+        label: "obj",
+        key: "k2",
+        contextWindowTokens: 1000,
+        maxOutputTokens: 500,
+        defaultEffort: "medium",
+      },
+      { label: "file-key", keyFile: "/run/secrets/key" },
+    ]);
+    expect(validateConfig(out).inboundAuth.keys).toEqual(cfg.inboundAuth.keys);
+  });
+
+  test("loadConfig key objects round-trip env-ref key + interpolated keyFile path", async () => {
+    const keyPath = join(dir, "inbound.key");
+    writeFileSync(keyPath, "swarm-key\n");
+    chmodSync(keyPath, 0o600);
+    const env = { KEY_PATH: keyPath, PROVIDER_KEY: "sk-env-key" };
+    const path = writeRawConfig(
+      `[{"label":"path-key","keyFile":"\${KEY_PATH}","contextWindowTokens":200000},` +
+        `{"label":"env-key","key":"\${PROVIDER_KEY}","defaultEffort":"high"}]`,
+      '"credential": "k",',
+    );
+    const cfg = await loadConfig(path, env);
+    const out = serializeConfig(cfg, env);
+    expect((out.inboundAuth as { keys: unknown[] }).keys).toEqual([
+      { label: "path-key", keyFile: "${KEY_PATH}", contextWindowTokens: 200000 },
+      { label: "env-key", key: "${PROVIDER_KEY}", defaultEffort: "high" },
+    ]);
+    expect(JSON.stringify(out).includes("sk-env-key")).toBe(false);
+    expect(JSON.stringify(out).includes(keyPath)).toBe(false);
+  });
+
+  test("legacy-string env-ref inbound key round-trips as a string ref", async () => {
+    const env = { PROXY_INBOUND_KEY: "inbound-secret-xyz" };
+    const path = writeRawConfig('["${PROXY_INBOUND_KEY}"]', '"credential": "k",');
+    const cfg = await loadConfig(path, env);
+    const out = serializeConfig(cfg, env);
+    expect((out.inboundAuth as { keys: unknown[] }).keys).toEqual(["${PROXY_INBOUND_KEY}"]);
+    expect(JSON.stringify(out).includes("inbound-secret-xyz")).toBe(false);
   });
 });

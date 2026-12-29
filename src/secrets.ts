@@ -21,11 +21,19 @@
 import { readFileSync, statSync } from "node:fs";
 import { logger } from "./logging/logger.ts";
 
-/** A resolved secret reference. */
+/**
+ * A resolved secret reference. File refs come in two forms:
+ * - `{kind:"file", envVar}` from a `${NAME_FILE}` marker: the env var holds
+ *   the file path (persisted/serialized as `${NAME_FILE}`), and
+ * - `{kind:"file", path}` from a `keyFile`/`credentialFile` field (a literal
+ *   path or an interpolated `${PATH_VAR}` resolved at load): the path is read
+ *   directly at call time.
+ */
 export type SecretRef =
   | { readonly kind: "literal"; readonly value: string }
   | { readonly kind: "env"; readonly envVar: string }
-  | { readonly kind: "file"; readonly envVar: string };
+  | { readonly kind: "file"; readonly envVar: string }
+  | { readonly kind: "file"; readonly path: string };
 
 /** A secret as accepted at call sites: a plain string or a structured ref. */
 export type SecretInput = string | SecretRef;
@@ -48,7 +56,7 @@ const INBOUND_KEY_PLACEHOLDER = "change-me-to-a-strong-random-string";
 /** Placeholder marker used by `.env.example`-style files. */
 const PLACEHOLDER_MARKER = "REPLACE_ME";
 
-/** (envVar, error) pairs already warned about by `resolveSecret`. */
+/** (secret identity, error) pairs already warned about by `resolveSecret`. */
 const warnedKeys = new Set<string>();
 
 /**
@@ -84,7 +92,8 @@ function fsErrorKind(err: unknown): "missing-file" | "read-error" {
 
 /**
  * Read a secret at call time. Literal refs return their value; env refs read
- * `env[envVar]`; file refs treat `env[envVar]` as a path, require owner-only
+ * `env[envVar]`; file refs take the path from `resolved.path` (keyFile /
+ * credentialFile) or `env[envVar]` (${NAME_FILE}), require owner-only
  * permissions, and read the file fresh (trailing CR/LF stripped). A missing
  * or empty env var is `missing-env`; a nonexistent path is `missing-file`.
  */
@@ -95,20 +104,32 @@ export function readSecret(
   const source = env ?? process.env;
   const resolved = toRef(ref);
   if (resolved.kind === "literal") return { value: resolved.value };
-  const envValue = source[resolved.envVar];
-  if (envValue === undefined || envValue === "") {
-    return { value: null, error: "missing-env" };
+  if (resolved.kind === "env") {
+    const envValue = source[resolved.envVar];
+    if (envValue === undefined || envValue === "") {
+      return { value: null, error: "missing-env" };
+    }
+    return { value: envValue };
   }
-  if (resolved.kind === "env") return { value: envValue };
+  let filePath: string;
+  if ("path" in resolved) {
+    filePath = resolved.path;
+  } else {
+    const envValue = source[resolved.envVar];
+    if (envValue === undefined || envValue === "") {
+      return { value: null, error: "missing-env" };
+    }
+    filePath = envValue;
+  }
   let stat: ReturnType<typeof statSync>;
   try {
-    stat = statSync(envValue);
+    stat = statSync(filePath);
   } catch (err) {
     return { value: null, error: fsErrorKind(err) };
   }
   if ((stat.mode & 0o077) !== 0) return { value: null, error: "bad-mode" };
   try {
-    return { value: readFileSync(envValue, "utf8").replace(/[\r\n]+$/, "") };
+    return { value: readFileSync(filePath, "utf8").replace(/[\r\n]+$/, "") };
   } catch (err) {
     return { value: null, error: fsErrorKind(err) };
   }
@@ -116,11 +137,11 @@ export function readSecret(
 
 /**
  * The `${VAR}` / `${VAR_FILE}` reference text for serialization, or undefined
- * for literals (which serialize as their plain value).
+ * for literals and literal-path file refs (serialized as plain path fields).
  */
 export function secretEnvRef(ref: SecretInput): string | undefined {
   const resolved = toRef(ref);
-  if (resolved.kind === "literal") return undefined;
+  if (resolved.kind === "literal" || "path" in resolved) return undefined;
   return `\${${resolved.envVar}}`;
 }
 
@@ -149,11 +170,15 @@ export function resolveSecret(ref: SecretInput, env?: Record<string, string | un
   const result = readSecret(resolved, env);
   if (result.value !== null) return result.value;
   if (result.error !== undefined && resolved.kind !== "literal") {
-    const key = `${resolved.envVar}\u0000${result.error}`;
+    const envVar = "envVar" in resolved ? resolved.envVar : undefined;
+    // The dedup identity may include the literal path, but the logged fields
+    // NEVER do — a path can itself be sensitive.
+    const identity = "path" in resolved ? resolved.path : resolved.envVar;
+    const key = `${identity}\u0000${result.error}`;
     if (!warnedKeys.has(key)) {
       warnedKeys.add(key);
       logger.warn("secret_read_failed", {
-        envVar: resolved.envVar,
+        ...(envVar !== undefined ? { envVar } : {}),
         error: result.error,
         kind: resolved.kind,
       });

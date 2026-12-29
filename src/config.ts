@@ -14,12 +14,15 @@
  * contains lookups, never hardcoded catalogs (DESIGN §7).
  */
 
+import { createHash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { copyFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { INBOUND_KEY_PLACEHOLDER } from "./cli/env.ts";
+import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
 import { ConfigError } from "./errors.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
+import { FILE_REF_SENTINEL, type SecretInput, type SecretRef, secretEnvRef } from "./secrets.ts";
 
 /**
  * Upper bound on an operator-supplied model-id regex source (`zaiWire` lists
@@ -61,7 +64,7 @@ export interface BedrockProviderConfig {
    * placeholder credential means Bedrock is disabled — the proxy boots and
    * serves external providers only (see src/auth/bedrock-mode.ts).
    */
-  readonly credential: string;
+  readonly credential: SecretInput;
   readonly hosts: {
     readonly converse: string;
     readonly mantle: string;
@@ -113,7 +116,7 @@ export const VALID_OUTPUT_CONFIG_EFFORTS: readonly OutputConfigEffort[] = [
  * routing time (preserving the distinct "placeholder" error path).
  */
 export interface CredentialPoolEntry {
-  readonly credential: string;
+  readonly credential: SecretInput;
   readonly label?: string;
   /**
    * Optional human-readable account/plan name (e.g. "Chimera Developer 2") —
@@ -124,21 +127,124 @@ export interface CredentialPoolEntry {
 }
 
 /**
- * Normalize a raw `credentials` array (unknown shape) into a pool: keep record
- * entries with a non-empty string credential; non-records / empty credentials
- * are dropped (missing-info tolerance); labels and names kept verbatim when
- * non-empty strings. Shared by the provider and region validators.
+ * Validation-time marker table + collected legacy-env warnings. `table` is
+ * empty for `validateConfig(raw)` calls (plain strings are literals); it is
+ * populated by `configFromText` from `interpolateEnvTracked`.
  */
-function validateCredentialPool(raw: unknown, path: string): CredentialPoolEntry[] {
+interface ValidationContext {
+  readonly table: readonly MarkerEntry[];
+  readonly legacyEnvSecrets: Set<string>;
+}
+
+/** Parse a secret field, recording plain `${VAR}` refs as legacy warnings. */
+function parseSecretFieldWithContext(raw: string, ctx: ValidationContext): SecretInput {
+  const parsed = parseSecretField(raw, ctx.table);
+  if (typeof parsed !== "string" && parsed.kind === "env") {
+    ctx.legacyEnvSecrets.add(parsed.envVar);
+  }
+  return parsed;
+}
+
+/** Normalize a `SecretInput` to a structured ref (plain strings -> literal). */
+function toSecretRef(secret: SecretInput): SecretRef {
+  return typeof secret === "string" ? { kind: "literal", value: secret } : secret;
+}
+
+/** Derived label for a legacy raw-string inbound key: `key-<sha256:8>`. */
+function derivedKeyLabel(secret: SecretRef): string {
+  const material =
+    secret.kind === "literal"
+      ? secret.value
+      : "path" in secret
+        ? secret.path
+        : `\${${secret.envVar}}`;
+  return `key-${createHash("sha256").update(material).digest("hex").slice(0, 8)}`;
+}
+
+/** Literal inbound keys filtered like before (empty / placeholder / ephemeral). */
+function isFilteredLiteralSecret(secret: SecretRef): boolean {
+  if (secret.kind !== "literal") return false;
+  const value = secret.value;
+  return value === "" || value === INBOUND_KEY_PLACEHOLDER || isEphemeralInboundKey(value);
+}
+
+/** Parse an optional positive-integer config field. */
+function optionalPositiveInt(value: unknown, path: string): number | undefined {
+  if (value === undefined) return undefined;
+  assert(
+    typeof value === "number" && Number.isInteger(value) && value > 0,
+    `${path} must be a positive integer`,
+  );
+  return value;
+}
+
+/** Parse an optional reasoning-effort ladder value. */
+function optionalReasoningEffort(value: unknown, path: string): ReasoningEffort | undefined {
+  if (value === undefined) return undefined;
+  assert(
+    REASONING_EFFORT_LADDER.includes(value as ReasoningEffort),
+    `${path} must be one of ${REASONING_EFFORT_LADDER.join(", ")}`,
+  );
+  return value as ReasoningEffort;
+}
+
+/** Decode an optional string field's tracked markers; undefined stays absent. */
+function decodeOptionalString(
+  value: unknown,
+  path: string,
+  ctx: ValidationContext,
+): string | undefined {
+  return value === undefined ? undefined : decodeMarkers(assertString(value, path), ctx.table);
+}
+
+/**
+ * Parse a provider credential source: exactly one of `credential` (secret
+ * field: literal / `${VAR}` / `${VAR_FILE}`) or `credentialFile` (a literal
+ * path or `${PATH_VAR}` path interpolation -> file-path ref). Returns
+ * undefined when neither field is present (flat providers default to empty).
+ */
+function validateProviderCredentialField(
+  raw: Record<string, unknown>,
+  where: string,
+  ctx: ValidationContext,
+): SecretInput | undefined {
+  if (raw.credential !== undefined && raw.credentialFile !== undefined) {
+    throw new ConfigError(`${where} must set only one of credential or credentialFile`);
+  }
+  if (raw.credentialFile !== undefined) {
+    const rawPath = assertString(raw.credentialFile, `${where}.credentialFile`);
+    return { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
+  }
+  if (raw.credential === undefined) return undefined;
+  const rawCredential = assertString(raw.credential, `${where}.credential`);
+  return parseSecretFieldWithContext(rawCredential, ctx);
+}
+
+/**
+ * Normalize a raw `credentials` array (unknown shape) into a pool: keep record
+ * entries with a non-empty credential; non-records / empty literal credentials
+ * are dropped (missing-info tolerance); env/file refs stay (resolved at call
+ * time); labels and names kept verbatim when non-empty strings.
+ */
+function validateCredentialPool(
+  raw: unknown,
+  path: string,
+  ctx: ValidationContext,
+): CredentialPoolEntry[] {
   assert(Array.isArray(raw), `${path} must be an array`);
   const pool: CredentialPoolEntry[] = [];
   for (let i = 0; i < raw.length; i++) {
     const entry: unknown = raw[i];
     assert(isRecord(entry), `${path}[${i}] must be an object`);
-    const credential = assertString(entry.credential, `${path}[${i}].credential`);
+    const where = `${path}[${i}]`;
+    const parsed = validateProviderCredentialField(entry, where, ctx);
+    // Preserve the historical structural error when neither field is present.
+    const credential = parsed ?? assertString(entry.credential, `${where}.credential`);
     if (credential === "") continue;
-    const label = entry.label;
-    const name = entry.name;
+    const rawLabel = entry.label;
+    const label = typeof rawLabel === "string" ? decodeMarkers(rawLabel, ctx.table) : rawLabel;
+    const rawName = entry.name;
+    const name = typeof rawName === "string" ? decodeMarkers(rawName, ctx.table) : rawName;
     pool.push({
       credential,
       ...(typeof label === "string" && label !== "" ? { label } : {}),
@@ -168,7 +274,11 @@ export interface ZaiWireConfig {
  * Validate a zaiWire model-regex list: absent → []; otherwise an array of
  * strings that each compile as a RegExp (a typo fails fast as a ConfigError).
  */
-function validateModelRegexList(raw: unknown, path: string): readonly string[] {
+function validateModelRegexList(
+  raw: unknown,
+  path: string,
+  ctx: ValidationContext,
+): readonly string[] {
   if (raw === undefined) return [];
   assert(Array.isArray(raw), `${path} must be an array of regex strings`);
   const out: string[] = [];
@@ -177,8 +287,10 @@ function validateModelRegexList(raw: unknown, path: string): readonly string[] {
       typeof entry === "string" && entry.length > 0,
       `${path} entries must be non-empty strings`,
     );
-    assertSafeRegexSource(entry, path);
-    out.push(entry);
+    const decoded = decodeMarkers(entry, ctx.table);
+    assert(decoded.length > 0, `${path} entries must be non-empty strings`);
+    assertSafeRegexSource(decoded, path);
+    out.push(decoded);
   }
   return out;
 }
@@ -256,16 +368,18 @@ function assertSafeRegexSource(pattern: string, path: string): void {
 }
 
 /** Validate the optional `zaiWire` block on an external provider. */
-function validateZaiWire(raw: unknown, path: string): ZaiWireConfig {
+function validateZaiWire(raw: unknown, path: string, ctx: ValidationContext): ZaiWireConfig {
   assert(isRecord(raw), `${path} must be an object`);
   return {
     forcedThinkingModels: validateModelRegexList(
       raw.forcedThinkingModels,
       `${path}.forcedThinkingModels`,
+      ctx,
     ),
     reasoningEffortModels: validateModelRegexList(
       raw.reasoningEffortModels,
       `${path}.reasoningEffortModels`,
+      ctx,
     ),
   };
 }
@@ -276,14 +390,21 @@ function validateZaiWire(raw: unknown, path: string): ZaiWireConfig {
  * and a positive-integer `tokens` — a typo fails fast (like zaiWire regexes)
  * rather than silently never matching.
  */
-function validateContextWindows(raw: unknown, path: string): readonly ContextWindowRule[] {
+function validateContextWindows(
+  raw: unknown,
+  path: string,
+  ctx: ValidationContext,
+): readonly ContextWindowRule[] {
   if (raw === undefined) return [];
   assert(Array.isArray(raw), `${path} must be an array of {pattern, tokens} objects`);
   const out: ContextWindowRule[] = [];
   for (let i = 0; i < raw.length; i++) {
     const entry: unknown = raw[i];
     assert(isRecord(entry), `${path}[${i}] must be an object`);
-    const pattern = assertNonEmptyString(entry.pattern, `${path}[${i}].pattern`);
+    const pattern = assertNonEmptyString(
+      decodeMarkers(assertNonEmptyString(entry.pattern, `${path}[${i}].pattern`), ctx.table),
+      `${path}[${i}].pattern`,
+    );
     assertSafeRegexSource(pattern, `${path}[${i}].pattern`);
     assert(
       typeof entry.tokens === "number" && Number.isInteger(entry.tokens) && entry.tokens > 0,
@@ -333,7 +454,7 @@ export interface ExternalProviderRegion {
    * owns a pool) so `region.credential ?? provider.credential` reads keep
    * working. Never trusted from input.
    */
-  readonly credential?: string;
+  readonly credential?: SecretInput;
   /**
    * Discovery endpoint for this region (an OpenAI-style `/models` URL).
    * Model IDs are fetched from here at runtime.
@@ -381,7 +502,7 @@ export interface ExternalProviderConfig {
    * pool credential. Kept so existing single-key reads compile; never trusted
    * from input — the pool below is the source of truth.
    */
-  readonly credential: string;
+  readonly credential: SecretInput;
   /**
    * Ordered credential pool (docs/VIRTUAL_MODELS.md): request-time failover walks
    * it in config order (next key before next model). Always present after
@@ -778,13 +899,31 @@ export function generateEphemeralInboundKey(): string {
 }
 
 /**
+ * One normalized inbound key (spec §1.2): a caller identity label, the secret
+ * resolved at request time (literal / `${VAR}` env ref / file ref), and
+ * optional per-key limits + default reasoning effort.
+ */
+export interface InboundKeyEntry {
+  readonly label: string;
+  readonly secret: SecretRef;
+  /** Positive-int input-token ceiling for this key. */
+  readonly contextWindowTokens?: number;
+  /** Positive-int ceiling for a request's `max_tokens`. */
+  readonly maxOutputTokens?: number;
+  /** Per-key default reasoning effort (R6). */
+  readonly defaultEffort?: ReasoningEffort;
+}
+
+/**
  * Inbound auth: keys Claude Code presents (via `Authorization: Bearer` or
- * `x-api-key`). When `PROXY_INBOUND_KEY` (or an equivalent env ref) resolves
- * empty, validation mints a single EPHEMERAL key and marks it — auth stays
- * enforced, the key changes on every restart/reload, and it is never persisted.
+ * `x-api-key`). Raw string entries are accepted (legacy) and normalized to
+ * labeled entries with a derived `key-<sha256:8>` label. When no usable key
+ * remains, validation mints a single EPHEMERAL labeled key and marks it — auth
+ * stays enforced, the key changes on every restart/reload, and it is never
+ * persisted.
  */
 export interface InboundAuthConfig {
-  readonly keys: readonly string[];
+  readonly keys: readonly InboundKeyEntry[];
   /** Present only when `keys` holds a key minted this process. */
   readonly ephemeralKey?: true;
 }
@@ -1018,37 +1157,121 @@ function stripJsonComments(text: string): string {
  */
 const ENV_REF = /\$\{([A-Z0-9_]+)(?::-([^}]*))?\}/g;
 
+/** One tracked interpolation marker: `${NAME}` or `${NAME_FILE}`. */
+export interface MarkerEntry {
+  readonly name: string;
+  readonly resolved: string;
+  readonly isFile: boolean;
+}
+
+const ENV_MARKER_PREFIX = "\u0000ccpp-env:";
+const MARKER_TOKEN_PREFIX = "\u0000ccpp-";
+
+/** Escape a string for insertion inside a JSON string literal. */
+function escapeJsonString(value: string): string {
+  return JSON.stringify(value).slice(1, -1);
+}
+
 /**
- * Replace ${ENV_VAR} / ${ENV_VAR:-default} tokens with values from `env`.
+ * Replace ${ENV_VAR} / ${ENV_VAR:-default} tokens, TRACKING the ones that must
+ * stay references:
  *
- * - ${VAR:-default} substitutes the literal default when unset/empty — the
- *   default may be empty, which expresses "configured but inactive until the
- *   env var is set" (empty provider credentials are skipped at discovery).
- * - Bare ${VAR} resolves to "" when unset/empty, and the var name is recorded
- *   in `missing` so the caller can surface a load warning. Missing environment
- *   info degrades (provider/region inactive, ephemeral inbound key) instead of
- *   failing the boot; structural config errors still fail fast.
+ * - `${NAME_FILE}` (name ends `_FILE`) is NOT resolved: it becomes the file
+ *   sentinel token `\u0000ccpp-file:NAME_FILE\u0000` (escaped for JSON source),
+ *   and a `{name, resolved, isFile:true}` table entry is recorded. The file is
+ *   read at call time (`readSecret` / `resolveSecret`).
+ * - Bare `${NAME}` becomes the marker token `\u0000ccpp-env:<index>\u0000` with a
+ *   `{name, resolved, isFile:false}` table entry. Secret positions turn that
+ *   marker into an env `SecretRef` resolved at call time (with a legacy
+ *   warning); non-secret fields resolve it via `decodeMarkers`. An unset/empty
+ *   bare var resolves empty and its name is added to `missing`.
+ * - `${VAR:-default}` resolves inline at load (bash-like default; empty default
+ *   is the "configured but inactive" form), preserving the historical behavior.
  *
- * Env values are runtime data, so they are escaped for the surrounding JSON
- * string; default text is file-source and inserted verbatim.
+ * Env values never enter the returned JSON text for tracked refs — only the
+ * marker tokens do (escaped for the surrounding JSON string). Default text is
+ * file-source and inserted verbatim; a substituted env value is JSON-escaped.
  */
-function interpolateEnv(
+export function interpolateEnvTracked(
   text: string,
   env: Record<string, string | undefined>,
   missing: Set<string>,
-): string {
-  return text.replace(ENV_REF, (_match, name: string, fallback: string | undefined) => {
-    const value = env[name];
-    if (value !== undefined && value !== "") {
-      // Escape the value for the surrounding JSON string: JSON.stringify
-      // handles backslashes, quotes, and all control characters (\n, \r, \t,
-      // \u0000-\u001f) so an env value can never break JSON parsing.
-      return JSON.stringify(value).slice(1, -1);
+): { text: string; table: MarkerEntry[] } {
+  const table: MarkerEntry[] = [];
+  const interpolated = text.replace(
+    ENV_REF,
+    (_match, name: string, fallback: string | undefined) => {
+      const value = env[name] ?? "";
+      const hasValue = value !== "";
+      if (name.endsWith("_FILE")) {
+        table.push({ name, resolved: hasValue ? value : (fallback ?? ""), isFile: true });
+        return escapeJsonString(`${FILE_REF_SENTINEL}${name}\u0000`);
+      }
+      if (fallback !== undefined) {
+        return hasValue ? escapeJsonString(value) : fallback;
+      }
+      if (!hasValue) missing.add(name);
+      const index = table.length;
+      table.push({ name, resolved: hasValue ? value : "", isFile: false });
+      return escapeJsonString(`${ENV_MARKER_PREFIX}${index}\u0000`);
+    },
+  );
+  return { text: interpolated, table };
+}
+
+/**
+ * Resolve tracked markers in a NON-secret string field (URLs, paths, ids...)
+ * to their resolved text. Markers must never leak into a validated config.
+ */
+export function decodeMarkers(s: string, table: readonly MarkerEntry[]): string {
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const start = s.indexOf(MARKER_TOKEN_PREFIX, i);
+    if (start === -1) {
+      out += s.slice(i);
+      break;
     }
-    if (fallback !== undefined) return fallback;
-    missing.add(name);
-    return "";
-  });
+    out += s.slice(i, start);
+    const end = s.indexOf("\u0000", start + 1);
+    if (end === -1) {
+      out += s.slice(start);
+      break;
+    }
+    const token = s.slice(start + 1, end);
+    if (token.startsWith("ccpp-env:")) {
+      out += table[Number(token.slice("ccpp-env:".length))]?.resolved ?? "";
+    } else if (token.startsWith("ccpp-file:")) {
+      const name = token.slice("ccpp-file:".length);
+      out += table.find((e) => e.isFile && e.name === name)?.resolved ?? "";
+    }
+    i = end + 1;
+  }
+  return out;
+}
+
+/**
+ * Parse a SECRET field's interpolated text: a single env/file marker becomes a
+ * `SecretRef` (env ref / file ref), plain text stays a literal string, and a
+ * mixture of marker + text (or a malformed marker) is rejected.
+ */
+export function parseSecretField(raw: string, table: readonly MarkerEntry[]): SecretInput {
+  const hasMarker = raw.includes(FILE_REF_SENTINEL) || raw.includes(ENV_MARKER_PREFIX);
+  if (!hasMarker) return raw;
+  if (raw.startsWith(FILE_REF_SENTINEL) && raw.endsWith("\u0000")) {
+    const name = raw.slice(FILE_REF_SENTINEL.length, -1);
+    if (name.length > 0 && !name.includes("\u0000")) return { kind: "file", envVar: name };
+  }
+  if (raw.startsWith(ENV_MARKER_PREFIX) && raw.endsWith("\u0000")) {
+    const indexText = raw.slice(ENV_MARKER_PREFIX.length, -1);
+    if (indexText.length > 0 && Number.isInteger(Number(indexText))) {
+      const entry = table[Number(indexText)];
+      if (entry !== undefined) return { kind: "env", envVar: entry.name };
+    }
+  }
+  throw new ConfigError(
+    "secret value must be a single ${VAR}/${VAR_FILE} reference or plain text, not a mixture",
+  );
 }
 
 function assert(condition: unknown, message: string): asserts condition {
@@ -1097,9 +1320,12 @@ function isSecureExternalUrl(url: string): boolean {
 
 // --- Per-section validators (each returns its typed slice of ProxyConfig) ---
 
-function validateServer(raw: unknown): { host: string; port: number } {
+function validateServer(raw: unknown, ctx: ValidationContext): { host: string; port: number } {
   assert(isRecord(raw), "config.server must be an object");
-  const host = assertNonEmptyString(raw.host, "config.server.host");
+  const host = assertNonEmptyString(
+    decodeMarkers(assertNonEmptyString(raw.host, "config.server.host"), ctx.table),
+    "config.server.host",
+  );
   // `0.0.0.0` binds every interface (incl. VPN/public). It's only appropriate
   // inside the container (compose publishes it on the LAN IP only). Warn if it
   // appears in the config's own host field; configFromText also surfaces this
@@ -1119,32 +1345,82 @@ function validateServer(raw: unknown): { host: string; port: number } {
 }
 
 /**
- * Validate inbound auth. Entries may legitimately resolve empty (e.g. bare
- * `${PROXY_INBOUND_KEY}` with the env var unset) — empties are filtered, and
- * when nothing remains an EPHEMERAL key is minted so `keys` is always non-empty
- * (every auth call site assumes at least one key) and auth is never bypassed:
- * `extractInboundCredential` can never produce "" so an empty key matches
- * nothing. Ephemeral-prefixed entries are runtime artifacts — stripped and
- * re-minted so a stale one from a GET round-trip never becomes a real key. The
- * shipped `.env.example` placeholder (`INBOUND_KEY_PLACEHOLDER`) is treated
- * the same way: leaving `PROXY_INBOUND_KEY` at the placeholder is equivalent
- * to not setting it, so a placeholder is never accepted as a real key.
+ * Validate inbound auth entries into normalized `InboundKeyEntry`s (spec §1.2).
+ *
+ * - Raw strings are legacy entries: normalized to a derived `key-<sha256:8>`
+ *   label; empty/placeholder/ephemeral literal values are filtered as before.
+ * - Objects take `{label, key|keyFile, contextWindowTokens?, maxOutputTokens?,
+ *   defaultEffort?}`: label must be non-empty and unique, exactly one of
+ *   key/keyFile, limits positive ints, defaultEffort on the ladder.
+ * - Env/file refs STAY even when unresolved (read failures are runtime: auth
+ *   fail-closed 401, never a load error).
+ * - When no entry remains an EPHEMERAL labeled key is minted so `keys` is
+ *   always non-empty and auth is never bypassed (`extractInboundCredential`
+ *   can never produce ""); the `ephemeralKey` marker is preserved.
  */
-function validateInboundAuth(raw: unknown): InboundAuthConfig {
+function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthConfig {
   assert(isRecord(raw), "config.inboundAuth must be an object");
   assert(Array.isArray(raw.keys), "config.inboundAuth.keys must be an array");
-  const kept: string[] = [];
-  for (const k of raw.keys) {
-    assert(typeof k === "string", "config.inboundAuth.keys entry must be a string");
-    if (k.length > 0 && k !== INBOUND_KEY_PLACEHOLDER && !isEphemeralInboundKey(k)) kept.push(k);
+  const kept: InboundKeyEntry[] = [];
+  const seenLabels = new Set<string>();
+  for (let i = 0; i < raw.keys.length; i++) {
+    const item: unknown = raw.keys[i];
+    const where = `config.inboundAuth.keys[${i}]`;
+    if (typeof item === "string") {
+      const parsed = parseSecretFieldWithContext(item, ctx);
+      const secret = toSecretRef(parsed);
+      if (isFilteredLiteralSecret(secret)) continue;
+      kept.push({ label: derivedKeyLabel(secret), secret });
+      continue;
+    }
+    assert(isRecord(item), `${where} must be a string or an object`);
+    assert(typeof item.label === "string", `${where}.label must be a non-empty string`);
+    const label = decodeMarkers(item.label, ctx.table);
+    assert(label.length > 0, `${where}.label must be a non-empty string`);
+    assert(!seenLabels.has(label), `${where}.label "${label}" is not unique`);
+    seenLabels.add(label);
+    const hasKey = item.key !== undefined;
+    const hasKeyFile = item.keyFile !== undefined;
+    assert(hasKey !== hasKeyFile, `${where} must set exactly one of key or keyFile`);
+    let secret: SecretRef;
+    if (hasKey) {
+      const parsed = parseSecretFieldWithContext(assertString(item.key, `${where}.key`), ctx);
+      secret = toSecretRef(parsed);
+      if (isFilteredLiteralSecret(secret)) continue;
+    } else {
+      const rawPath = assertString(item.keyFile, `${where}.keyFile`);
+      secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
+    }
+    const contextWindowTokens = optionalPositiveInt(
+      item.contextWindowTokens,
+      `${where}.contextWindowTokens`,
+    );
+    const maxOutputTokens = optionalPositiveInt(item.maxOutputTokens, `${where}.maxOutputTokens`);
+    const defaultEffort = optionalReasoningEffort(item.defaultEffort, `${where}.defaultEffort`);
+    kept.push({
+      label,
+      secret,
+      ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
+      ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+      ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+    });
   }
   if (kept.length === 0) {
-    return { keys: [generateEphemeralInboundKey()], ephemeralKey: true };
+    return {
+      keys: [
+        { label: "ephemeral", secret: { kind: "literal", value: generateEphemeralInboundKey() } },
+      ],
+      ephemeralKey: true,
+    };
   }
   return { keys: kept };
 }
 
-function validateRegions(raw: unknown, primaryRegion: RegionKey): RegionConfig[] {
+function validateRegions(
+  raw: unknown,
+  primaryRegion: RegionKey,
+  ctx: ValidationContext,
+): RegionConfig[] {
   assert(Array.isArray(raw) && raw.length > 0, "config.regions must be a non-empty array");
   const regions: RegionConfig[] = [];
   const seenKeys = new Set<string>();
@@ -1154,7 +1430,10 @@ function validateRegions(raw: unknown, primaryRegion: RegionKey): RegionConfig[]
       VALID_REGION_KEYS.includes(r.key as RegionKey),
       `config.regions[].key must be one of ${VALID_REGION_KEYS.join(", ")}`,
     );
-    const awsRegion = assertNonEmptyString(r.awsRegion, "config.regions[].awsRegion");
+    const awsRegion = assertNonEmptyString(
+      decodeMarkers(assertNonEmptyString(r.awsRegion, "config.regions[].awsRegion"), ctx.table),
+      "config.regions[].awsRegion",
+    );
     assert(!seenKeys.has(r.key as string), `config.regions has duplicate key: ${r.key}`);
     seenKeys.add(r.key as string);
     regions.push({ key: r.key as RegionKey, awsRegion });
@@ -1166,13 +1445,17 @@ function validateRegions(raw: unknown, primaryRegion: RegionKey): RegionConfig[]
   return regions;
 }
 
-function validateBedrockProvider(raw: unknown): BedrockProviderConfig {
+function validateBedrockProvider(raw: unknown, ctx: ValidationContext): BedrockProviderConfig {
   assert(isRecord(raw), "config.providers.bedrock must be an object");
   // Credential may be empty (=> Bedrock disabled; see BedrockProviderConfig).
-  const credential = assertString(raw.credential, "config.providers.bedrock.credential");
+  const credential = validateProviderCredentialField(raw, "config.providers.bedrock", ctx);
+  assert(credential !== undefined, "config.providers.bedrock.credential must be a string");
   assert(isRecord(raw.hosts), "config.providers.bedrock.hosts must be an object");
-  const converse = raw.hosts.converse;
-  const mantle = raw.hosts.mantle;
+  const converseRaw = raw.hosts.converse;
+  const converse =
+    typeof converseRaw === "string" ? decodeMarkers(converseRaw, ctx.table) : converseRaw;
+  const mantleRaw = raw.hosts.mantle;
+  const mantle = typeof mantleRaw === "string" ? decodeMarkers(mantleRaw, ctx.table) : mantleRaw;
   assert(
     typeof converse === "string" && converse.includes("{region}"),
     "config.providers.bedrock.hosts.converse must be a string containing {region}",
@@ -1182,7 +1465,9 @@ function validateBedrockProvider(raw: unknown): BedrockProviderConfig {
     "config.providers.bedrock.hosts.mantle must be a string containing {region}",
   );
   // Control-plane host is optional; default to the standard Bedrock endpoint.
-  const control = raw.hosts.control ?? DEFAULT_BEDROCK_HOSTS.control;
+  const controlRaw = raw.hosts.control ?? DEFAULT_BEDROCK_HOSTS.control;
+  const control =
+    typeof controlRaw === "string" ? decodeMarkers(controlRaw, ctx.table) : controlRaw;
   assert(
     typeof control === "string" && control.includes("{region}"),
     "config.providers.bedrock.hosts.control must be a string containing {region}",
@@ -1206,6 +1491,7 @@ function validateExternalProviderRegion(
   providerKey: string,
   regionKey: string,
   raw: unknown,
+  ctx: ValidationContext,
 ): ExternalProviderRegion {
   const where = `config.providers.${providerKey}.regions.${regionKey}`;
   assert(isRecord(raw), `${where} must be an object`);
@@ -1214,21 +1500,14 @@ function validateExternalProviderRegion(
   // Optional structural strings: a present non-string fails fast, never
   // silently ignored (an ignored workspaceId/region/basePath would change the
   // built origin without telling the operator).
-  const hostTemplate =
-    raw.hostTemplate === undefined
-      ? undefined
-      : assertString(raw.hostTemplate, `${where}.hostTemplate`);
-  const basePath =
-    raw.basePath === undefined ? undefined : assertString(raw.basePath, `${where}.basePath`);
-  const workspaceId =
-    raw.workspaceId === undefined
-      ? undefined
-      : assertString(raw.workspaceId, `${where}.workspaceId`);
-  const region = raw.region === undefined ? undefined : assertString(raw.region, `${where}.region`);
+  const hostTemplate = decodeOptionalString(raw.hostTemplate, `${where}.hostTemplate`, ctx);
+  const basePath = decodeOptionalString(raw.basePath, `${where}.basePath`, ctx);
+  const workspaceId = decodeOptionalString(raw.workspaceId, `${where}.workspaceId`, ctx);
+  const region = decodeOptionalString(raw.region, `${where}.region`, ctx);
 
   // modelsUrl is the region's discovery endpoint: required, secure — but an
   // EMPTY string (env ref resolved empty) deactivates just this region.
-  const modelsUrl = assertString(raw.modelsUrl, `${where}.modelsUrl`);
+  const modelsUrl = decodeMarkers(assertString(raw.modelsUrl, `${where}.modelsUrl`), ctx.table);
   if (modelsUrl === "") {
     inactiveReason = `${where}.modelsUrl is empty (unset env ref?) — region inactive`;
   } else {
@@ -1257,15 +1536,19 @@ function validateExternalProviderRegion(
   }
 
   // Region credential pool: an explicit `credentials` array (or a flat
-  // `credential`) makes this region OWN a pool; ABSENT = inherit the provider
-  // pool. A present-but-empty pool (unset env refs) deactivates the region.
+  // `credential`/`credentialFile`) makes this region OWN a pool; ABSENT =
+  // inherit the provider pool. A present-but-empty pool deactivates the region.
   let credentials: readonly CredentialPoolEntry[] | undefined;
-  if (raw.credentials !== undefined || raw.credential !== undefined) {
+  if (
+    raw.credentials !== undefined ||
+    raw.credential !== undefined ||
+    raw.credentialFile !== undefined
+  ) {
     let pool: CredentialPoolEntry[];
     if (raw.credentials !== undefined) {
-      pool = validateCredentialPool(raw.credentials, `${where}.credentials`);
+      pool = validateCredentialPool(raw.credentials, `${where}.credentials`, ctx);
     } else {
-      const flat = assertString(raw.credential, `${where}.credential`);
+      const flat = validateProviderCredentialField(raw, where, ctx) ?? "";
       pool = flat === "" ? [] : [{ credential: flat, label: DEFAULT_POOL_LABEL }];
     }
     if (pool.length === 0) {
@@ -1273,9 +1556,13 @@ function validateExternalProviderRegion(
     }
     credentials = pool;
   }
-  if (raw.billingMode !== undefined) {
+  const billingMode =
+    typeof raw.billingMode === "string"
+      ? decodeMarkers(raw.billingMode, ctx.table)
+      : raw.billingMode;
+  if (billingMode !== undefined) {
     assert(
-      VALID_BILLING_MODES.includes(raw.billingMode as (typeof VALID_BILLING_MODES)[number]),
+      VALID_BILLING_MODES.includes(billingMode as (typeof VALID_BILLING_MODES)[number]),
       `${where}.billingMode must be one of ${VALID_BILLING_MODES.join(", ")}`,
     );
   }
@@ -1290,9 +1577,7 @@ function validateExternalProviderRegion(
     ...(credentials !== undefined && credentials.length > 0
       ? { credential: (credentials[0] as CredentialPoolEntry).credential }
       : {}),
-    ...(raw.billingMode !== undefined
-      ? { billingMode: raw.billingMode as "token-plan" | "payg" }
-      : {}),
+    ...(billingMode !== undefined ? { billingMode: billingMode as "token-plan" | "payg" } : {}),
     ...(inactiveReason !== undefined ? { inactiveReason } : {}),
   };
 }
@@ -1307,17 +1592,20 @@ function validateExternalProviderRegion(
  * no hostTemplate) is valid: the regions carry the endpoints; provider-level
  * `modelsUrl` may then be absent.
  */
-function validateExternalProvider(key: string, raw: unknown): ExternalProviderConfig {
+function validateExternalProvider(
+  key: string,
+  raw: unknown,
+  ctx: ValidationContext,
+): ExternalProviderConfig {
   const where = `config.providers.${key}`;
   assert(isRecord(raw), `${where} must be an object`);
-  const ptype = raw.type;
+  const ptype = typeof raw.type === "string" ? decodeMarkers(raw.type, ctx.table) : raw.type;
   assert(
     VALID_EXTERNAL_TYPES.includes(ptype as (typeof VALID_EXTERNAL_TYPES)[number]),
     `${where}.type must be one of ${VALID_EXTERNAL_TYPES.join(", ")}`,
   );
-  const flatCredential =
-    raw.credential === undefined ? "" : assertString(raw.credential, `${where}.credential`);
-  const auth = raw.auth;
+  const flatCredential = validateProviderCredentialField(raw, where, ctx) ?? "";
+  const auth = typeof raw.auth === "string" ? decodeMarkers(raw.auth, ctx.table) : raw.auth;
   assert(
     VALID_AUTH_STYLES.includes(auth as ProviderAuthStyle),
     `${where}.auth must be one of ${VALID_AUTH_STYLES.join(", ")}`,
@@ -1329,7 +1617,7 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
   // the host/URL reasons below so those stay first).
   const credentials: readonly CredentialPoolEntry[] =
     raw.credentials !== undefined
-      ? validateCredentialPool(raw.credentials, `${where}.credentials`)
+      ? validateCredentialPool(raw.credentials, `${where}.credentials`, ctx)
       : flatCredential === ""
         ? []
         : [{ credential: flatCredential, label: DEFAULT_POOL_LABEL }];
@@ -1338,19 +1626,11 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
   // presence is tracked from the string value (the only shape that builds an
   // origin); `workspaceId`/`region` may be absent when no placeholder needs
   // them, but a wrong-typed value is always a config error.
-  const hostTemplate =
-    raw.hostTemplate === undefined
-      ? undefined
-      : assertString(raw.hostTemplate, `${where}.hostTemplate`);
-  const basePath =
-    raw.basePath === undefined ? undefined : assertString(raw.basePath, `${where}.basePath`);
-  const workspaceId =
-    raw.workspaceId === undefined
-      ? undefined
-      : assertString(raw.workspaceId, `${where}.workspaceId`);
-  const region = raw.region === undefined ? undefined : assertString(raw.region, `${where}.region`);
-  const baseUrlInput =
-    raw.baseUrl === undefined ? undefined : assertString(raw.baseUrl, `${where}.baseUrl`);
+  const hostTemplate = decodeOptionalString(raw.hostTemplate, `${where}.hostTemplate`, ctx);
+  const basePath = decodeOptionalString(raw.basePath, `${where}.basePath`, ctx);
+  const workspaceId = decodeOptionalString(raw.workspaceId, `${where}.workspaceId`, ctx);
+  const region = decodeOptionalString(raw.region, `${where}.region`, ctx);
+  const baseUrlInput = decodeOptionalString(raw.baseUrl, `${where}.baseUrl`, ctx);
 
   // Regions map: validate + PRESERVE (each region independently skippable).
   // Built on a null prototype so an operator-supplied key can never touch
@@ -1361,7 +1641,7 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     const map: Record<string, ExternalProviderRegion> = Object.create(null);
     for (const [regionKey, rawRegion] of Object.entries(raw.regions)) {
       assertSafeMapKey(regionKey, `${where}.regions`);
-      map[regionKey] = validateExternalProviderRegion(key, regionKey, rawRegion);
+      map[regionKey] = validateExternalProviderRegion(key, regionKey, rawRegion, ctx);
     }
     regions = map;
   }
@@ -1416,7 +1696,7 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
   // absent (=> "") for regions-only providers, where each region has its own.
   let modelsUrl = "";
   if (raw.modelsUrl !== undefined || regions === undefined) {
-    modelsUrl = assertString(raw.modelsUrl, `${where}.modelsUrl`);
+    modelsUrl = decodeMarkers(assertString(raw.modelsUrl, `${where}.modelsUrl`), ctx.table);
     if (modelsUrl === "") {
       inactiveReason ??= `${where}.modelsUrl is empty (unset env ref?) — provider inactive`;
     } else {
@@ -1461,18 +1741,22 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
       typeof raw.sanitizeUnsupportedServerTools === "boolean",
     `${where}.sanitizeUnsupportedServerTools must be a boolean`,
   );
+  const defaultOutputConfigEffort =
+    typeof raw.defaultOutputConfigEffort === "string"
+      ? decodeMarkers(raw.defaultOutputConfigEffort, ctx.table)
+      : raw.defaultOutputConfigEffort;
   assert(
-    raw.defaultOutputConfigEffort === undefined ||
-      VALID_OUTPUT_CONFIG_EFFORTS.includes(raw.defaultOutputConfigEffort as OutputConfigEffort),
+    defaultOutputConfigEffort === undefined ||
+      VALID_OUTPUT_CONFIG_EFFORTS.includes(defaultOutputConfigEffort as OutputConfigEffort),
     `${where}.defaultOutputConfigEffort must be one of ${VALID_OUTPUT_CONFIG_EFFORTS.join(", ")}`,
   );
 
   const zaiWire =
-    raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`);
+    raw.zaiWire === undefined ? undefined : validateZaiWire(raw.zaiWire, `${where}.zaiWire`, ctx);
   const contextWindows =
     raw.contextWindows === undefined
       ? undefined
-      : validateContextWindows(raw.contextWindows, `${where}.contextWindows`);
+      : validateContextWindows(raw.contextWindows, `${where}.contextWindows`, ctx);
 
   return {
     type: ptype as "anthropic" | "openai",
@@ -1491,8 +1775,8 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
     ...(raw.sanitizeUnsupportedServerTools === true
       ? { sanitizeUnsupportedServerTools: true }
       : {}),
-    ...(raw.defaultOutputConfigEffort !== undefined
-      ? { defaultOutputConfigEffort: raw.defaultOutputConfigEffort as OutputConfigEffort }
+    ...(defaultOutputConfigEffort !== undefined
+      ? { defaultOutputConfigEffort: defaultOutputConfigEffort as OutputConfigEffort }
       : {}),
     ...(raw.accountScoped === true ? { accountScoped: true } : {}),
     ...(zaiWire !== undefined ? { zaiWire } : {}),
@@ -1505,12 +1789,13 @@ function validateExternalProvider(key: string, raw: unknown): ExternalProviderCo
 
 function validateExternalProviders(
   providers: Record<string, unknown>,
+  ctx: ValidationContext,
 ): Record<string, ExternalProviderConfig> {
   const external: Record<string, ExternalProviderConfig> = Object.create(null);
   for (const [key, rawProvider] of Object.entries(providers)) {
     if (key === "bedrock") continue;
     assertSafeMapKey(key, "config.providers");
-    external[key] = validateExternalProvider(key, rawProvider);
+    external[key] = validateExternalProvider(key, rawProvider, ctx);
   }
   return external;
 }
@@ -1530,7 +1815,7 @@ function validateChatPage(raw: unknown): ChatPageConfig {
   return { enabled: raw.enabled === true };
 }
 
-function validateLogging(raw: unknown): LoggingConfig {
+function validateLogging(raw: unknown, ctx: ValidationContext): LoggingConfig {
   assert(raw === undefined || isRecord(raw), "config.logging must be an object");
   const rawLogging: Record<string, unknown> = isRecord(raw) ? raw : {};
   assert(
@@ -1545,6 +1830,8 @@ function validateLogging(raw: unknown): LoggingConfig {
   const rawCompression = isRecord(rawLogging.compression) ? rawLogging.compression : {};
   const rawMinAge = rawCompression.minAgeMinutes;
   const rawCapture = isRecord(rawLogging.capture) ? rawLogging.capture : {};
+  const decodeDir = (value: unknown): unknown =>
+    typeof value === "string" ? decodeMarkers(value, ctx.table) : value;
   // Bounded integer option: an absent/invalid value falls back to `dflt`.
   const intOption = (
     v: unknown,
@@ -1554,9 +1841,9 @@ function validateLogging(raw: unknown): LoggingConfig {
   ): number => (typeof v === "number" && Number.isInteger(v) && v >= min && v <= max ? v : dflt);
   return {
     enabled: rawLogging.enabled === true,
-    dir: stringOrDefault(rawLogging.dir, "./logs"),
-    systemDir: stringOrDefault(rawLogging.systemDir, "system"),
-    sessionDir: stringOrDefault(rawLogging.sessionDir, "sessions"),
+    dir: stringOrDefault(decodeDir(rawLogging.dir), "./logs"),
+    systemDir: stringOrDefault(decodeDir(rawLogging.systemDir), "system"),
+    sessionDir: stringOrDefault(decodeDir(rawLogging.sessionDir), "sessions"),
     captureTimeoutMs,
     compression: {
       enabled: rawCompression.enabled !== false,
@@ -1602,24 +1889,27 @@ function validateLogging(raw: unknown): LoggingConfig {
  */
 function validateVirtualModels(
   raw: unknown,
+  ctx: ValidationContext,
 ): Readonly<Record<string, readonly string[]>> | undefined {
   if (raw === undefined) return undefined;
   assert(isRecord(raw), "config.virtualModels must be an object");
   const out: Record<string, readonly string[]> = Object.create(null);
-  for (const [tier, entries] of Object.entries(raw)) {
+  for (const [tierRaw, entries] of Object.entries(raw)) {
+    const tier = decodeMarkers(tierRaw, ctx.table);
     assertSafeMapKey(tier, "config.virtualModels");
     assert(Array.isArray(entries), `config.virtualModels["${tier}"] must be an array`);
     const kept: string[] = [];
     for (const entry of entries) {
       if (typeof entry !== "string") continue;
+      const decoded = decodeMarkers(entry, ctx.table);
       let parsed: CanonicalId;
       try {
-        parsed = parseCanonicalId(entry);
+        parsed = parseCanonicalId(decoded);
       } catch {
         continue;
       }
       if (parsed.provider === "virtual") continue; // no nested tiers
-      kept.push(entry);
+      kept.push(decoded);
     }
     if (kept.length > 0) out[tier] = kept;
   }
@@ -1639,18 +1929,21 @@ function validateVirtualModels(
 function validateExperiments(
   raw: unknown,
   virtualModels: Readonly<Record<string, readonly string[]>> | undefined,
+  ctx: ValidationContext,
 ): Readonly<Record<string, Readonly<Record<string, number>>>> | undefined {
   if (raw === undefined) return undefined;
   assert(isRecord(raw), "config.experiments must be an object");
   const out: Record<string, Record<string, number>> = Object.create(null);
-  for (const [tier, weightsRaw] of Object.entries(raw)) {
+  for (const [tierRaw, weightsRaw] of Object.entries(raw)) {
+    const tier = decodeMarkers(tierRaw, ctx.table);
     assertSafeMapKey(tier, "config.experiments");
     assert(isRecord(weightsRaw), `config.experiments["${tier}"] must be an object`);
     const candidates = virtualModels?.[tier];
     if (candidates === undefined) continue; // unknown tier — dropped (warned at load)
     const kept: Record<string, number> = Object.create(null);
     let hasPositive = false;
-    for (const [candidate, weight] of Object.entries(weightsRaw)) {
+    for (const [candidateRaw, weight] of Object.entries(weightsRaw)) {
+      const candidate = decodeMarkers(candidateRaw, ctx.table);
       assertSafeMapKey(candidate, `config.experiments["${tier}"]`);
       assert(
         typeof weight === "number",
@@ -1780,19 +2073,32 @@ function tokenOptimizationWarnings(config: ProxyConfig): string[] {
 
 /** Validate a parsed object into a typed, frozen ProxyConfig. */
 export function validateConfig(raw: unknown): ProxyConfig {
+  return validateConfigWithContext(raw, { table: [], legacyEnvSecrets: new Set() });
+}
+
+/** Tracked-interpolation validation (configFromText passes the marker table). */
+function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyConfig {
   assert(isRecord(raw), "Config root must be an object");
 
-  const server = validateServer(raw.server);
-  const inboundAuth = validateInboundAuth(raw.inboundAuth);
+  const server = validateServer(raw.server, ctx);
+  const inboundAuth = validateInboundAuth(raw.inboundAuth, ctx);
 
+  const primaryRegionRaw =
+    typeof raw.primaryRegion === "string"
+      ? decodeMarkers(raw.primaryRegion, ctx.table)
+      : raw.primaryRegion;
   assert(
-    VALID_REGION_KEYS.includes(raw.primaryRegion as RegionKey),
+    VALID_REGION_KEYS.includes(primaryRegionRaw as RegionKey),
     `config.primaryRegion must be one of ${VALID_REGION_KEYS.join(", ")}`,
   );
-  const primaryRegion = raw.primaryRegion as RegionKey;
+  const primaryRegion = primaryRegionRaw as RegionKey;
 
+  const profilePreferenceRaw =
+    typeof raw.profilePreference === "string"
+      ? decodeMarkers(raw.profilePreference, ctx.table)
+      : raw.profilePreference;
   assert(
-    VALID_PROFILE_PREFERENCES.includes(raw.profilePreference as ProfilePreference),
+    VALID_PROFILE_PREFERENCES.includes(profilePreferenceRaw as ProfilePreference),
     `config.profilePreference must be one of ${VALID_PROFILE_PREFERENCES.join(", ")}`,
   );
 
@@ -1811,17 +2117,17 @@ export function validateConfig(raw: unknown): ProxyConfig {
     "config.claudeFallbackToMantle must be a boolean",
   );
 
-  const regions = validateRegions(raw.regions, primaryRegion);
+  const regions = validateRegions(raw.regions, primaryRegion, ctx);
 
   assert(isRecord(raw.providers), "config.providers must be an object");
   // An absent bedrock block disables Bedrock (external providers only).
   const bedrock =
     raw.providers.bedrock === undefined
       ? undefined
-      : validateBedrockProvider(raw.providers.bedrock);
-  const external = validateExternalProviders(raw.providers);
-  const virtualModels = validateVirtualModels(raw.virtualModels);
-  const experiments = validateExperiments(raw.experiments, virtualModels);
+      : validateBedrockProvider(raw.providers.bedrock, ctx);
+  const external = validateExternalProviders(raw.providers, ctx);
+  const virtualModels = validateVirtualModels(raw.virtualModels, ctx);
+  const experiments = validateExperiments(raw.experiments, virtualModels, ctx);
 
   assert(
     raw.stickySessions === undefined || typeof raw.stickySessions === "boolean",
@@ -1838,12 +2144,12 @@ export function validateConfig(raw: unknown): ProxyConfig {
     server,
     inboundAuth,
     primaryRegion,
-    profilePreference: raw.profilePreference as ProfilePreference,
+    profilePreference: profilePreferenceRaw as ProfilePreference,
     refreshIntervalMinutes: raw.refreshIntervalMinutes,
     claudeFallbackToMantle: raw.claudeFallbackToMantle,
     regions,
     providers: { ...(bedrock ? { bedrock } : {}), external },
-    logging: validateLogging(raw.logging),
+    logging: validateLogging(raw.logging, ctx),
     chatPage,
     limits: validateLimits(raw.limits),
     maxFailoverAttempts: validateMaxFailoverAttempts(raw.maxFailoverAttempts),
@@ -1919,15 +2225,30 @@ async function configFromText(
   missing: Set<string>,
   sourceLabel: string,
 ): Promise<ProxyConfig> {
-  const interpolated = interpolateEnv(stripJsonComments(rawText), env, missing);
+  const { text: interpolated, table } = interpolateEnvTracked(
+    stripJsonComments(rawText),
+    env,
+    missing,
+  );
   let parsed: unknown;
   try {
     parsed = JSON.parse(interpolated);
   } catch (err) {
     throw new ConfigError(`${sourceLabel} is not valid JSON after processing`, { cause: err });
   }
-  const validated = validateConfig(parsed);
-  const vmWarnings = droppedVirtualEntryWarnings(parsed, validated);
+  const ctx: ValidationContext = { table, legacyEnvSecrets: new Set() };
+  const validated = validateConfigWithContext(parsed, ctx);
+  const legacySecretWarnings = [...ctx.legacyEnvSecrets]
+    .sort()
+    .map((name) => `legacy_env_secret:${name}`);
+  const secretEnvMissingWarnings = [
+    ...new Set(
+      table
+        .filter((entry) => entry.isFile && entry.resolved === "")
+        .map((entry) => `secret_env_missing:${entry.name}`),
+    ),
+  ];
+  const vmWarnings = droppedVirtualEntryWarnings(parsed, validated, table);
   for (const w of vmWarnings) console.warn(`config: ${w}`);
   // A per-type provider field set on the wrong `type` validates but is NEVER
   // read (router.ts wires each field per-type) — report each so an operator
@@ -1935,7 +2256,7 @@ async function configFromText(
   // degrades rather than fails on misplaced info.
   const misplaced = misplacedProviderFieldWarnings(validated);
   for (const w of misplaced) console.warn(`config: ${w}`);
-  const expWarnings = droppedExperimentWarnings(parsed, validated);
+  const expWarnings = droppedExperimentWarnings(parsed, validated, table);
   for (const w of expWarnings) console.warn(`config: ${w}`);
   const optimizerWarnings = tokenOptimizationWarnings(validated);
   for (const w of optimizerWarnings) console.warn(`config: ${w}`);
@@ -1944,6 +2265,8 @@ async function configFromText(
   const hostWarnings = serverHostWarnings(validated);
   const warnings = [
     ...(missing.size > 0 ? [...missing].sort() : []),
+    ...legacySecretWarnings,
+    ...secretEnvMissingWarnings,
     ...hostWarnings,
     ...misplaced,
     ...expWarnings,
@@ -2039,15 +2362,21 @@ function misplacedProviderFieldWarnings(config: ProxyConfig): string[] {
  * cause of an empty-after-interpolation entry is already covered by the
  * missing-env warning.
  */
-function droppedVirtualEntryWarnings(parsed: unknown, validated: ProxyConfig): string[] {
+function droppedVirtualEntryWarnings(
+  parsed: unknown,
+  validated: ProxyConfig,
+  table: readonly MarkerEntry[],
+): string[] {
   if (!isRecord(parsed) || !isRecord(parsed.virtualModels)) return [];
   const warnings: string[] = [];
-  for (const [tier, entries] of Object.entries(parsed.virtualModels)) {
+  for (const [tierRaw, entries] of Object.entries(parsed.virtualModels)) {
     if (!Array.isArray(entries)) continue; // structural — validateConfig already threw
+    const tier = decodeMarkers(tierRaw, table);
     const kept = validated.virtualModels?.[tier] ?? [];
     for (const entry of entries) {
-      if (typeof entry === "string" && kept.includes(entry)) continue;
-      const label = typeof entry === "string" ? `"${entry}"` : JSON.stringify(entry);
+      const decoded = typeof entry === "string" ? decodeMarkers(entry, table) : entry;
+      if (typeof decoded === "string" && kept.includes(decoded)) continue;
+      const label = typeof decoded === "string" ? `"${decoded}"` : JSON.stringify(decoded);
       warnings.push(`virtualModels["${tier}"] dropped unusable entry ${label}`);
     }
   }
@@ -2060,11 +2389,16 @@ function droppedVirtualEntryWarnings(parsed: unknown, validated: ProxyConfig): s
  * mirrors {@link warnDroppedVirtualEntries}, but also lands in `loadWarnings`
  * so it surfaces in /status.json, /api/config/status, and doctor.
  */
-function droppedExperimentWarnings(parsed: unknown, validated: ProxyConfig): string[] {
+function droppedExperimentWarnings(
+  parsed: unknown,
+  validated: ProxyConfig,
+  table: readonly MarkerEntry[],
+): string[] {
   if (!isRecord(parsed) || !isRecord(parsed.experiments)) return [];
   const warnings: string[] = [];
-  for (const [tier, weightsRaw] of Object.entries(parsed.experiments)) {
+  for (const [tierRaw, weightsRaw] of Object.entries(parsed.experiments)) {
     if (!isRecord(weightsRaw)) continue; // structural — validateConfig already threw
+    const tier = decodeMarkers(tierRaw, table);
     if (validated.virtualModels?.[tier] === undefined) {
       warnings.push(`experiments["${tier}"] dropped — unknown virtual tier`);
       continue;
@@ -2074,7 +2408,8 @@ function droppedExperimentWarnings(parsed: unknown, validated: ProxyConfig): str
       warnings.push(`experiments["${tier}"] dropped — no valid positive weights`);
       continue;
     }
-    for (const candidate of Object.keys(weightsRaw)) {
+    for (const candidateRaw of Object.keys(weightsRaw)) {
+      const candidate = decodeMarkers(candidateRaw, table);
       if (!(candidate in kept)) {
         warnings.push(
           `experiments["${tier}"] dropped entry "${candidate}" — not a tier candidate or invalid weight`,
@@ -2256,13 +2591,51 @@ function restoreEmbedded(s: string, refs: [string, string][]): string {
   return out;
 }
 
+/** Serialized shape of a provider credential: `credential` or `credentialFile`. */
+interface SerializedSecretField {
+  readonly field: "credential" | "credentialFile";
+  readonly value: string;
+}
+
+/**
+ * Serialize one provider secret: env/file `${VAR}` refs round-trip verbatim;
+ * a literal-path file ref (keyFile/credentialFile origin) becomes a
+ * `credentialFile`; literals keep the historical exact env-value restoration.
+ */
+function serializeSecretInput(
+  secret: SecretInput,
+  exact: (s: string) => string,
+): SerializedSecretField {
+  if (typeof secret === "string" || secret.kind === "literal") {
+    return {
+      field: "credential",
+      value: exact(typeof secret === "string" ? secret : secret.value),
+    };
+  }
+  if ("path" in secret) return { field: "credentialFile", value: exact(secret.path) };
+  return { field: "credential", value: secretEnvRef(secret) ?? "" };
+}
+
+/** A legacy raw-string inbound entry (no extras, derived label) stays a string. */
+function isLegacyStringEntry(entry: InboundKeyEntry): boolean {
+  if (
+    entry.contextWindowTokens !== undefined ||
+    entry.maxOutputTokens !== undefined ||
+    entry.defaultEffort !== undefined
+  ) {
+    return false;
+  }
+  const derived = entry.label === derivedKeyLabel(entry.secret);
+  return derived && !("path" in entry.secret);
+}
+
 /**
  * Serialize a validated ProxyConfig back to the raw config-file object shape.
  *
- * When `env` is provided, credential / workspaceId / inbound keys that came from
- * `${ENV}` interpolation are written back as their `${VAR}` references instead
- * of the resolved literal secret (exact-match), and composite fields like
- * modelsUrl have embedded env values restored — so a UI save preserves
+ * Secret refs (`${VAR}`, `${NAME_FILE}`, credentialFile/keyFile paths) are
+ * written back verbatim from their SecretRefs, never as resolved values;
+ * composite fields like modelsUrl have embedded env values restored (exact /
+ * component-boundary matching when `env` is provided) — so a UI save preserves
  * env-driven config and never persists a secret meant to live in the
  * environment. Values not sourced from env are written literally (LAN pod).
  */
@@ -2276,11 +2649,11 @@ export function serializeConfig(
 
   /**
    * Pool serialization rule: a one-entry pool with the default (or no) label
-   * AND no display name round-trips as a flat `credential:` — byte-identical
+   * AND no display name round-trips as a flat credential field — byte-identical
    * to every existing single-key config, so a UI save churns nothing. A
    * labeled/named singleton or a multi-entry pool serializes as a
-   * `credentials` array (labels + names preserved, secrets restored to
-   * ${VAR} refs per entry). An empty pool round-trips as `credential: ""`
+   * `credentials` array (labels + names preserved, secrets restored to refs /
+   * credentialFile per entry). An empty pool round-trips as `credential: ""`
    * (the "${VAR:-}" unset form — next boot still loads).
    */
   const serializePool = (pool: readonly CredentialPoolEntry[]): Record<string, unknown> => {
@@ -2291,16 +2664,45 @@ export function serializeConfig(
         (only.label === undefined || only.label === DEFAULT_POOL_LABEL) &&
         only.name === undefined
       ) {
-        return { credential: exact(only.credential) };
+        const serialized = serializeSecretInput(only.credential, exact);
+        return { [serialized.field]: serialized.value };
       }
     }
     return {
-      credentials: pool.map((e) => ({
-        credential: exact(e.credential),
-        ...(e.label ? { label: e.label } : {}),
-        ...(e.name ? { name: e.name } : {}),
-      })),
+      credentials: pool.map((e) => {
+        const serialized = serializeSecretInput(e.credential, exact);
+        return {
+          [serialized.field]: serialized.value,
+          ...(e.label ? { label: e.label } : {}),
+          ...(e.name ? { name: e.name } : {}),
+        };
+      }),
     };
+  };
+
+  /** Inbound key serialization: ephemeral/legacy strings, objects otherwise. */
+  const serializeInboundKey = (entry: InboundKeyEntry): string | Record<string, unknown> => {
+    const secret = entry.secret;
+    if (secret.kind === "literal" && isEphemeralInboundKey(secret.value)) {
+      // Save path: an ephemeral key is a process artifact — write the bare ref
+      // so it is never persisted and the next boot re-mints. Display path (no
+      // env): keep the literal so the operator can copy it.
+      return env !== undefined ? "${PROXY_INBOUND_KEY}" : secret.value;
+    }
+    if (isLegacyStringEntry(entry)) {
+      if (secret.kind === "literal") return exact(secret.value);
+      return secretEnvRef(secret) ?? "";
+    }
+    const out: Record<string, unknown> = { label: entry.label };
+    if (secret.kind === "literal") out.key = exact(secret.value);
+    else if ("path" in secret) out.keyFile = exact(secret.path);
+    else out.key = secretEnvRef(secret) ?? "";
+    if (entry.contextWindowTokens !== undefined) {
+      out.contextWindowTokens = entry.contextWindowTokens;
+    }
+    if (entry.maxOutputTokens !== undefined) out.maxOutputTokens = entry.maxOutputTokens;
+    if (entry.defaultEffort !== undefined) out.defaultEffort = entry.defaultEffort;
+    return out;
   };
 
   // Bedrock is optional: an absent block serializes with no `bedrock` key, and
@@ -2309,9 +2711,10 @@ export function serializeConfig(
   // a key-less setup still loads).
   const providers: Record<string, unknown> = {};
   if (config.providers.bedrock) {
+    const bedrockSecret = serializeSecretInput(config.providers.bedrock.credential, exact);
     providers.bedrock = {
       type: "bedrock",
-      credential: exact(config.providers.bedrock.credential),
+      [bedrockSecret.field]: bedrockSecret.value,
       hosts: {
         converse: config.providers.bedrock.hosts.converse,
         mantle: config.providers.bedrock.hosts.mantle,
@@ -2376,12 +2779,7 @@ export function serializeConfig(
   return {
     server: { host: config.server.host, port: config.server.port },
     inboundAuth: {
-      keys: config.inboundAuth.keys.map((k) =>
-        // Save path: an ephemeral key is a process artifact — write the bare
-        // ref so it is never persisted and the next boot re-mints. Display
-        // path (no env): keep the literal so the operator can copy it.
-        env !== undefined && isEphemeralInboundKey(k) ? "${PROXY_INBOUND_KEY}" : exact(k),
-      ),
+      keys: config.inboundAuth.keys.map(serializeInboundKey),
     },
     primaryRegion: config.primaryRegion,
     profilePreference: config.profilePreference,

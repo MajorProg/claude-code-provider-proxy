@@ -22,6 +22,7 @@ import {
 } from "../config.ts";
 import { ConfigError, ModelNotFoundError } from "../errors.ts";
 import { errorMessage, logger } from "../logging/logger.ts";
+import { resolveSecret } from "../secrets.ts";
 import { type Backend, isAnthropic } from "./canonical-id.ts";
 
 /** Timeout for a single discovery HTTP request (bounds startup/refresh hangs). */
@@ -462,7 +463,8 @@ async function fetchModelsWithPool(
   for (const entry of pool) {
     attempted++;
     const res = await fetch(url, {
-      headers: { authorization: `Bearer ${entry.credential}` },
+      // Resolve the credential at call time (file/env refs are read fresh).
+      headers: { authorization: `Bearer ${resolveSecret(entry.credential)}` },
       signal: AbortSignal.timeout(DISCOVERY_TIMEOUT_MS),
       // A3: a credentialed /models fetch never follows a redirect (same policy
       // as {@link createHttpDiscoveryClient}). A 3xx is neither 401 nor 403, so

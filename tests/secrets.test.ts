@@ -242,3 +242,46 @@ describe("resolveSecret", () => {
     expect(lines.join("\n")).not.toContain("loose");
   });
 });
+
+describe("literal-path file refs (keyFile/credentialFile)", () => {
+  test("readSecret reads a literal-path file ref with the same owner-only + strip rule", () => {
+    const path = writeSecret("path-key1", "literal-path-secret\r\n", 0o600);
+    expect(readSecret({ kind: "file", path }, {})).toEqual({ value: "literal-path-secret" });
+    const readOnly = writeSecret("path-key2", "read-only-path-secret\n", 0o400);
+    expect(readSecret({ kind: "file", path: readOnly }, {})).toEqual({
+      value: "read-only-path-secret",
+    });
+    const loose = writeSecret("path-key3", "loose\n", 0o644);
+    expect(readSecret({ kind: "file", path: loose }, {})).toEqual({
+      value: null,
+      error: "bad-mode",
+    });
+    expect(readSecret({ kind: "file", path: join(dir, "nope-path") }, {})).toEqual({
+      value: null,
+      error: "missing-file",
+    });
+  });
+
+  test("secretEnvRef returns undefined for a literal-path file ref", () => {
+    expect(secretEnvRef({ kind: "file", path: "/tmp/key" })).toBeUndefined();
+  });
+
+  test("isSecretSet follows the call-time file rule for literal-path refs", () => {
+    const path = writeSecret("path-key4", "set-secret\n", 0o600);
+    expect(isSecretSet({ kind: "file", path }, {})).toBe(true);
+    const loose = writeSecret("path-key5", "loose\n", 0o644);
+    expect(isSecretSet({ kind: "file", path: loose }, {})).toBe(false);
+  });
+
+  test("resolveSecret warns without leaking the literal file path", () => {
+    const path = join(dir, "warn-path-missing");
+    const lines = captureWarn(() => {
+      expect(resolveSecret({ kind: "file", path }, {})).toBe("");
+      expect(resolveSecret({ kind: "file", path }, {})).toBe("");
+    });
+    const failures = lines.filter((l) => l.includes("secret_read_failed"));
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toContain("error=missing-file");
+    expect(lines.join("\n")).not.toContain(path);
+  });
+});

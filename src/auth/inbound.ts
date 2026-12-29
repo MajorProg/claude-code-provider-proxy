@@ -11,8 +11,10 @@
  * NOTE (documented in README): client-side, ANTHROPIC_API_KEY MUST be empty or
  * Claude Code prefers it over ANTHROPIC_AUTH_TOKEN and bypasses the gateway.
  */
+import type { InboundKeyEntry } from "../config.ts";
 import { UnauthorizedError } from "../errors.ts";
 import { logger } from "../logging/logger.ts";
+import { resolveSecret } from "../secrets.ts";
 
 /** Reused across all comparisons — a fresh TextEncoder per call is wasteful. */
 const utf8Encoder = new TextEncoder();
@@ -66,24 +68,37 @@ function constantTimeEquals(a: string, b: string): boolean {
 }
 
 /**
- * Validate the request's inbound credential against the configured keys.
+ * Validate the request's inbound credential against the configured key entries,
+ * resolving each entry's secret at REQUEST TIME (a rotated key file is observed
+ * without a restart). A read failure resolves to "" and simply cannot match
+ * (the secret module logs a rate-limited warn; auth fails closed with 401).
+ *
+ * Every entry is compared constant-time with no early return (the match/no-match
+ * decision is not timing-observable) and the matched entry is returned so
+ * callers can use its label/limits/defaultEffort.
+ *
  * @throws UnauthorizedError when no credential is presented or none match.
  */
-export function authenticateInbound(headers: HeaderReader, allowedKeys: readonly string[]): void {
+export function authenticateInbound(
+  headers: HeaderReader,
+  allowedKeys: readonly InboundKeyEntry[],
+): InboundKeyEntry {
   const presented = extractInboundCredential(headers);
   if (presented === null) {
     logger.warn("auth failure", { reason: "missing_credential" });
     throw new UnauthorizedError("Missing credential (expected Authorization: Bearer or x-api-key)");
   }
-  // Check every key (no early return) so a match/no-match decision does not
-  // short-circuit in a timing-observable way.
-  let matched = false;
+  // Resolve every secret and compare every key (no early return) so neither a
+  // match nor a read failure short-circuits in a timing-observable way.
+  let matched: InboundKeyEntry | undefined;
   for (const key of allowedKeys) {
-    if (constantTimeEquals(presented, key)) matched = true;
+    const resolved = resolveSecret(key.secret);
+    if (constantTimeEquals(presented, resolved) && matched === undefined) matched = key;
   }
-  if (!matched) {
+  if (matched === undefined) {
     // Security event — never log the presented credential value.
     logger.warn("auth failure", { reason: "invalid_credential" });
     throw new UnauthorizedError("Invalid credential");
   }
+  return matched;
 }

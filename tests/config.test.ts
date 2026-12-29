@@ -215,12 +215,23 @@ describe("validateConfig", () => {
     expect(() => validateConfig(bad)).toThrow(ConfigError);
   });
 
+  test("rejects non-string primaryRegion / profilePreference", () => {
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), primaryRegion: 1 })).toThrow(
+      ConfigError,
+    );
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), profilePreference: 1 })).toThrow(
+      ConfigError,
+    );
+  });
+
   test("empty inbound keys mint an ephemeral key (marked, frozen)", () => {
     const raw = structuredClone(VALID_RAW);
     (raw.inboundAuth as { keys: string[] }).keys = [];
     const cfg = validateConfig(raw);
     expect(cfg.inboundAuth.keys).toHaveLength(1);
-    expect(cfg.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(cfg.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    const secret = cfg.inboundAuth.keys[0]?.secret;
+    expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(cfg.inboundAuth.ephemeralKey).toBe(true);
     expect(Object.isFrozen(cfg)).toBe(true);
   });
@@ -229,7 +240,9 @@ describe("validateConfig", () => {
     const raw = structuredClone(VALID_RAW);
     (raw.inboundAuth as { keys: string[] }).keys = ["", "secret-key", ""];
     const cfg = validateConfig(raw);
-    expect(cfg.inboundAuth.keys).toEqual(["secret-key"]);
+    expect(cfg.inboundAuth.keys).toHaveLength(1);
+    expect(cfg.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "secret-key" });
+    expect(cfg.inboundAuth.keys[0]?.label).toMatch(/^key-[0-9a-f]{8}$/);
     expect(cfg.inboundAuth.ephemeralKey).toBeUndefined();
   });
 
@@ -238,8 +251,10 @@ describe("validateConfig", () => {
     (raw.inboundAuth as { keys: string[] }).keys = ["ccpp-ephemeral-deadbeef"];
     const cfg = validateConfig(raw);
     // A fresh key was minted (different random value), never the stale one.
-    expect(cfg.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
-    expect(cfg.inboundAuth.keys[0] === "ccpp-ephemeral-deadbeef").toBe(false);
+    const secret = cfg.inboundAuth.keys[0]?.secret;
+    const value = secret?.kind === "literal" ? secret.value : "";
+    expect(value).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(value === "ccpp-ephemeral-deadbeef").toBe(false);
     expect(cfg.inboundAuth.ephemeralKey).toBe(true);
   });
 
@@ -248,15 +263,18 @@ describe("validateConfig", () => {
     const onlyPlaceholder = structuredClone(VALID_RAW);
     (onlyPlaceholder.inboundAuth as { keys: string[] }).keys = [placeholder];
     const minted = validateConfig(onlyPlaceholder);
-    expect(minted.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
-    expect(minted.inboundAuth.keys).not.toContain(placeholder);
+    const mintedSecret = minted.inboundAuth.keys[0]?.secret;
+    const mintedValue = mintedSecret?.kind === "literal" ? mintedSecret.value : "";
+    expect(mintedValue).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(mintedValue).not.toBe(placeholder);
     expect(minted.inboundAuth.ephemeralKey).toBe(true);
 
     // Alongside a real key the placeholder is dropped, the real key survives.
     const mixed = structuredClone(VALID_RAW);
     (mixed.inboundAuth as { keys: string[] }).keys = [placeholder, "real-key"];
     const kept = validateConfig(mixed);
-    expect(kept.inboundAuth.keys).toEqual(["real-key"]);
+    expect(kept.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "real-key" });
+    expect(kept.inboundAuth.keys).toHaveLength(1);
     expect(kept.inboundAuth.ephemeralKey).toBeUndefined();
   });
 
@@ -265,7 +283,11 @@ describe("validateConfig", () => {
     (raw.inboundAuth as { keys: string[] }).keys = [];
     const a = validateConfig(structuredClone(raw));
     const b = validateConfig(structuredClone(raw));
-    expect(a.inboundAuth.keys[0]).not.toBe(b.inboundAuth.keys[0]);
+    const keyOf = (cfg: ProxyConfig): string => {
+      const secret = cfg.inboundAuth.keys[0]?.secret;
+      return secret?.kind === "literal" ? secret.value : "";
+    };
+    expect(keyOf(a)).not.toBe(keyOf(b));
   });
 
   test("rejects primaryRegion with no matching region entry", () => {
@@ -806,7 +828,10 @@ describe("loadConfig (JSONC + env interpolation)", () => {
       PROXY_INBOUND_KEY: "inbound-123",
       BEDROCK_API_KEY: "bedrock-api-key-abc",
     });
-    expect(cfg.inboundAuth.keys[0]).toBe("inbound-123");
+    expect(cfg.inboundAuth.keys[0]?.secret).toEqual({
+      kind: "env",
+      envVar: "PROXY_INBOUND_KEY",
+    });
     expect(cfg.providers.bedrock?.credential).toBe("bedrock-api-key-abc");
     expect(cfg.primaryRegion).toBe("us");
   });
@@ -819,14 +844,17 @@ describe("loadConfig (JSONC + env interpolation)", () => {
     expect(cfg.providers.external.zai?.credential).toBe("");
   });
 
-  test("example config with NO env boots: empty creds + ephemeral inbound key + warning", async () => {
-    // The zero-env scenario: PROXY_INBOUND_KEY unset (bare ref) mints an
-    // ephemeral key; ${VAR:-} provider creds resolve empty. No crash.
+  test("example config with NO env boots: env-ref inbound key + warnings, no crash", async () => {
+    // The zero-env scenario: the bare ${PROXY_INBOUND_KEY} stays an env ref
+    // (resolved at request time), ${VAR:-} provider creds resolve empty.
     const cfg = await loadConfig("config.example.jsonc", {});
-    expect(cfg.inboundAuth.ephemeralKey).toBe(true);
-    expect(cfg.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(cfg.inboundAuth.ephemeralKey).toBeUndefined();
+    expect(cfg.inboundAuth.keys[0]?.secret).toEqual({
+      kind: "env",
+      envVar: "PROXY_INBOUND_KEY",
+    });
     expect(cfg.providers.bedrock?.credential).toBe("");
-    expect(cfg.loadWarnings).toEqual(["PROXY_INBOUND_KEY"]);
+    expect(cfg.loadWarnings).toEqual(["PROXY_INBOUND_KEY", "legacy_env_secret:PROXY_INBOUND_KEY"]);
   });
 
   test("missing file throws ConfigError", async () => {

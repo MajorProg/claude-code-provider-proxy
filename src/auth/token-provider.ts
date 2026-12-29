@@ -11,6 +11,7 @@ import { ConfigError } from "../errors.ts";
  * Bedrock without a long-term key.
  */
 import type { RegionTokenProvider } from "../model/catalog.ts";
+import { resolveSecret, type SecretInput } from "../secrets.ts";
 import {
   type AwsCredentials,
   generateShortLivedBedrockToken,
@@ -30,15 +31,17 @@ const DEV_TOKEN_TTL_SECONDS = 3600;
 const DEV_TOKEN_SKEW_MS = 5 * 60 * 1000; // re-mint 5 min before expiry
 
 export function createBedrockTokenProvider(
-  configuredCredential: string,
+  configuredCredential: SecretInput,
   env: Record<string, string | undefined> = Bun.env,
 ): RegionTokenProvider {
-  const useDev = BEDROCK_DEV_SENTINELS.has(configuredCredential);
+  const resolved = resolveSecret(configuredCredential, env);
+  const useDev = BEDROCK_DEV_SENTINELS.has(resolved);
 
   if (!useDev) {
-    const key = resolveBedrockCredential(configuredCredential);
-    // Long-term key is region-agnostic: same token for all regions.
-    return () => key;
+    resolveBedrockCredential(resolved);
+    // Long-term key is region-agnostic and resolved at CALL TIME so a rotated
+    // key file is picked up without a restart.
+    return () => resolveBedrockCredential(resolveSecret(configuredCredential, env));
   }
 
   const accessKeyId = env.AWS_ACCESS_KEY_ID;

@@ -44,7 +44,7 @@ describe("loadConfigResilient bootstrap tiers", () => {
     );
     const { config, source } = await loadConfigResilient(join(dir, "config.local.jsonc"), {});
     expect(source).toBe("file");
-    expect(config.inboundAuth.keys).toEqual(["k"]);
+    expect(config.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "k" });
   });
 
   test("missing file + example present: example is COPIED to the path and loads", async () => {
@@ -55,9 +55,17 @@ describe("loadConfigResilient bootstrap tiers", () => {
     expect(source).toBe("copied-example");
     expect(existsSync(path)).toBe(true);
     expect(statSync(path).isFile()).toBe(true);
-    // The example's bare ${PROXY_INBOUND_KEY} resolved empty -> ephemeral key.
-    expect(config.inboundAuth.ephemeralKey).toBe(true);
-    expect(config.loadWarnings).toEqual(["PROXY_INBOUND_KEY"]);
+    // The example's bare ${PROXY_INBOUND_KEY} stays an env ref (resolved at
+    // request time) with a legacy warning; no ephemeral key is minted.
+    expect(config.inboundAuth.ephemeralKey).toBeUndefined();
+    expect(config.inboundAuth.keys[0]?.secret).toEqual({
+      kind: "env",
+      envVar: "PROXY_INBOUND_KEY",
+    });
+    expect(config.loadWarnings).toEqual([
+      "PROXY_INBOUND_KEY",
+      "legacy_env_secret:PROXY_INBOUND_KEY",
+    ]);
   });
 
   test("DIRECTORY at the config path (Docker bind-mount artifact): in-memory example, never written", async () => {
@@ -67,7 +75,10 @@ describe("loadConfigResilient bootstrap tiers", () => {
     const { config, source } = await loadConfigResilient(path, {});
     expect(source).toBe("example-memory");
     expect(statSync(path).isDirectory()).toBe(true); // untouched
-    expect(config.inboundAuth.ephemeralKey).toBe(true);
+    expect(config.inboundAuth.keys[0]?.secret).toEqual({
+      kind: "env",
+      envVar: "PROXY_INBOUND_KEY",
+    });
   });
 
   test("no file, no example: built-in default boots with zero providers + ephemeral key", async () => {
@@ -76,7 +87,9 @@ describe("loadConfigResilient bootstrap tiers", () => {
     expect(config.providers.bedrock).toBeUndefined();
     expect(Object.keys(config.providers.external)).toEqual([]);
     expect(config.inboundAuth.ephemeralKey).toBe(true);
-    expect(config.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(config.inboundAuth.keys[0]?.label).toBe("ephemeral");
+    const secret = config.inboundAuth.keys[0]?.secret;
+    expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(config.logging.enabled).toBe(false); // no new fatal path on read-only fs
   });
 
@@ -85,7 +98,11 @@ describe("loadConfigResilient bootstrap tiers", () => {
     const b = await loadConfigResilient(join(dir, "config.local.jsonc"), {});
     expect(a.source).toBe("default");
     expect(b.source).toBe("default");
-    expect(a.config.inboundAuth.keys[0]).not.toBe(b.config.inboundAuth.keys[0]);
+    const keyOf = (cfg: typeof a.config): string => {
+      const secret = cfg.inboundAuth.keys[0]?.secret;
+      return secret?.kind === "literal" ? secret.value : "";
+    };
+    expect(keyOf(a.config)).not.toBe(keyOf(b.config));
   });
 });
 
@@ -124,7 +141,11 @@ describe("loadConfigResilient with a fork-style alibaba config (the crash report
     writeFileSync(path, ALIBABA_CONFIG);
     const { config, source } = await loadConfigResilient(path, {});
     expect(source).toBe("file");
-    expect(config.loadWarnings).toEqual(["DASHSCOPE_API_KEY_INTL", "DASHSCOPE_WORKSPACE_ID_INTL"]);
+    expect(config.loadWarnings).toEqual([
+      "DASHSCOPE_API_KEY_INTL",
+      "DASHSCOPE_WORKSPACE_ID_INTL",
+      "legacy_env_secret:DASHSCOPE_API_KEY_INTL",
+    ]);
     const alibaba = config.providers.external.alibaba;
     expect(alibaba?.inactiveReason).toContain("workspaceId is empty");
   });
@@ -137,9 +158,9 @@ describe("loadConfigResilient with a fork-style alibaba config (the crash report
       DASHSCOPE_WORKSPACE_ID_INTL: "ws-test",
     });
     const alibaba = config.providers.external.alibaba;
-    expect(alibaba?.credential).toBe("sk-test");
+    expect(alibaba?.credential).toEqual({ kind: "env", envVar: "DASHSCOPE_API_KEY_INTL" });
     expect(alibaba?.workspaceId).toBe("ws-test");
     expect(alibaba?.inactiveReason).toBeUndefined();
-    expect(config.loadWarnings).toBeUndefined();
+    expect(config.loadWarnings).toEqual(["legacy_env_secret:DASHSCOPE_API_KEY_INTL"]);
   });
 });

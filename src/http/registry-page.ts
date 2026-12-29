@@ -248,7 +248,7 @@ export function renderRegistryHtml(snapshot: RegistrySnapshot, chatEnabled: bool
         if(!t.resolution) out.push('virtual tier '+t.name+': no available candidate ('+t.candidates+' configured)');
       }
       if(this.snap.inboundAuthEphemeral) out.push('inbound auth: ephemeral key (PROXY_INBOUND_KEY unset — changes on restart)');
-      for(const w of this.snap.warnings||[]) out.push('unset env var: '+w+' (resolved empty)');
+      for(const w of this.snap.warnings||[]) out.push('warning: '+w);
       return out;
     },
     tiersLine(){

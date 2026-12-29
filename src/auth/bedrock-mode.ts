@@ -12,6 +12,7 @@
  * classified the same way.
  */
 import type { RegionTokenProvider } from "../model/catalog.ts";
+import { resolveSecret, type SecretInput } from "../secrets.ts";
 import { BEDROCK_DEV_SENTINELS, createBedrockTokenProvider } from "./token-provider.ts";
 
 /** Placeholder marker used by .env.example-style files. */
@@ -24,17 +25,32 @@ const PLACEHOLDER_MARKER = "REPLACE_ME";
  */
 export type CredentialState = "empty" | "placeholder" | "dev" | "key";
 
-/** Classify a credential WITHOUT consulting the environment (no I/O). */
-export function credentialState(credential: string | undefined): CredentialState {
-  if (credential === undefined || credential === "") return "empty";
-  if (credential.includes(PLACEHOLDER_MARKER)) return "placeholder";
-  if (BEDROCK_DEV_SENTINELS.has(credential)) return "dev";
+/** Classify an already-resolved credential value (no I/O). */
+function credentialValueState(value: string): CredentialState {
+  if (value === "") return "empty";
+  if (value.includes(PLACEHOLDER_MARKER)) return "placeholder";
+  if (BEDROCK_DEV_SENTINELS.has(value)) return "dev";
   return "key";
 }
 
+/**
+ * Classify a configured credential at CALL TIME (a secret ref is read fresh
+ * each call; a read failure resolves to "" => `empty`, never a bogus match).
+ */
+export function credentialState(
+  credential: SecretInput | undefined,
+  env?: Record<string, string | undefined>,
+): CredentialState {
+  if (credential === undefined) return "empty";
+  return credentialValueState(resolveSecret(credential, env));
+}
+
 /** Whether a credential is usable at all (empty/placeholder ⇒ not configured). */
-export function isCredentialSet(credential: string | undefined): boolean {
-  const state = credentialState(credential);
+export function isCredentialSet(
+  credential: SecretInput | undefined,
+  env?: Record<string, string | undefined>,
+): boolean {
+  const state = credentialState(credential, env);
   return state === "dev" || state === "key";
 }
 
@@ -49,10 +65,12 @@ export type BedrockMode =
  * (the cheap hot-path form used by the router).
  */
 function classifyBedrock(
-  configuredCredential: string | undefined,
+  configuredCredential: SecretInput | undefined,
   env: Record<string, string | undefined>,
-): { enabled: true; credential: string } | { enabled: false; reason: string } {
-  const state = credentialState(configuredCredential);
+): { enabled: true; credential: SecretInput } | { enabled: false; reason: string } {
+  const resolved =
+    configuredCredential === undefined ? "" : resolveSecret(configuredCredential, env);
+  const state = credentialValueState(resolved);
   if (state === "empty") {
     return {
       enabled: false,
@@ -74,9 +92,9 @@ function classifyBedrock(
         reason: "dev mode selected but AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY are not set",
       };
     }
-    return { enabled: true, credential: "" };
+    return { enabled: true, credential: configuredCredential ?? "" };
   }
-  return { enabled: true, credential: configuredCredential ?? "" };
+  return { enabled: true, credential: configuredCredential ?? resolved };
 }
 
 /**
@@ -93,7 +111,7 @@ function classifyBedrock(
  * and the caller degrades gracefully instead of crashing.
  */
 export function resolveBedrockMode(
-  configuredCredential: string | undefined,
+  configuredCredential: SecretInput | undefined,
   env: Record<string, string | undefined> = Bun.env,
 ): BedrockMode {
   const classified = classifyBedrock(configuredCredential, env);
@@ -108,7 +126,7 @@ export function resolveBedrockMode(
  * never rebuilt per request.
  */
 export function bedrockDisabledReason(
-  credential: string | undefined,
+  credential: SecretInput | undefined,
   env: Record<string, string | undefined> = Bun.env,
 ): string | undefined {
   const classified = classifyBedrock(credential, env);
@@ -117,7 +135,7 @@ export function bedrockDisabledReason(
 
 /** Cheap boolean form — see `bedrockDisabledReason`. */
 export function isBedrockCredentialUsable(
-  credential: string | undefined,
+  credential: SecretInput | undefined,
   env: Record<string, string | undefined> = Bun.env,
 ): boolean {
   return bedrockDisabledReason(credential, env) === undefined;

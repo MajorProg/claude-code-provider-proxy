@@ -91,7 +91,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/index.ts",
-    lines: "1285",
+    lines: "1287",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +
@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "931,976,1058,1552-1554,2342,2346-2348,2350,2352-2358,2360-2366,2369-2382,2385," +
-      "2394-2408,2410-2411,2414,2419-2423,2425-2428,2431-2432,2436,2438-2440,2446,2448-2451",
+      "932,978,1061,1555-1557,2347,2351-2353,2355,2357-2363,2365-2371,2374-2387,2390," +
+      "2399-2413,2415-2416,2419,2424-2428,2430-2433,2436-2437,2441,2443-2445,2451,2453-2456",
     funcs: 4,
     reason:
-      "Line-scoped defensive/child-only guards only: line 931 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 932 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 976 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 978 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1058 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1061 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1552-1554 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2342-2451 are main(), the nested " +
+      "1555-1557 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2347-2456 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 permitted " +
@@ -170,7 +170,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/model/catalog.ts",
-    lines: "929,933-935",
+    lines: "931,935-937",
     reason:
       "CatalogManager.refresh()'s catch block: discoverCatalog is documented and tested to " +
       "NEVER throw — every bedrock region and external provider failure is caught inside " +

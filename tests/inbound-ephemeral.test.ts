@@ -38,6 +38,11 @@ function ephemeralConfig(): ProxyConfig {
   return validateConfig({ ...BASE, inboundAuth: { keys: [] } });
 }
 
+function ephemeralKey(cfg: ProxyConfig): string {
+  const secret = cfg.inboundAuth.keys[0]?.secret;
+  return secret?.kind === "literal" ? secret.value : "";
+}
+
 describe("ephemeral key generation", () => {
   test("format: prefix + 32 hex chars; isEphemeralInboundKey matches", () => {
     const key = generateEphemeralInboundKey();
@@ -51,7 +56,7 @@ describe("ephemeral key generation", () => {
 describe("authenticateInbound with a minted key", () => {
   test("accepts the key via Authorization: Bearer", () => {
     const cfg = ephemeralConfig();
-    const key = cfg.inboundAuth.keys[0] ?? "";
+    const key = ephemeralKey(cfg);
     expect(() =>
       authenticateInbound(
         new Request("http://localhost/api/config", {
@@ -64,7 +69,7 @@ describe("authenticateInbound with a minted key", () => {
 
   test("accepts the key via x-api-key", () => {
     const cfg = ephemeralConfig();
-    const key = cfg.inboundAuth.keys[0] ?? "";
+    const key = ephemeralKey(cfg);
     expect(() =>
       authenticateInbound(
         new Request("http://localhost/v1/messages", { headers: { "x-api-key": key } }).headers,
@@ -102,8 +107,8 @@ describe("serializeConfig with an ephemeral key", () => {
     const cfg = ephemeralConfig();
     const displayed = serializeConfig(cfg); // what GET /api/config returns
     const reposted = validateConfig(displayed); // what the UI POSTs back
-    expect(reposted.inboundAuth.keys[0]).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
-    expect(reposted.inboundAuth.keys[0]).not.toBe(cfg.inboundAuth.keys[0]);
+    expect(ephemeralKey(reposted)).toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
+    expect(ephemeralKey(reposted)).not.toBe(ephemeralKey(cfg));
     expect(reposted.inboundAuth.ephemeralKey).toBe(true);
   });
 });
@@ -163,7 +168,7 @@ describe("server surfaces with an ephemeral key", () => {
       new Request("http://localhost/api/config", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${cfg.inboundAuth.keys[0] ?? ""}`,
+          authorization: `Bearer ${ephemeralKey(cfg)}`,
           "content-type": "application/json",
           "x-ccpp-csrf": "1",
           origin: "http://localhost",
@@ -187,7 +192,7 @@ describe("server surfaces with an ephemeral key", () => {
       new Request("http://localhost/api/config", {
         method: "POST",
         headers: {
-          authorization: `Bearer ${cfg.inboundAuth.keys[0] ?? ""}`,
+          authorization: `Bearer ${ephemeralKey(cfg)}`,
           "content-type": "application/json",
           "x-ccpp-csrf": "1",
           origin: "http://localhost",

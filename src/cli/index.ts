@@ -1060,7 +1060,10 @@ async function runPingWatcher(
  * per notable state — ephemeral inbound key, load warnings, and per-provider /
  * per-region activity — in print order, with the severity the doctor prints.
  */
-export function configDiagnostics(config: ProxyConfig): {
+export function configDiagnostics(
+  config: ProxyConfig,
+  env?: Record<string, string | undefined>,
+): {
   level: "ok" | "warn";
   line: string;
 }[] {
@@ -1072,7 +1075,7 @@ export function configDiagnostics(config: ProxyConfig): {
     });
   }
   for (const w of config.loadWarnings ?? []) {
-    out.push({ level: "warn", line: `  config warning: unset env var ${w} resolved empty.` });
+    out.push({ level: "warn", line: `  config warning: ${w}` });
   }
   for (const [key, p] of Object.entries(config.providers.external)) {
     // Pool size next to the ok lines — cost attribution at a glance ("3 keys").
@@ -1088,11 +1091,10 @@ export function configDiagnostics(config: ProxyConfig): {
           });
         } else {
           const pool = r.credentials ?? p.credentials;
-          const usable = pool.filter(
-            (e) =>
-              credentialState(e.credential) !== "empty" &&
-              credentialState(e.credential) !== "placeholder",
-          );
+          const usable = pool.filter((e) => {
+            const state = credentialState(e.credential, env);
+            return state !== "empty" && state !== "placeholder";
+          });
           out.push(
             usable.length === 0
               ? {
@@ -1109,7 +1111,7 @@ export function configDiagnostics(config: ProxyConfig): {
         }
       }
     } else {
-      const state = credentialState(p.credential);
+      const state = credentialState(p.credential, env);
       out.push(
         state === "empty" || state === "placeholder"
           ? { level: "warn", line: `  ${key}: skipped — credential unset/placeholder.` }
@@ -1151,8 +1153,8 @@ export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEn
   if (!existsSync(paths.config)) return;
   info(bold("Config check:"));
   let config: ProxyConfig;
+  const env = { ...process.env, ...readEnvFile(paths.env) };
   try {
-    const env = { ...process.env, ...readEnvFile(paths.env) };
     config = await loadConfig(paths.config, env);
     ok("  config.local.jsonc parses and validates.");
     const bedrockMode = resolveBedrockMode(config.providers.bedrock?.credential, env);
@@ -1168,7 +1170,7 @@ export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEn
   if (Object.keys(config.providers.external).length === 0) {
     warn("  No external providers configured (see config.example.jsonc).");
   }
-  for (const d of configDiagnostics(config)) {
+  for (const d of configDiagnostics(config, env)) {
     if (d.level === "ok") ok(d.line);
     else warn(d.line);
   }

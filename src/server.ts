@@ -104,6 +104,7 @@ import {
   readBodyWithLimit,
 } from "./paths/relay.ts";
 import { type route, VIRTUAL_PROVIDER, virtualTierStatuses } from "./router.ts";
+import { resolveSecret } from "./secrets.ts";
 import { SessionAffinityStore, selectOptimizerArm } from "./session-affinity.ts";
 
 const CONFIG_PATH = Bun.env.CONFIG_PATH ?? "config.local.jsonc";
@@ -402,7 +403,7 @@ async function resolveOutboundAuth(
     // the failover engine has not selected one.
     const primary = entry ?? target.credentials?.[0];
     return {
-      bearer: primary?.credential ?? externalProvider.credential,
+      bearer: resolveSecret(primary?.credential ?? externalProvider.credential),
       authStyle: externalProvider.auth,
     };
   }
@@ -952,7 +953,8 @@ function zipResponse(entries: { name: string; content: string }[], baseName: str
  * External providers: report their resolved credential (again, gated).
  */
 async function describeAuth(config: ProxyConfig): Promise<Response> {
-  const bedrockCred = config.providers.bedrock?.credential;
+  const bedrockSecret = config.providers.bedrock?.credential;
+  const bedrockCred = bedrockSecret === undefined ? undefined : resolveSecret(bedrockSecret);
   const primaryAwsRegion = config.regions.find((r) => r.key === config.primaryRegion)?.awsRegion;
 
   let bedrock: Record<string, unknown>;
@@ -1006,11 +1008,12 @@ async function describeAuth(config: ProxyConfig): Promise<Response> {
 
   const external: Record<string, unknown> = {};
   for (const [key, p] of Object.entries(config.providers.external)) {
+    const resolvedCredential = resolveSecret(p.credential);
     external[key] = {
       type: p.type,
       auth: p.auth,
-      credential: p.credential,
-      state: credentialState(p.credential),
+      credential: resolvedCredential,
+      state: credentialState(resolvedCredential),
       ...(p.inactiveReason ? { inactiveReason: p.inactiveReason } : {}),
     };
   }
@@ -1651,7 +1654,7 @@ function handleConfigStatus({ config, catalogManager }: RouteContext): Response 
     const src = sources.get(key);
     // Pool summary: LABELS only, never values (this surface is auth-gated but
     // labels suffice for "which key is serving" visibility).
-    const poolSummary = (pool: readonly { credential: string; label?: string }[]) => ({
+    const poolSummary = (pool: readonly CredentialPoolEntry[]) => ({
       size: pool.length,
       labels: pool.map((e) => e.label ?? "default"),
       primary: pool[0]?.label ?? "default",
@@ -2266,7 +2269,9 @@ export async function performConfigReload(input: {
   return {
     runtime: newRuntime,
     outcome: next.inboundAuth.ephemeralKey
-      ? { ephemeralInboundKey: next.inboundAuth.keys[0] ?? "" }
+      ? {
+          ephemeralInboundKey: resolveSecret(next.inboundAuth.keys[0]?.secret ?? ""),
+        }
       : undefined,
   };
 }
@@ -2349,7 +2354,7 @@ async function main(): Promise<void> {
   }
   if (initialConfig.inboundAuth.ephemeralKey) {
     // Printed once, to the operator's console only (docker logs / CLI up).
-    const key = initialConfig.inboundAuth.keys[0] ?? "";
+    const key = resolveSecret(initialConfig.inboundAuth.keys[0]?.secret ?? "");
     console.log(
       `No PROXY_INBOUND_KEY configured — generated an EPHEMERAL inbound key for this run: ${key}`,
     );

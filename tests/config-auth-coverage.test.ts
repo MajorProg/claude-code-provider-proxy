@@ -92,7 +92,8 @@ describe("loadConfig — JSONC comment + string-escape scanner", () => {
     );
     const cfg = await loadConfig(path, {});
     // The scanned text still parsed, and the escape decoded to one backslash.
-    expect(cfg.inboundAuth.keys).toEqual(["k\\y"]);
+    expect(cfg.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "k\\y" });
+    expect(cfg.inboundAuth.keys[0]?.label).toMatch(/^key-[0-9a-f]{8}$/);
     expect(cfg.primaryRegion).toBe("us");
   });
 
@@ -282,7 +283,7 @@ describe("loadConfigResilient — example-in-memory fallback when the copy fails
     const { result, warnings } = await captureWarnAsync(() => loadConfigResilient(path, {}));
     expect(result.source).toBe("example-memory");
     expect(warnings.some((w) => w.includes("could not create"))).toBe(true);
-    expect(result.config.inboundAuth.keys).toEqual(["k"]);
+    expect(result.config.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "k" });
   });
 });
 
@@ -307,7 +308,7 @@ describe("saveConfig — persist + reload round-trip", () => {
     expect(text.endsWith("\n")).toBe(true);
     const reloaded = await loadConfig(outPath, {});
     expect(reloaded.providers.external.zai?.credential).toBe("zai-key");
-    expect(reloaded.inboundAuth.keys).toEqual(["k"]);
+    expect(reloaded.inboundAuth.keys[0]?.secret).toEqual({ kind: "literal", value: "k" });
   });
 });
 
