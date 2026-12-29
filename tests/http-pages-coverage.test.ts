@@ -211,6 +211,13 @@ describe("renderRegistryHtml", () => {
     expect(html).toContain("claude-code-provider-proxy — registry");
     expect(html).toContain("snap:"); // the seeded snapshot
     expect(html).toContain('href="/chat"'); // chat tab (enabled)
+    // /status.json is admin-gated: the live refresh must use the shell's
+    // admin-authenticated fetch (never a bare public fetch) and surface errors.
+    expect(html).toContain("window.adminFetch('/status.json'");
+    expect(html).not.toContain("fetch('/status.json'");
+    expect(html).toContain("refreshError");
+    expect(html).toContain("Live refresh failed");
+    expect(html).toContain("status refresh failed: ");
     // jsonForScript escapes '<', so the raw markup never appears.
     expect(html).toContain("\\u003c/script>");
     expect(html).not.toContain("</script><img");
@@ -313,6 +320,13 @@ describe("renderChatPageHtml", () => {
     expect(html).not.toContain("bedrock-api-key-");
     // Chat goes through the server-side /api/chat endpoint.
     expect(html).toContain("window.adminFetch('/api/chat'");
+    // Model picker uses the admin /status.json snapshot (canonical models +
+    // virtual tiers); /v1/models is inference-listener-only and 404 here.
+    expect(html).toContain("window.adminFetch('/status.json'");
+    expect(html).not.toContain("fetch('/v1/models')");
+    expect(html).toContain("snap.models");
+    expect(html).toContain("snap.virtualTiers");
+    expect(html).toContain("virtual.anthropic.global.");
   });
 });
 

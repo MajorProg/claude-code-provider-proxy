@@ -1,10 +1,13 @@
 /**
  * Built-in chat test page (opt-in via config.chatPage.enabled).
  *
- * A thin client of the server-side POST /api/chat endpoint: the browser never
- * holds any credential. Model picker is populated from /v1/models; supports a
- * system prompt, multi-turn conversation, and streaming responses rendered as
- * markdown with token usage.
+ * A thin client of the server-side POST /api/chat endpoint (admin listener).
+ * The browser holds no provider credential; the admin key is prompted by the
+ * shared shell adminFetch. The model picker is populated from the admin
+ * /status.json snapshot (canonical models + configured virtual tiers), since
+ * /v1/models lives on the inference listener only. Supports a system prompt,
+ * multi-turn conversation, and streaming responses rendered as markdown with
+ * token usage.
  */
 import { renderShell } from "./shell.ts";
 
@@ -58,8 +61,15 @@ export function renderChatPageHtml(): string {
     input:'', messages:[], pending:false, usageLine:'',
     gen:0, ctrl:null,
     async init(){
-      try{const {data}=await (await fetch('/v1/models')).json();
-        this.models=data.map(m=>m.id).sort();
+      try{
+        const res=await window.adminFetch('/status.json',{cache:'no-store'});
+        if(!res.ok) throw new Error('HTTP '+res.status);
+        const snap=await res.json();
+        const ids=[
+          ...(snap.models||[]).map(m=>m.canonicalId),
+          ...(snap.virtualTiers||[]).map(t=>'virtual.anthropic.global.'+t.name),
+        ];
+        this.models=[...new Set(ids)].sort();
         this.ensureModel();
       }catch(e){this.usageLine='failed to load models: '+e;}
     },

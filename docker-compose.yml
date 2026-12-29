@@ -30,9 +30,10 @@ services:
       PORT: "8787"
       CONFIG_PATH: "/app/config.local.jsonc"
       # Interpolated into config.local.jsonc at load time (DESIGN §10).
-      # Preferred: the *_FILE path var (file mounted read-only under /app/secrets).
-      PROXY_INBOUND_KEY_FILE: "${PROXY_INBOUND_KEY_FILE:-}"
-      # Legacy inline key (still mapped while configs reference ${PROXY_INBOUND_KEY}).
+      # Required: the *_FILE path var (file mounted read-only under /app/secrets).
+      # `setup`/`up` migrate a legacy-only .env to PROXY_INBOUND_KEY_FILE.
+      PROXY_INBOUND_KEY_FILE: "${PROXY_INBOUND_KEY_FILE:?set PROXY_INBOUND_KEY_FILE in .env (run setup)}"
+      # Legacy inline key (optional; still mapped while old configs reference it).
       PROXY_INBOUND_KEY: "${PROXY_INBOUND_KEY:-}"
       # Admin listener config (see config.example.jsonc; mapped here so the
       # example's references stay in sync with the container env).

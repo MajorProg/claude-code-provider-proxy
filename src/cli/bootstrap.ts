@@ -107,7 +107,11 @@ export function ensureConfigFiles(paths: BootstrapPaths): { createdEnv: boolean 
 
 /** Write a secret file owner-only (0600), creating secrets/ (0700) as needed. */
 function writeSecretFile(path: string, value: string): void {
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const dir = dirname(path);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  // Explicit chmod: mkdir mode is umask-dependent and never tightens an
+  // existing directory (same reason the key file itself is chmod'ed).
+  chmodSync(dir, 0o700);
   writeFileSync(path, `${value}\n`, { mode: 0o600 });
   chmodSync(path, 0o600);
 }

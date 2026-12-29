@@ -18,9 +18,9 @@ export interface RegistrySnapshot {
   /** Per-source discovery outcomes (bedrock regions + external providers). */
   sources: readonly SourceStatus[];
   /**
-   * Load-time warnings (unset env vars resolved empty). /status.json is PUBLIC
-   * — only var NAMES here, never values (and never the inbound key: just the
-   * `inboundAuthEphemeral` boolean).
+   * Load-time warnings (unset env vars resolved empty). /status.json is
+   * admin-key gated — only var NAMES here, never values (and never the inbound
+   * key: just the `inboundAuthEphemeral` boolean).
    */
   warnings?: readonly string[];
   /** True when inbound auth runs on a process-minted ephemeral key. */
@@ -144,6 +144,11 @@ function card(binding: string, label: string): string {
 
 export function renderRegistryHtml(snapshot: RegistrySnapshot, chatEnabled: boolean): string {
   const body = `
+  <div x-show="refreshError" x-cloak
+    class="mb-4 rounded-lg border border-rose-300 dark:border-rose-700 bg-rose-50 dark:bg-rose-900/30 px-4 py-3 text-sm text-rose-800 dark:text-rose-200">
+    <div class="font-semibold mb-1">Live refresh failed</div>
+    <div class="font-mono text-xs" x-text="refreshError"></div>
+  </div>
   <div x-show="problems().length" x-cloak
     class="mb-4 rounded-lg border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-900/30 px-4 py-3 text-sm text-amber-800 dark:text-amber-200">
     <div class="font-semibold mb-1">Discovery problems</div>
@@ -221,7 +226,7 @@ export function renderRegistryHtml(snapshot: RegistrySnapshot, chatEnabled: bool
   // /status.json is polled + refetched on focus so config saves show up live.
   const script = `
   function registry(){return{
-    filter:'', providerFilter:'', backendFilter:'', loading:false, updatedAt:'',
+    filter:'', providerFilter:'', backendFilter:'', loading:false, updatedAt:'', refreshError:'',
     snap:${jsonForScript(snapshot)},
     init(){
       this.refresh();
@@ -230,8 +235,13 @@ export function renderRegistryHtml(snapshot: RegistrySnapshot, chatEnabled: bool
     },
     async refresh(){
       this.loading=true;
-      try{ const r=await fetch('/status.json',{cache:'no-store'}); if(r.ok){ this.snap=await r.json(); this.updatedAt=new Date().toLocaleTimeString(); } }
-      catch(_){}
+      try{
+        const r=await window.adminFetch('/status.json',{cache:'no-store'});
+        if(!r.ok) throw new Error('HTTP '+r.status);
+        this.snap=await r.json();
+        this.updatedAt=new Date().toLocaleTimeString();
+        this.refreshError='';
+      }catch(e){ this.refreshError='status refresh failed: '+e; }
       this.loading=false;
     },
     backends(){return [...new Set(this.snap.models.map(m=>m.backend))].sort();},
@@ -247,7 +257,7 @@ export function renderRegistryHtml(snapshot: RegistrySnapshot, chatEnabled: bool
       for(const t of this.snap.virtualTiers||[]){
         if(!t.resolution) out.push('virtual tier '+t.name+': no available candidate ('+t.candidates+' configured)');
       }
-      if(this.snap.inboundAuthEphemeral) out.push('inbound auth: ephemeral key (PROXY_INBOUND_KEY unset — changes on restart)');
+      if(this.snap.inboundAuthEphemeral) out.push('inbound auth: ephemeral key (no persistent inbound key configured — changes on restart)');
       for(const w of this.snap.warnings||[]) out.push('warning: '+w);
       return out;
     },

@@ -264,6 +264,18 @@ describe("bootstrap key files under secrets/", () => {
     expect(getEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE")).toBe("secrets/proxy_inbound_key");
   });
 
+  test("writeSecretFile tightens an existing loose secrets/ dir to 0700", () => {
+    if (process.platform === "win32") return;
+    ensureConfigFiles(paths);
+    writeFileSync(paths.env, "");
+    const secretsDir = join(dir, "secrets");
+    mkdirSync(secretsDir, { recursive: true });
+    chmodSync(secretsDir, 0o755);
+    ensureAdminKey(paths);
+    expect(statSync(secretsDir).mode & 0o777).toBe(0o700);
+    expect(statSync(join(secretsDir, "admin_key")).mode & 0o777).toBe(0o600);
+  });
+
   test("ensureAdminKey generates secrets/admin_key (0600), then preserves it", () => {
     ensureConfigFiles(paths);
     writeFileSync(paths.env, "");

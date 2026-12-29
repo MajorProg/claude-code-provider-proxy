@@ -39,6 +39,10 @@ describe("docker-compose environment covers config.example.jsonc env refs", () =
     expect(missing).toEqual([]);
   });
 
+  test("the file-backed inbound key is a required (:?) compose variable", () => {
+    expect(compose).toContain('PROXY_INBOUND_KEY_FILE: "${PROXY_INBOUND_KEY_FILE:?');
+  });
+
   test("the shipped five-key zai pool is fully mapped (the 2026-10-12 drift)", () => {
     const mapped = composeEnvNames();
     for (const name of [
