@@ -40,6 +40,7 @@ import {
   serializeConfig,
   validateConfig,
 } from "./config.ts";
+import type { PathReasoningOptions, ReasoningEffort } from "./effort.ts";
 import {
   BadRequestError,
   PayloadTooLargeError,
@@ -765,6 +766,12 @@ async function runInference(
    * the optimizer is disabled.
    */
   optimizer?: TurnOptimizerStats;
+  /**
+   * Effective reasoning effort emitted by the attempt that served (after
+   * capability mapping/defaults); absent when no effort field was emitted.
+   * Consumed by request metadata in Task 5.3.
+   */
+  effectiveEffort?: ReasoningEffort;
 }> {
   const canonicalId = parseCanonicalId(modelFromBody(parsed));
   // Record what the client ASKED for (may be a virtual tier id); the engine
@@ -853,6 +860,9 @@ async function runInference(
   // so a failed attempt's stats are simply overwritten by the next one — never
   // attributed to a turn. Persisted only while the optimizer is enabled.
   let servingOptimizer: ContextOptimizationStats | undefined;
+  // Effective effort of the attempt that actually SERVES (overwritten per
+  // attempt; the engine stops at the first success).
+  let servingEffectiveEffort: ReasoningEffort | undefined;
   const outcome = await executeWithFailover({
     config,
     catalog,
@@ -864,7 +874,7 @@ async function runInference(
     ...(sessionId ? { sessionId } : {}),
     ...(callerKey !== undefined ? { callerKey } : {}),
     estimatedInputTokens: estimateInputTokensFromBytes(guardBytes),
-    exec: async ({ target, entry }) => {
+    exec: async ({ target, entry, callerKey: execCallerKey }) => {
       logger.debug("routing decision", {
         provider: target.provider,
         backend: target.backend,
@@ -884,6 +894,12 @@ async function runInference(
       const optimized = optimizeFor(!preserveThinking);
       servingOptimizer = optimized.stats;
       const outboundBody = optimized.body;
+      const reasoningOptions: PathReasoningOptions = {
+        ...(execCallerKey !== undefined ? { callerKey: execCallerKey } : {}),
+        onEffectiveEffort: (effort) => {
+          servingEffectiveEffort = effort;
+        },
+      };
       switch (target.translationPath) {
         case "passthrough":
           return handlePassthroughMessages(
@@ -893,11 +909,12 @@ async function runInference(
             outboundBody,
             authStyle,
             signal,
+            reasoningOptions,
           );
         case "converse":
-          return handleConverseMessages(target, bearer, outboundBody, signal);
+          return handleConverseMessages(target, bearer, outboundBody, signal, reasoningOptions);
         case "mantle":
-          return handleMantleMessages(target, bearer, outboundBody, signal);
+          return handleMantleMessages(target, bearer, outboundBody, signal, reasoningOptions);
       }
     },
   });
@@ -915,6 +932,7 @@ async function runInference(
     // optimizer is disabled (no row, zero cost) — and never a failed
     // attempt's stats.
     ...(optimizerEnabled && servingOptimizer !== undefined ? { optimizer: servingOptimizer } : {}),
+    ...(servingEffectiveEffort !== undefined ? { effectiveEffort: servingEffectiveEffort } : {}),
   };
 }
 
@@ -1252,9 +1270,10 @@ async function dispatchCountTokens(
     catalog,
     tokenProvider,
     canonicalId,
+    callerKey: caller,
     countTokensOnly: true,
     ...(cooldownStore ? { cooldownStore } : {}),
-    exec: async ({ target, entry }) => {
+    exec: async ({ target, entry, callerKey: execCallerKey }) => {
       if (target.translationPath !== "passthrough" || !target.countTokensPath) {
         // Filtered above; kept for the type checker + defense in depth.
         throw new BadRequestError("count_tokens is not supported for this backend/model");
@@ -1267,6 +1286,7 @@ async function dispatchCountTokens(
         countBody,
         authStyle,
         req.signal,
+        execCallerKey !== undefined ? { callerKey: execCallerKey } : undefined,
       );
     },
   });

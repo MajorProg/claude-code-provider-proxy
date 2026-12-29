@@ -13,7 +13,7 @@
  */
 import { describe, expect, test } from "bun:test";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
-import { UpstreamError } from "../src/errors.ts";
+import { BadRequestError, UpstreamError } from "../src/errors.ts";
 import { buildAnthropicHeaders } from "../src/http/upstream.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { Catalog } from "../src/model/catalog.ts";
@@ -190,7 +190,7 @@ describe.if(providerLiveEnabled("META_API_KEY"))("Meta Model API live (api.meta.
     expect(json.type).toBe("message");
   }, 60_000);
 
-  test("invalid output_config.effort reaches Meta and surfaces as a 400 (not stripped)", async () => {
+  test("invalid output_config.effort is rejected locally with 400 (not forwarded)", async () => {
     const t = route(
       CONFIG,
       new Catalog([]),
@@ -213,10 +213,11 @@ describe.if(providerLiveEnabled("META_API_KEY"))("Meta Model API live (api.meta.
     } catch (err) {
       caught = err;
     }
-    expect(caught).toBeInstanceOf(UpstreamError);
-    const err = caught as UpstreamError;
+    expect(caught).toBeInstanceOf(BadRequestError);
+    const err = caught as BadRequestError;
     expect(err.status).toBe(400);
-    expect(err.upstreamBody ?? "").toContain("unsupported `output_config.effort`");
+    expect(err.type).toBe("invalid_request_error");
+    expect(err.message).toContain("output_config.effort");
   }, 30_000);
 
   test("thinking disabled maps to effort low and succeeds (mapping on)", async () => {

@@ -17,6 +17,11 @@
  * correlation, and typed stream-error finish_reason classification.
  */
 import type { ZaiWireConfig } from "../config.ts";
+import {
+  applyReasoningControls,
+  type PathReasoningOptions,
+  type ReasoningEffort,
+} from "../effort.ts";
 import { assertNever, UpstreamError } from "../errors.ts";
 import { buildOpenAIHeaders, postJson } from "../http/upstream.ts";
 import type { IRContentBlock, IRResponse, IRStopReason } from "../ir/types.ts";
@@ -64,13 +69,6 @@ interface AnthropicRequest {
    * activation. Non-zai-wire lanes ignore the field entirely (legacy drop).
    */
   thinking?: { type?: unknown };
-  /**
-   * Proxy extension (not part of the Anthropic wire): an effort-ladder value
-   * (low|medium|high|xhigh|max) mapped onto z.ai's OpenAI-wire
-   * `reasoning_effort` (max|high|low) for `zaiWire` providers whose model
-   * matches `reasoningEffortModels`. Never forwarded as-is upstream.
-   */
-  ccpp_reasoning_effort?: unknown;
   /**
    * Proxy extension (not part of the Anthropic wire): a caller-supplied
    * correlation id forwarded as z.ai's `request_id` (sanitized to 6–64
@@ -159,8 +157,8 @@ interface OpenAIRequestBody {
    * `reasoning_content` on assistant messages. zai-wire lanes only.
    */
   thinking?: { type: "enabled" | "disabled"; clear_thinking?: boolean };
-  /** z.ai openai-wire reasoning depth (max|high|low). */
-  reasoning_effort?: "max" | "high" | "low";
+  /** OpenAI-wire reasoning depth (mapped from the resolved capability). */
+  reasoning_effort?: ReasoningEffort;
   /** z.ai caller-supplied correlation id (6–64 chars; echoed back by z.ai). */
   request_id?: string;
 }
@@ -212,23 +210,6 @@ export function isZaiForcedThinkingModel(model: string, cfg: ZaiWireConfig): boo
 /** True when `model` matches one of the config's reasoning_effort patterns. */
 export function zaiSupportsReasoningEffort(model: string, cfg: ZaiWireConfig): boolean {
   return compiledModelRegexes(cfg.reasoningEffortModels).some((re) => re.test(model));
-}
-
-/**
- * Effort ladder (low|medium|high|xhigh|max) → z.ai `reasoning_effort`
- * (max|high|low). Unknown values map to undefined (never forwarded — an
- * invalid value would 400 upstream).
- */
-const EFFORT_TO_REASONING_EFFORT: Readonly<Record<string, "max" | "high" | "low">> = {
-  low: "low",
-  medium: "high",
-  high: "high",
-  xhigh: "max",
-  max: "max",
-};
-
-export function mapEffortToReasoningEffort(effort: string): "max" | "high" | "low" | undefined {
-  return EFFORT_TO_REASONING_EFFORT[effort];
 }
 
 /** Forced-thinking drop notices fire ONCE per model, not per request. */
@@ -344,13 +325,25 @@ export function sanitizeZaiRequestId(raw: string): string {
  * them.
  */
 export interface ZaiWireOptions {
-  zaiWire: ZaiWireConfig;
+  /** z.ai openai-wire controls; absent for a generic OpenAI-compatible target. */
+  zaiWire?: ZaiWireConfig;
   /**
    * Correlation id source: the inbound `ccpp_request_id` extension when the
    * client sent one, else the proxy's own request id. Forwarded (sanitized)
    * as z.ai's `request_id`.
    */
   requestId?: string | undefined;
+  /**
+   * Mapped OpenAI-wire effort from `applyReasoningControls`
+   * (`openai_reasoning_effort` capability); emitted as `reasoning_effort`.
+   */
+  reasoningEffort?: ReasoningEffort;
+  /**
+   * Post-policy Anthropic thinking config from `applyReasoningControls`;
+   * zaiWire lanes consume it for Preserved-Thinking activation / disabled
+   * forwarding.
+   */
+  thinking?: unknown;
 }
 
 /** Per-message translation options (threaded from {@link ZaiWireOptions}). */
@@ -569,7 +562,7 @@ export function anthropicToOpenAIRequest(
     messages.push(
       ...anthropicMessageToOpenAI({ role: m.role, content: m.content } as AnthropicMessage, {
         // zai-wire lanes replay assistant thinking blocks as reasoning_content.
-        preserveThinking: zaiOpts !== undefined,
+        preserveThinking: zaiOpts?.zaiWire !== undefined,
       }),
     );
   }
@@ -597,11 +590,17 @@ export function anthropicToOpenAIRequest(
   }
   // z.ai openai-wire thinking/effort controls — gated on the zaiWire config:
   // only api.z.ai has verified these fields, and a strict OpenAI-compatible
-  // backend would reject an unknown parameter outright.
-  if (zaiOpts !== undefined) {
+  // backend would reject an unknown parameter outright. The effort value and
+  // post-policy thinking arrive preprocessed from `applyReasoningControls`.
+  if (zaiOpts?.zaiWire !== undefined) {
     const cfg = zaiOpts.zaiWire;
+    const thinking = zaiOpts.thinking !== undefined ? zaiOpts.thinking : req.thinking;
+    const thinkingDisabled =
+      typeof thinking === "object" &&
+      thinking !== null &&
+      (thinking as { type?: unknown }).type === "disabled";
     let forwardedDisabled = false;
-    if (req.thinking?.type === "disabled") {
+    if (thinkingDisabled) {
       if (isZaiForcedThinkingModel(model, cfg)) {
         // FORCED-thinking families (config forcedThinkingModels): z.ai cannot
         // disable it — drop the request field and say so once per model.
@@ -621,18 +620,13 @@ export function anthropicToOpenAIRequest(
       // disabled turn (that pairing is not documented — left untouched).
       body.thinking = { type: "enabled", clear_thinking: false };
     }
-    const effort =
-      typeof req.ccpp_reasoning_effort === "string" ? req.ccpp_reasoning_effort : undefined;
+    const effort = zaiOpts.reasoningEffort;
     if (effort !== undefined) {
-      const mapped = mapEffortToReasoningEffort(effort);
-      if (mapped === undefined) {
-        // An invalid ladder value is never forwarded (it would 400 upstream).
-        logger.warn("zai_reasoning_effort_invalid_ladder_value", { effort });
-      } else if (zaiSupportsReasoningEffort(model, cfg)) {
-        body.reasoning_effort = mapped;
-        logger.debug("zai_reasoning_effort_mapped", { effort, reasoning_effort: mapped, model });
+      if (zaiSupportsReasoningEffort(model, cfg)) {
+        body.reasoning_effort = effort;
+        logger.debug("zai_reasoning_effort_mapped", { reasoning_effort: effort, model });
       } else {
-        logger.debug("zai_reasoning_effort_unsupported_model", { effort, model });
+        logger.debug("zai_reasoning_effort_unsupported_model", { reasoning_effort: effort, model });
       }
     }
     // Correlation id — the caller's (or the proxy's) request id rides the
@@ -640,6 +634,9 @@ export function anthropicToOpenAIRequest(
     if (zaiOpts.requestId !== undefined && zaiOpts.requestId.length > 0) {
       body.request_id = sanitizeZaiRequestId(zaiOpts.requestId);
     }
+  } else if (zaiOpts?.reasoningEffort !== undefined) {
+    // Generic OpenAI-compatible provider declaring openai_reasoning_effort.
+    body.reasoning_effort = zaiOpts.reasoningEffort;
   }
   return body;
 }
@@ -745,8 +742,19 @@ export async function handleMantleMessages(
   bearer: string,
   body: JsonObject,
   signal?: AbortSignal,
+  reasoningOptions?: PathReasoningOptions,
 ): Promise<Response> {
-  const parsed = body as AnthropicRequest;
+  const controls = applyReasoningControls({
+    body,
+    capability: route.reasoning,
+    path: "mantle",
+    provider: route.provider,
+    ...(reasoningOptions?.callerKey?.defaultEffort !== undefined
+      ? { keyDefaultEffort: reasoningOptions.callerKey.defaultEffort }
+      : {}),
+  });
+  reasoningOptions?.onEffectiveEffort?.(controls.effectiveEffort);
+  const parsed = controls.body as AnthropicRequest;
   const zaiWire = route.zaiWire;
   // zai-wire correlation id: the caller's extension when present, else the
   // proxy's own request id (8 hex — within z.ai's 6–64 char limit).
@@ -754,11 +762,18 @@ export async function handleMantleMessages(
     typeof parsed.ccpp_request_id === "string" && parsed.ccpp_request_id.length > 0
       ? parsed.ccpp_request_id
       : currentRequestContext()?.requestId;
+  const hasWireOptions = zaiWire !== undefined || controls.wireEffort !== undefined;
   const openaiBody = anthropicToOpenAIRequest(
     parsed,
     route.invocationId,
     route.strictTools ? "openai-strict" : "openai",
-    zaiWire !== undefined ? { zaiWire, requestId: callerRequestId } : undefined,
+    hasWireOptions
+      ? {
+          ...(zaiWire !== undefined ? { zaiWire, requestId: callerRequestId } : {}),
+          ...(controls.wireEffort !== undefined ? { reasoningEffort: controls.wireEffort } : {}),
+          ...(controls.thinking !== undefined ? { thinking: controls.thinking } : {}),
+        }
+      : undefined,
   );
   const headers = buildOpenAIHeaders(bearer);
   // PC2: a message body is NEVER replayed on a status code (streaming or not) —

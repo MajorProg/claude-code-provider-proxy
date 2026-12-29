@@ -549,7 +549,7 @@ describe("inference dispatch wiring", () => {
           max_tokens: 64,
           messages: [{ role: "user", content: "hi" }],
           thinking: { type: "enabled" },
-          ccpp_reasoning_effort: "high",
+          output_config: { effort: "high" },
         }),
       );
       expect(res.status).toBe(200);

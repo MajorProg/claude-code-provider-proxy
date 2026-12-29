@@ -259,6 +259,18 @@ export function resolveProviderReasoning(raw: unknown): ProviderReasoningConfig 
 /** Translation path context for `applyReasoningControls`. */
 export type ReasoningPath = "passthrough" | "mantle" | "converse";
 
+/**
+ * Trailing options the path handlers accept so the dispatch chain can thread
+ * the matched inbound key's default effort into `applyReasoningControls` and
+ * observe the effective effort of the attempt that serves.
+ */
+export interface PathReasoningOptions {
+  /** Matched inbound key entry (only `defaultEffort` is consulted). */
+  readonly callerKey?: { readonly defaultEffort?: ReasoningEffort };
+  /** Receives the effort actually emitted for this attempt (undefined when none). */
+  readonly onEffectiveEffort?: (effort: ReasoningEffort | undefined) => void;
+}
+
 export interface ApplyReasoningControlsInput {
   readonly body: JsonObject;
   readonly capability: ProviderReasoningConfig | undefined;

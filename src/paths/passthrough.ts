@@ -10,7 +10,11 @@
  * `withModel` / `stripUnsupportedToolFields`) — and relay the response
  * byte-for-byte. No intermediate representation is involved.
  */
-import { type OutputConfigEffort, VALID_OUTPUT_CONFIG_EFFORTS } from "../config.ts";
+import {
+  applyReasoningControls,
+  type PathReasoningOptions,
+  type ProviderReasoningConfig,
+} from "../effort.ts";
 import { BadRequestError } from "../errors.ts";
 import { buildAnthropicHeaders, type HeaderReader, postJson } from "../http/upstream.ts";
 import { logger } from "../logging/logger.ts";
@@ -48,36 +52,18 @@ import {
  */
 const ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS = ["context_management"] as const;
 const OUTPUT_CONFIG_FIELD = "output_config";
-
-/**
- * Proxy extension field (never part of the Anthropic wire): an effort-ladder
- * value (`low|medium|high|xhigh|max`) a client may send instead of — or in
- * addition to — `output_config.effort`. ALWAYS stripped from outbound bodies
- * on this path (Anthropic-compatible providers reject unknown top-level
- * fields); on `passthroughOutputConfig` targets a valid value is mapped onto
- * `output_config.effort` when the client did not already set one. (The z.ai
- * OpenAI wire consumes the same field on Path M — see mantle.ts.)
- */
-const CCPP_EFFORT_FIELD = "ccpp_reasoning_effort";
+/** Prefix of every proxy-only request extension (never part of the Anthropic wire). */
 const CCPP_EXTENSION_PREFIX = "ccpp_";
-/** Single shared valid-effort domain (config.ts), never a second hand-maintained list. */
-const VALID_EFFORTS: ReadonlySet<string> = new Set<string>(VALID_OUTPUT_CONFIG_EFFORTS);
-/** Max chars of an invalid effort value kept in the log line (never echo attacker text unbounded). */
-const INVALID_EFFORT_LOG_MAX = 64;
-/** Bounded set of recently-logged invalid effort values so a bad client can't spam the log. */
-const INVALID_EFFORT_LOGGED = new Set<string>();
-const INVALID_EFFORT_LOGGED_MAX = 64;
 
 /** Per-target request sanitization switches (from the route's provider capabilities). */
 export interface RequestSanitizeOptions {
-  /** Keep top-level `output_config` (provider accepts it) instead of stripping. */
-  readonly passthroughOutputConfig?: boolean;
   /**
-   * Rewrite `thinking: {type: "disabled"}` to `output_config.effort: "low"`
-   * (the thinking field is dropped) for reasoning endpoints that reject
-   * disabled thinking with a 400.
+   * Resolved reasoning capability (design §1.4). `output_config` is kept on
+   * the outbound body only for the `output_config` wire; effort validation,
+   * mapping and `ccpp_reasoning_effort` removal happen beforehand in
+   * `applyReasoningControls`.
    */
-  readonly mapThinkingDisabledToLow?: boolean;
+  readonly reasoning?: ProviderReasoningConfig;
   /**
    * Strip fields unsupported endpoints reject from server-side `web_search_*`
    * tools (`max_uses`/`allowed_domains`/`blocked_domains`) and drop
@@ -85,23 +71,11 @@ export interface RequestSanitizeOptions {
    * ExternalProviderConfig.sanitizeUnsupportedServerTools.
    */
   readonly sanitizeUnsupportedServerTools?: boolean;
-  /**
-   * Default `output_config.effort` (from provider config) applied when the
-   * client set neither `output_config.effort` nor a valid
-   * `ccpp_reasoning_effort`. Only honored together with
-   * `passthroughOutputConfig`.
-   */
-  readonly defaultOutputConfigEffort?: OutputConfigEffort;
 }
 
 /** True for a plain (non-null, non-array) object. */
 function isPlainObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** True when the inbound body explicitly disables reasoning (`thinking.type === "disabled"`). */
-function isThinkingDisabled(thinking: unknown): boolean {
-  return isPlainObject(thinking) && thinking.type === "disabled";
 }
 
 /**
@@ -167,33 +141,16 @@ function sanitizeServerTool(tool: JsonObject): JsonObject | null {
 }
 
 /**
- * Log an invalid `ccpp_reasoning_effort` value once per distinct (truncated)
- * value: a misbehaving client must not be able to spam the log with arbitrary
- * strings, and the value echoed is bounded.
- */
-function logInvalidEffort(rawEffort: unknown): void {
-  const value = typeof rawEffort === "string" ? rawEffort : JSON.stringify(rawEffort);
-  const truncated =
-    value.length > INVALID_EFFORT_LOG_MAX ? `${value.slice(0, INVALID_EFFORT_LOG_MAX)}…` : value;
-  if (INVALID_EFFORT_LOGGED.has(truncated)) return;
-  INVALID_EFFORT_LOGGED.add(truncated);
-  if (INVALID_EFFORT_LOGGED.size > INVALID_EFFORT_LOGGED_MAX) {
-    const oldest = INVALID_EFFORT_LOGGED.values().next().value;
-    if (oldest !== undefined) INVALID_EFFORT_LOGGED.delete(oldest);
-  }
-  logger.warn("ccpp_reasoning_effort_invalid_ladder_value", { effort: truncated });
-}
-
-/**
  * Strip request fields the upstream native-Anthropic route rejects but that are
  * safe to omit, plus the opt-in capability rewrites.
  *
- * Shapes cleaned:
+ * Effort controls are handled separately by `applyReasoningControls` (one call
+ * per request, before this sanitizer); this pass only strips the remaining
+ * fields:
  *   - top-level extension fields (see `ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS`;
- *     `output_config` is kept for `passthroughOutputConfig` targets);
+ *     `output_config` is kept only when the resolved capability's wire is
+ *     `output_config`);
  *   - every `ccpp_*` proxy request extension (effort ladder, request id, …);
- *   - `thinking: {type: "disabled"}` → `output_config.effort: "low"` for
- *     `mapThinkingDisabledToLow` + `passthroughOutputConfig` targets;
  *   - `defer_loading` (deferred/lazy tool loading) — a Claude Code tool-schema
  *     field Bedrock rejects as `tools.N.custom.defer_loading`. Claude Code has
  *     placed it both at the tool top level and nested under `custom` across
@@ -210,17 +167,7 @@ function stripUnsupportedFields(
   let next = body;
 
   // The proxy's own `ccpp_*` request extensions (effort ladder, request id, …)
-  // are NEVER forwarded — unknown top-level fields are rejected upstream. Drop
-  // every `ccpp_*` field in ONE pass, capturing `ccpp_reasoning_effort` first
-  // so a valid ladder value can be mapped below. An invalid value is logged
-  // (truncated + deduped) and ignored, never forwarded.
-  const rawEffort = next[CCPP_EFFORT_FIELD];
-  let ccppEffort: OutputConfigEffort | undefined;
-  if (typeof rawEffort === "string" && VALID_EFFORTS.has(rawEffort)) {
-    ccppEffort = rawEffort as OutputConfigEffort;
-  } else if (rawEffort !== undefined) {
-    logInvalidEffort(rawEffort);
-  }
+  // are NEVER forwarded — unknown top-level fields are rejected upstream.
   const ccppKeys = Object.keys(next).filter((key) => key.startsWith(CCPP_EXTENSION_PREFIX));
   if (ccppKeys.length > 0) {
     const withoutExtensions: Record<string, unknown> = {};
@@ -230,9 +177,10 @@ function stripUnsupportedFields(
     next = withoutExtensions;
   }
 
-  // Top-level extension fields. `output_config` is stripped unless the target
-  // opted in (provider accepts it — e.g. Meta Model API's effort control).
-  const strippedFields: readonly string[] = options.passthroughOutputConfig
+  // Top-level extension fields. `output_config` is stripped unless the target's
+  // resolved capability wire is `output_config` (e.g. Meta legacy flags).
+  const keepOutputConfig = options.reasoning?.wire === "output_config";
+  const strippedFields: readonly string[] = keepOutputConfig
     ? ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS
     : [...ALWAYS_UNSUPPORTED_TOP_LEVEL_FIELDS, OUTPUT_CONFIG_FIELD];
   for (const field of strippedFields) {
@@ -240,46 +188,6 @@ function stripUnsupportedFields(
       const { [field]: _dropped, ...rest } = next;
       next = rest;
     }
-  }
-
-  // Clients that disable thinking send `thinking: {type: "disabled"}`. Some
-  // reasoning endpoints reject disabled reasoning outright (Meta: 400
-  // "reasoning_effort 'none' is not supported"); for those (opt-in flag) map it
-  // to the lowest effort instead: drop `thinking` and set
-  // `output_config.effort: "low"` unless the client already chose an effort.
-  //
-  // Effort precedence (highest first): the client's own `output_config.effort`
-  // > a valid `ccpp_reasoning_effort` extension > the thinking-disabled "low"
-  // rewrite > the provider's `defaultOutputConfigEffort`. The extension and
-  // the provider default are only honored on `passthroughOutputConfig`
-  // targets (the only ones that accept `output_config` at all); the disabled
-  // rewrite needs BOTH `mapThinkingDisabledToLow` AND `passthroughOutputConfig`
-  // (otherwise it would re-introduce a stripped field), and the provider
-  // default is never injected when the client explicitly disabled thinking.
-  const thinkingDisabledRequested = isThinkingDisabled(next.thinking);
-  const thinkingDisabled =
-    options.mapThinkingDisabledToLow === true &&
-    options.passthroughOutputConfig === true &&
-    thinkingDisabledRequested;
-  if (thinkingDisabled) {
-    const { thinking: _thinking, ...rest } = next;
-    next = rest;
-  }
-  const existingConfig = next[OUTPUT_CONFIG_FIELD];
-  const existingEffort =
-    isPlainObject(existingConfig) && typeof existingConfig.effort === "string"
-      ? existingConfig.effort
-      : undefined;
-  const resolvedEffort =
-    existingEffort ??
-    (options.passthroughOutputConfig ? ccppEffort : undefined) ??
-    (thinkingDisabled ? "low" : undefined) ??
-    (options.passthroughOutputConfig && !thinkingDisabledRequested
-      ? options.defaultOutputConfigEffort
-      : undefined);
-  if (resolvedEffort !== undefined && existingEffort === undefined) {
-    const baseConfig = isPlainObject(existingConfig) ? existingConfig : {};
-    next = { ...next, [OUTPUT_CONFIG_FIELD]: { ...baseConfig, effort: resolvedEffort } };
   }
 
   // Per-tool `defer_loading` (top level and nested under `custom`), plus the
@@ -584,9 +492,20 @@ export async function handlePassthroughMessages(
   parsed: JsonObject,
   authStyle: "x-api-key" | "bearer" = "x-api-key",
   signal?: AbortSignal,
+  reasoningOptions?: PathReasoningOptions,
 ): Promise<Response> {
-  const streaming = parsed.stream === true;
-  const outboundBody = JSON.stringify(withModel(parsed, route.invocationId, route));
+  const controls = applyReasoningControls({
+    body: parsed,
+    capability: route.reasoning,
+    path: "passthrough",
+    provider: route.provider,
+    ...(reasoningOptions?.callerKey?.defaultEffort !== undefined
+      ? { keyDefaultEffort: reasoningOptions.callerKey.defaultEffort }
+      : {}),
+  });
+  reasoningOptions?.onEffectiveEffort?.(controls.effectiveEffort);
+  const streaming = controls.body.stream === true;
+  const outboundBody = JSON.stringify(withModel(controls.body, route.invocationId, route));
   const headers = buildAnthropicHeaders(inbound, bearer, authStyle);
   const url = streaming ? route.streamPath : route.path;
 
@@ -633,12 +552,23 @@ export async function handlePassthroughCountTokens(
   parsed: JsonObject,
   authStyle: "x-api-key" | "bearer" = "x-api-key",
   signal?: AbortSignal,
+  reasoningOptions?: PathReasoningOptions,
 ): Promise<Response> {
   if (!route.countTokensPath) {
     throw new BadRequestError("count_tokens is not supported for this model");
   }
 
-  const outboundBody = JSON.stringify(withModel(parsed, route.invocationId, route));
+  const controls = applyReasoningControls({
+    body: parsed,
+    capability: route.reasoning,
+    path: "passthrough",
+    provider: route.provider,
+    ...(reasoningOptions?.callerKey?.defaultEffort !== undefined
+      ? { keyDefaultEffort: reasoningOptions.callerKey.defaultEffort }
+      : {}),
+  });
+  reasoningOptions?.onEffectiveEffort?.(controls.effectiveEffort);
+  const outboundBody = JSON.stringify(withModel(controls.body, route.invocationId, route));
   const headers = buildAnthropicHeaders(inbound, bearer, authStyle);
   const upstream = await postJson(route.countTokensPath, headers, outboundBody, {
     ...(signal ? { signal } : {}),

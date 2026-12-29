@@ -10,6 +10,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
+import { type ProviderReasoningConfig, resolveProviderReasoning } from "../src/effort.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
 import {
@@ -200,7 +201,16 @@ describe("withModel (PC6 targeted rewrite + TC9 no caller mutation)", () => {
   });
 });
 
-describe("withModel output_config capability + thinking-disabled mapping", () => {
+const OUTPUT_CONFIG_CAP = resolveProviderReasoning({
+  type: "anthropic",
+  passthroughOutputConfig: true,
+}) as ProviderReasoningConfig;
+const DEEPSEEK_CAP = resolveProviderReasoning({
+  type: "anthropic",
+  reasoning: { wire: "anthropic_reasoning_effort" },
+}) as ProviderReasoningConfig;
+
+describe("withModel output_config retention (capability-driven)", () => {
   const bodyWithConfig = {
     model: "orig",
     max_tokens: 10,
@@ -209,14 +219,14 @@ describe("withModel output_config capability + thinking-disabled mapping", () =>
     messages: [{ role: "user", content: "hi" }],
   };
 
-  test("default (bedrock/other providers): output_config keeps being stripped", () => {
+  test("no reasoning capability (bedrock/plain): output_config keeps being stripped", () => {
     const out = withModel(bodyWithConfig, "resolved");
     expect("output_config" in out).toBe(false);
     expect("context_management" in out).toBe(false);
   });
 
-  test("passthroughOutputConfig: output_config is forwarded; context_management still stripped", () => {
-    const out = withModel(bodyWithConfig, "resolved", { passthroughOutputConfig: true });
+  test("output_config wire: output_config is forwarded; context_management still stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved", { reasoning: OUTPUT_CONFIG_CAP });
     expect(out.output_config).toEqual({
       effort: "max",
       format: { type: "json_schema", schema: {} },
@@ -228,75 +238,35 @@ describe("withModel output_config capability + thinking-disabled mapping", () =>
     expect(bodyWithConfig.model).toBe("orig");
   });
 
-  test("mapThinkingDisabledToLow rewrites disabled thinking to effort low", () => {
+  test("other wires (anthropic_reasoning_effort): output_config is stripped", () => {
+    const out = withModel(bodyWithConfig, "resolved", { reasoning: DEEPSEEK_CAP });
+    expect("output_config" in out).toBe(false);
+    expect("context_management" in out).toBe(false);
+  });
+
+  test("thinking is left untouched by the sanitizer (applyReasoningControls owns policy)", () => {
     const body = {
       model: "orig",
       max_tokens: 10,
       thinking: { type: "disabled" },
       messages: [{ role: "user", content: "hi" }],
     };
-    const out = withModel(body, "resolved", {
-      passthroughOutputConfig: true,
-      mapThinkingDisabledToLow: true,
-    });
-    expect("thinking" in out).toBe(false);
-    expect(out.output_config).toEqual({ effort: "low" });
-    expect(body.thinking).toEqual({ type: "disabled" }); // caller untouched
-  });
-
-  test("mapping keeps a client-chosen effort and drops only the thinking field", () => {
-    const body = {
-      model: "orig",
-      thinking: { type: "disabled" },
-      output_config: { effort: "high", format: { type: "text" } },
-      messages: [{ role: "user", content: "hi" }],
-    };
-    const out = withModel(body, "resolved", {
-      passthroughOutputConfig: true,
-      mapThinkingDisabledToLow: true,
-    });
-    expect("thinking" in out).toBe(false);
-    expect(out.output_config).toEqual({ effort: "high", format: { type: "text" } });
-  });
-
-  test("without the mapping flag, thinking disabled passes through verbatim", () => {
-    const body = {
-      model: "orig",
-      thinking: { type: "disabled" },
-      messages: [{ role: "user", content: "hi" }],
-    };
-    const out = withModel(body, "resolved", { passthroughOutputConfig: true });
+    const out = withModel(body, "resolved", { reasoning: OUTPUT_CONFIG_CAP });
     expect(out.thinking).toEqual({ type: "disabled" });
     expect("output_config" in out).toBe(false);
-  });
-
-  test("mapping ignores enabled/adaptive thinking and non-object thinking shapes", () => {
-    const enabled = withModel(
-      { model: "orig", thinking: { type: "enabled", budget_tokens: 2048 } },
-      "resolved",
-      { passthroughOutputConfig: true, mapThinkingDisabledToLow: true },
-    );
-    expect(enabled.thinking).toEqual({ type: "enabled", budget_tokens: 2048 });
-    expect("output_config" in enabled).toBe(false);
-
-    const weird = withModel({ model: "orig", thinking: "disabled" }, "resolved", {
-      passthroughOutputConfig: true,
-      mapThinkingDisabledToLow: true,
-    });
-    expect(weird.thinking).toBe("disabled");
+    expect(body.thinking).toEqual({ type: "disabled" }); // caller untouched
   });
 });
 
 /**
- * The proxy extension `ccpp_reasoning_effort`: always stripped outbound; on
- * `passthroughOutputConfig` targets a valid ladder value maps to
- * `output_config.effort` (precedence: client `output_config.effort` >
- * extension > thinking-disabled "low" > provider `defaultOutputConfigEffort`).
+ * The proxy's `ccpp_*` request extensions are always stripped by the sanitizer;
+ * effort controls are validated/mapped beforehand by `applyReasoningControls`
+ * (see tests/effort.test.ts and tests/effort-wire.test.ts).
  */
-describe("withModel ccpp_reasoning_effort extension + defaultOutputConfigEffort", () => {
+describe("withModel ccpp_* extension stripping", () => {
   const base = { model: "orig", max_tokens: 10, messages: [{ role: "user", content: "hi" }] };
 
-  test("without the flag: extension is stripped and no output_config is added", () => {
+  test("without a capability: extension is stripped and no output_config is added", () => {
     const body = { ...base, ccpp_reasoning_effort: "high" };
     const out = withModel(body, "resolved");
     expect("ccpp_reasoning_effort" in out).toBe(false);
@@ -305,99 +275,22 @@ describe("withModel ccpp_reasoning_effort extension + defaultOutputConfigEffort"
     expect(body.ccpp_reasoning_effort).toBe("high");
   });
 
-  test("passthroughOutputConfig: a valid extension value maps to output_config.effort", () => {
-    for (const effort of ["low", "medium", "high", "xhigh", "max"] as const) {
-      const out = withModel({ ...base, ccpp_reasoning_effort: effort }, "resolved", {
-        passthroughOutputConfig: true,
-      });
-      expect(out.output_config).toEqual({ effort });
-      expect("ccpp_reasoning_effort" in out).toBe(false);
-    }
-  });
-
-  test("mapping preserves other output_config fields", () => {
-    const out = withModel(
-      { ...base, ccpp_reasoning_effort: "xhigh", output_config: { format: { type: "text" } } },
-      "resolved",
-      { passthroughOutputConfig: true },
-    );
-    expect(out.output_config).toEqual({ effort: "xhigh", format: { type: "text" } });
-  });
-
-  test("a client-chosen output_config.effort wins over the extension", () => {
-    const out = withModel(
-      { ...base, ccpp_reasoning_effort: "low", output_config: { effort: "max" } },
-      "resolved",
-      { passthroughOutputConfig: true },
-    );
-    expect(out.output_config).toEqual({ effort: "max" });
-    expect("ccpp_reasoning_effort" in out).toBe(false);
-  });
-
-  test("an invalid extension value is ignored (never forwarded, no effort injected)", () => {
-    for (const bad of ["ultra", "minimal", "", 3, null]) {
-      const out = withModel({ ...base, ccpp_reasoning_effort: bad }, "resolved", {
-        passthroughOutputConfig: true,
-      });
-      expect("ccpp_reasoning_effort" in out).toBe(false);
-      expect("output_config" in out).toBe(false);
-    }
-  });
-
-  test("defaultOutputConfigEffort applies when neither client nor extension set an effort", () => {
-    const out = withModel({ ...base }, "resolved", {
-      passthroughOutputConfig: true,
-      defaultOutputConfigEffort: "medium",
-    });
-    expect(out.output_config).toEqual({ effort: "medium" });
-  });
-
-  test("precedence: client output_config > extension > provider default", () => {
-    const opts = { passthroughOutputConfig: true, defaultOutputConfigEffort: "low" as const };
-    expect(
-      withModel(
-        { ...base, ccpp_reasoning_effort: "high", output_config: { effort: "max" } },
-        "r",
-        opts,
-      ).output_config,
-    ).toEqual({ effort: "max" });
-    expect(withModel({ ...base, ccpp_reasoning_effort: "high" }, "r", opts).output_config).toEqual({
-      effort: "high",
-    });
-    expect(withModel({ ...base }, "r", opts).output_config).toEqual({ effort: "low" });
-  });
-
-  test("defaultOutputConfigEffort is ignored without passthroughOutputConfig", () => {
+  test("with output_config capability: extension stripped, no output_config synthesized", () => {
     const out = withModel({ ...base, ccpp_reasoning_effort: "high" }, "resolved", {
-      defaultOutputConfigEffort: "medium",
+      reasoning: OUTPUT_CONFIG_CAP,
     });
-    expect("output_config" in out).toBe(false);
     expect("ccpp_reasoning_effort" in out).toBe(false);
-  });
-
-  test("mapThinkingDisabledToLow interaction: explicit extension effort beats the low rewrite", () => {
-    const out = withModel(
-      { ...base, thinking: { type: "disabled" }, ccpp_reasoning_effort: "high" },
-      "resolved",
-      { passthroughOutputConfig: true, mapThinkingDisabledToLow: true },
-    );
-    expect("thinking" in out).toBe(false);
-    expect(out.output_config).toEqual({ effort: "high" });
-  });
-
-  test("mapThinkingDisabledToLow interaction: the low rewrite beats the provider default", () => {
-    const out = withModel({ ...base, thinking: { type: "disabled" } }, "resolved", {
-      passthroughOutputConfig: true,
-      mapThinkingDisabledToLow: true,
-      defaultOutputConfigEffort: "max",
-    });
-    expect("thinking" in out).toBe(false);
-    expect(out.output_config).toEqual({ effort: "low" });
-  });
-
-  test("no effort anywhere: no output_config field is synthesized", () => {
-    const out = withModel({ ...base }, "resolved", { passthroughOutputConfig: true });
     expect("output_config" in out).toBe(false);
+  });
+
+  test("with output_config capability: existing output_config preserved, ccpp stripped", () => {
+    const out = withModel(
+      { ...base, ccpp_reasoning_effort: "low", output_config: { format: { type: "text" } } },
+      "resolved",
+      { reasoning: OUTPUT_CONFIG_CAP },
+    );
+    expect(out.output_config).toEqual({ format: { type: "text" } });
+    expect("ccpp_reasoning_effort" in out).toBe(false);
   });
 });
 
@@ -826,11 +719,13 @@ describe("withModel ccpp_* extension stripping + even-backslash pattern rule", (
       ccpp_session_arm: "b",
       messages: [{ role: "user", content: "hi" }],
     };
-    const out = withModel(body, "resolved", { passthroughOutputConfig: true });
+    const out = withModel(body, "resolved", { reasoning: OUTPUT_CONFIG_CAP });
     expect("ccpp_reasoning_effort" in out).toBe(false);
     expect("ccpp_request_id" in out).toBe(false);
     expect("ccpp_session_arm" in out).toBe(false);
-    expect(out.output_config).toEqual({ effort: "high" }); // the valid ladder still maps
+    // The sanitizer never synthesizes output_config; effort mapping happened
+    // beforehand in applyReasoningControls.
+    expect("output_config" in out).toBe(false);
     // Caller body untouched.
     expect(body.ccpp_request_id).toBe("req_abc");
   });
@@ -843,36 +738,6 @@ describe("withModel ccpp_* extension stripping + even-backslash pattern rule", (
     };
     const out = withModel(body, "resolved");
     expect("ccpp_request_id" in out).toBe(false);
-  });
-
-  test("mapThinkingDisabledToLow without passthroughOutputConfig does not inject output_config", () => {
-    const body = {
-      model: "orig",
-      thinking: { type: "disabled" },
-      messages: [{ role: "user", content: "hi" }],
-    };
-    const out = withModel(body, "resolved", { mapThinkingDisabledToLow: true });
-    // output_config is stripped for non-passthrough targets and never re-added.
-    expect("output_config" in out).toBe(false);
-    // The thinking field is forwarded unchanged (the rewrite only exists for
-    // passthroughOutputConfig targets).
-    expect(out.thinking).toEqual({ type: "disabled" });
-  });
-
-  test("defaultOutputConfigEffort is not injected when the client disabled thinking", () => {
-    const body = {
-      model: "orig",
-      thinking: { type: "disabled" },
-      messages: [{ role: "user", content: "hi" }],
-    };
-    const out = withModel(body, "resolved", {
-      passthroughOutputConfig: true,
-      defaultOutputConfigEffort: "max",
-    });
-    // The client explicitly asked for no reasoning — the provider default must
-    // not override that, and (without the mapping flag) thinking passes through.
-    expect("output_config" in out).toBe(false);
-    expect(out.thinking).toEqual({ type: "disabled" });
   });
 
   test("a bare \\0 rewrites; an escaped-backslash \\\\0 does not (even-backslash rule)", () => {
@@ -888,16 +753,15 @@ describe("withModel ccpp_* extension stripping + even-backslash pattern rule", (
   });
 });
 
-describe("withModel invalid-effort logging bounds", () => {
-  test("invalid effort values are truncated and the dedupe set stays bounded", () => {
-    // 70 distinct oversized values force the dedupe set past its cap (64),
-    // exercising both truncation and LRU-style eviction. The extension is
-    // always stripped and never maps to output_config.
+describe("withModel ccpp_* stripping for many distinct values", () => {
+  test("distinct oversized extension values are all stripped without synthesis", () => {
+    // Effort validation/rejection happens in applyReasoningControls; the
+    // sanitizer unconditionally drops every ccpp_* extension.
     for (let i = 0; i < 70; i++) {
       const out = withModel(
         { model: "orig", ccpp_reasoning_effort: `bad-${i}-${"x".repeat(80)}` },
         "resolved",
-        { passthroughOutputConfig: true },
+        { reasoning: OUTPUT_CONFIG_CAP },
       );
       expect("ccpp_reasoning_effort" in out).toBe(false);
       expect("output_config" in out).toBe(false);

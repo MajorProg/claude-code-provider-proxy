@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "1130,1176,1260,1765-1767,2646,2650-2652,2654,2656-2662,2664-2670,2673-2686,2689," +
-      "2698-2713,2715-2716,2719-2726,2731-2736,2738-2747,2754,2756-2759",
+      "1148,1194,1279,1785-1787,2666,2670-2672,2674,2676-2682,2684-2690,2693-2706,2709," +
+      "2718-2733,2735-2736,2739-2746,2751-2756,2758-2767,2774,2776-2779",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 1130 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1148 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 1176 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1194 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1260 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1279 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1765-1767 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2646-2759 are main(), the nested " +
+      "1785-1787 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2666-2779 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +
@@ -143,7 +143,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/paths/converse.ts",
-    lines: "111,114",
+    lines: "112,115",
     reason:
       'The type-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "It is unreachable BY CONSTRUCTION — the switch is exhaustive over AnthropicBlock, so " +
@@ -151,7 +151,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/paths/mantle.ts",
-    lines: "461,465",
+    lines: "454,458",
     reason:
       'The content-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "Unreachable BY CONSTRUCTION — validateInboundBlock rejects unknown types with a 400 " +

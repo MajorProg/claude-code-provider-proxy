@@ -13,6 +13,7 @@
  *   response: { output:{message:{role,content:[{text}|{toolUse{toolUseId,name,input}}]}},
  *               stopReason, usage:{inputTokens,outputTokens,cacheReadInputTokens?,cacheWriteInputTokens?} }
  */
+import { applyReasoningControls, type PathReasoningOptions } from "../effort.ts";
 import { assertNever } from "../errors.ts";
 import { buildConverseHeaders, postJson } from "../http/upstream.ts";
 import type {
@@ -447,8 +448,20 @@ export async function handleConverseMessages(
   bearer: string,
   body: JsonObject,
   signal?: AbortSignal,
+  reasoningOptions?: PathReasoningOptions,
 ): Promise<Response> {
-  const parsed = body as AnthropicRequest;
+  // Path C is Bedrock-only: no effort wire (capability undefined). The
+  // proxy-only `ccpp_reasoning_effort` extension is never honored natively and
+  // is rejected with 400 instead of silently dropped; other fields keep native
+  // behavior.
+  const controls = applyReasoningControls({
+    body,
+    capability: undefined,
+    path: "converse",
+    provider: route.provider,
+  });
+  reasoningOptions?.onEffectiveEffort?.(controls.effectiveEffort);
+  const parsed = controls.body as AnthropicRequest;
   const converseBody = anthropicToConverseRequest(parsed);
   const headers = buildConverseHeaders(bearer);
   const streaming = parsed.stream === true;

@@ -10,6 +10,7 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { generateShortLivedBedrockToken } from "../src/auth/bedrock-token.ts";
 import type { ZaiWireConfig } from "../src/config.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
+import { type ProviderReasoningConfig, resolveProviderReasoning } from "../src/effort.ts";
 import { BadRequestError, UpstreamError } from "../src/errors.ts";
 import { parseCanonicalId } from "../src/model/canonical-id.ts";
 import { type Catalog, CatalogManager, createHttpDiscoveryClient } from "../src/model/catalog.ts";
@@ -18,7 +19,6 @@ import {
   classifyZaiStreamFinishError,
   handleMantleMessages,
   isZaiForcedThinkingModel,
-  mapEffortToReasoningEffort,
   mapOpenAIFinishReason,
   openAIResponseToIr,
   sanitizeZaiRequestId,
@@ -389,6 +389,11 @@ const ZAI_WIRE: ZaiWireConfig = {
   reasoningEffortModels: ["^glm-5\\.[2-9]", "^glm-[6-9]"],
 };
 
+const ZAI_CAP = resolveProviderReasoning({
+  type: "openai",
+  zaiWire: ZAI_WIRE,
+}) as ProviderReasoningConfig;
+
 describe("anthropicToOpenAIRequest zai wire — thinking controls", () => {
   test("zai wire always carries the Preserved Thinking activation object", () => {
     // Plain request, no thinking config at all.
@@ -454,7 +459,6 @@ describe("anthropicToOpenAIRequest zai wire — thinking controls", () => {
       {
         messages: [{ role: "user", content: "hi" }],
         thinking: { type: "disabled" },
-        ccpp_reasoning_effort: "high",
       },
       "glm-5.3-flash",
     );
@@ -621,20 +625,13 @@ describe("anthropicToOpenAIRequest zai wire — Preserved Thinking replay", () =
 });
 
 describe("anthropicToOpenAIRequest zai wire — effort + request_id", () => {
-  test("ccpp_reasoning_effort maps onto z.ai reasoning_effort (ladder → max|high|low)", () => {
-    const cases = [
-      ["low", "low"],
-      ["medium", "high"],
-      ["high", "high"],
-      ["xhigh", "max"],
-      ["max", "max"],
-    ] as const;
-    for (const [effort, expected] of cases) {
+  test("preprocessed reasoningEffort is emitted as z.ai reasoning_effort", () => {
+    for (const expected of ["low", "high", "max"] as const) {
       const body = anthropicToOpenAIRequest(
-        { messages: [{ role: "user", content: "hi" }], ccpp_reasoning_effort: effort },
+        { messages: [{ role: "user", content: "hi" }] },
         "glm-5.3-flash",
         "openai",
-        { zaiWire: ZAI_WIRE },
+        { zaiWire: ZAI_WIRE, reasoningEffort: expected },
       );
       expect(body.reasoning_effort).toBe(expected);
     }
@@ -643,18 +640,18 @@ describe("anthropicToOpenAIRequest zai wire — effort + request_id", () => {
   test("reasoning_effort is NOT emitted for models outside the config patterns", () => {
     for (const model of ["glm-4.7", "glm-4.6", "glm-5", "glm-5.1"]) {
       const body = anthropicToOpenAIRequest(
-        { messages: [{ role: "user", content: "hi" }], ccpp_reasoning_effort: "high" },
+        { messages: [{ role: "user", content: "hi" }] },
         model,
         "openai",
-        { zaiWire: ZAI_WIRE },
+        { zaiWire: ZAI_WIRE, reasoningEffort: "high" },
       );
       expect(body.reasoning_effort).toBeUndefined();
     }
   });
 
-  test("an invalid ladder value in the extension is never forwarded", () => {
+  test("no preprocessed effort → no reasoning_effort emitted", () => {
     const body = anthropicToOpenAIRequest(
-      { messages: [{ role: "user", content: "hi" }], ccpp_reasoning_effort: "ultra" },
+      { messages: [{ role: "user", content: "hi" }] },
       "glm-5.3-flash",
       "openai",
       { zaiWire: ZAI_WIRE },
@@ -703,15 +700,6 @@ describe("zai capability matchers (config regex patterns)", () => {
     for (const m of ["glm-4.7", "glm-5", "glm-5.1", "glm-5-turbo", "qwen3.8-max"]) {
       expect(zaiSupportsReasoningEffort(m, ZAI_WIRE)).toBe(false);
     }
-  });
-
-  test("mapEffortToReasoningEffort: full ladder, unknown → undefined", () => {
-    expect(mapEffortToReasoningEffort("low")).toBe("low");
-    expect(mapEffortToReasoningEffort("medium")).toBe("high");
-    expect(mapEffortToReasoningEffort("high")).toBe("high");
-    expect(mapEffortToReasoningEffort("xhigh")).toBe("max");
-    expect(mapEffortToReasoningEffort("max")).toBe("max");
-    expect(mapEffortToReasoningEffort("ultra")).toBeUndefined();
   });
 });
 
@@ -777,6 +765,7 @@ describe("handleMantleMessages zai wire", () => {
     invocationId: "glm-5.3-flash",
     isAnthropic: false,
     zaiWire: ZAI_WIRE,
+    reasoning: ZAI_CAP,
     credentialScope: "zai",
   };
 

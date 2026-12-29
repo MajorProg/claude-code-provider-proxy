@@ -879,6 +879,7 @@ function deepseekConfig(): ProxyConfig {
         auth: "x-api-key",
         baseUrl: "https://api.deepseek.com/anthropic",
         countTokens: true,
+        reasoning: { wire: "anthropic_reasoning_effort" },
         modelsUrl: "https://api.deepseek.com/v1/models",
       },
     },
@@ -904,7 +905,7 @@ describe("DeepSeek effort captured fixtures", () => {
     }
   });
 
-  test("applyReasoningControls output replays through the real passthrough handler", async () => {
+  test("handler applies reasoning controls and replays the captured fixtures", async () => {
     const target = route(
       deepseekConfig(),
       new Catalog([]),
@@ -944,18 +945,25 @@ describe("DeepSeek effort captured fixtures", () => {
       },
     ];
     for (const v of variants) {
-      const controls = run(baseBody(v.input), DEEPSEEK_CAP, { provider: "deepseek" });
       const fixtureText = readFixtureText(v.fixture);
       const mock = installFetchMock({
         text: fixtureText,
         headers: { "content-type": "application/json" },
       });
+      let effective: ReasoningEffort | undefined;
       try {
         const res = await handlePassthroughMessages(
           target,
           { get: () => null },
           "test-deepseek-key",
-          controls.body,
+          baseBody(v.input),
+          "x-api-key",
+          undefined,
+          {
+            onEffectiveEffort: (effort) => {
+              effective = effort;
+            },
+          },
         );
         expect(res.status).toBe(200);
         expect(await res.text()).toBe(fixtureText);
@@ -966,9 +974,10 @@ describe("DeepSeek effort captured fixtures", () => {
         expect("output_config" in sent).toBe(false);
         if (v.expectedEffort !== undefined) {
           expect(sent.reasoning_effort).toBe(v.expectedEffort);
-          expect(controls.effectiveEffort).toBe(v.expectedEffort);
+          expect(effective).toBe(v.expectedEffort);
         } else {
           expect("reasoning_effort" in sent).toBe(false);
+          expect(effective).toBeUndefined();
         }
         if (v.expectedThinking !== undefined) {
           expect(sent.thinking).toEqual({ type: v.expectedThinking });

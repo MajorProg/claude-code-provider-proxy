@@ -11,7 +11,8 @@
  * Only the outbound fetch boundary is mocked; the translation logic is real.
  */
 import { describe, expect, test } from "bun:test";
-import { UpstreamError } from "../src/errors.ts";
+import { resolveProviderReasoning } from "../src/effort.ts";
+import { BadRequestError, UpstreamError } from "../src/errors.ts";
 import { handleConverseMessages } from "../src/paths/converse.ts";
 import { handleMantleMessages } from "../src/paths/mantle.ts";
 import {
@@ -78,6 +79,11 @@ function metaRoute(
   opts: { passthroughOutputConfig?: boolean; mapThinkingDisabledToLow?: boolean } = {},
 ): RouteTarget {
   const base = "https://api.meta.ai/v1/messages";
+  const reasoning = resolveProviderReasoning({
+    type: "anthropic",
+    ...(opts.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
+    ...(opts.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
+  });
   return {
     provider: "meta",
     backend: "anthropic",
@@ -91,6 +97,7 @@ function metaRoute(
     isAnthropic: true,
     externalAnthropic: true,
     credentialScope: "meta",
+    ...(reasoning !== undefined ? { reasoning } : {}),
     ...(opts.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
     ...(opts.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
   };
@@ -427,12 +434,12 @@ describe("Path P output_config capability (Meta Model API fixtures)", () => {
     }
   });
 
-  test("without the flag (bedrock/other providers): output_config is still stripped", async () => {
+  test("without the flag (wire none): non-effort output_config is still stripped", async () => {
     const mock = installFetchMock({ text: readFixtureText("meta-messages.json") });
     try {
       const res = await handlePassthroughMessages(metaRoute(), inbound, "tok", {
         ...textReq,
-        output_config: { effort: "max" },
+        output_config: { format: { type: "json_schema" } },
       });
       expect(res.status).toBe(200);
       const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
@@ -442,7 +449,31 @@ describe("Path P output_config capability (Meta Model API fixtures)", () => {
     }
   });
 
-  test("bogus effort is forwarded and the upstream 400 is relayed untouched", async () => {
+  test("without the flag (wire none): explicit output_config.effort is rejected 400 naming the provider", async () => {
+    const mock = installFetchMock({ text: readFixtureText("meta-messages.json") });
+    try {
+      let caught: unknown;
+      try {
+        await handlePassthroughMessages(metaRoute(), inbound, "tok", {
+          ...textReq,
+          output_config: { effort: "max" },
+        });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(BadRequestError);
+      const err = caught as BadRequestError;
+      expect(err.status).toBe(400);
+      expect(err.type).toBe("invalid_request_error");
+      expect(err.message).toContain("meta");
+      expect(err.message).toContain("reasoning effort is not supported");
+      expect(mock.requests).toHaveLength(0);
+    } finally {
+      mock.restore();
+    }
+  });
+
+  test("bogus effort is rejected locally with 400 (invalid ladder, never forwarded)", async () => {
     const mock = installFetchMock({
       status: 400,
       text: readFixtureText("meta-error-effort-400.json"),
@@ -460,14 +491,12 @@ describe("Path P output_config capability (Meta Model API fixtures)", () => {
       } catch (err) {
         caught = err;
       }
-      expect(caught).toBeInstanceOf(UpstreamError);
-      const err = caught as UpstreamError;
+      expect(caught).toBeInstanceOf(BadRequestError);
+      const err = caught as BadRequestError;
       expect(err.status).toBe(400);
-      expect(err.message).toBe("Upstream 400");
-      expect(err.upstreamBody ?? "").toContain("unsupported `output_config.effort` value `bogus`");
-      // The field was NOT stripped — the 400 is Meta's own verdict.
-      const sent = JSON.parse(mock.requests[0]?.body ?? "{}") as Record<string, unknown>;
-      expect(sent.output_config).toEqual({ effort: "bogus" });
+      expect(err.type).toBe("invalid_request_error");
+      expect(err.message).toContain("output_config.effort");
+      expect(mock.requests).toHaveLength(0);
     } finally {
       mock.restore();
     }
