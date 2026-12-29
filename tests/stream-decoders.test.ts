@@ -607,6 +607,7 @@ describe("non-streaming message body is not replayed on a 5xx (A2)", () => {
     countTokensPath: undefined,
     invocationId: "us.anthropic.claude-x-v1:0",
     isAnthropic: true,
+    credentialScope: "bedrock",
   };
   const inbound = { get: (n: string) => (n === "anthropic-version" ? "2023-06-01" : null) };
 

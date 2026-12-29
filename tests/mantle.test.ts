@@ -777,6 +777,7 @@ describe("handleMantleMessages zai wire", () => {
     invocationId: "glm-5.3-flash",
     isAnthropic: false,
     zaiWire: ZAI_WIRE,
+    credentialScope: "zai",
   };
 
   test("non-streaming: z.ai error finish_reasons throw typed UpstreamErrors, reason preserved", async () => {

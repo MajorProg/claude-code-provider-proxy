@@ -14,6 +14,7 @@ import {
   serializeConfig,
   validateConfig,
 } from "../src/config.ts";
+import type { ReasoningEffort } from "../src/effort.ts";
 import { ConfigError } from "../src/errors.ts";
 import { estimateInputTokensFromBytes } from "../src/failover.ts";
 
@@ -2461,5 +2462,309 @@ describe("serializeConfig — server.tls / admin round-trip (R23/R25)", () => {
       { label: "owner", secret: { kind: "literal", value: "admin-secret" } },
     ]);
     expect(preserveSecretRefsFrom(withAdmin, withoutAdmin, {}).admin).toBeUndefined();
+  });
+});
+
+/* ------------------------------------------------------------------ *
+ * Provider `reasoning` capability block (design §1.4, R4–R7)
+ * ------------------------------------------------------------------ */
+
+const REASONING_ANTHROPIC_PROVIDER = {
+  type: "anthropic",
+  credential: "k",
+  auth: "x-api-key",
+  baseUrl: "https://api.example.com",
+  modelsUrl: "https://api.example.com/v1/models",
+};
+
+const REASONING_OPENAI_PROVIDER = {
+  type: "openai",
+  credential: "k",
+  auth: "bearer",
+  baseUrl: "https://api.example.com/v1",
+  modelsUrl: "https://api.example.com/v1/models",
+};
+
+const ANTHROPIC_WIRE_MAP: Record<ReasoningEffort, ReasoningEffort> = {
+  minimal: "low",
+  low: "low",
+  medium: "high",
+  high: "high",
+  xhigh: "max",
+  max: "max",
+};
+
+const OUTPUT_CONFIG_DEFAULT_MAP: Record<ReasoningEffort, ReasoningEffort> = {
+  minimal: "low",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+};
+
+const IDENTITY_EFFORT_MAP: Record<ReasoningEffort, ReasoningEffort> = {
+  minimal: "minimal",
+  low: "low",
+  medium: "medium",
+  high: "high",
+  xhigh: "xhigh",
+  max: "max",
+};
+
+const ZAI_WIRE_STUB = { forcedThinkingModels: [], reasoningEffortModels: [] };
+
+describe("validateConfig — provider reasoning block", () => {
+  test("explicit anthropic_reasoning_effort resolves the complete DeepSeek map", () => {
+    const cfg = validateConfig(
+      rawWithProvider({
+        ...REASONING_ANTHROPIC_PROVIDER,
+        reasoning: { wire: "anthropic_reasoning_effort" },
+      }),
+    );
+    expect(cfg.providers.external.p?.reasoning).toEqual({
+      wire: "anthropic_reasoning_effort",
+      effortMap: ANTHROPIC_WIRE_MAP,
+      thinkingDisabled: "passthrough",
+    });
+  });
+
+  test('explicit openai_reasoning_effort resolves the complete map on type "openai"', () => {
+    const cfg = validateConfig(
+      rawWithProvider({
+        ...REASONING_OPENAI_PROVIDER,
+        reasoning: { wire: "openai_reasoning_effort" },
+      }),
+    );
+    expect(cfg.providers.external.p?.reasoning).toEqual({
+      wire: "openai_reasoning_effort",
+      effortMap: ANTHROPIC_WIRE_MAP,
+      thinkingDisabled: "passthrough",
+    });
+  });
+
+  test("explicit output_config merges a partial effortMap over the default map and keeps defaults", () => {
+    const cfg = validateConfig(
+      rawWithProvider({
+        ...REASONING_ANTHROPIC_PROVIDER,
+        reasoning: {
+          wire: "output_config",
+          effortMap: { minimal: "low", high: "xhigh" },
+          defaultEffort: "medium",
+          thinkingDisabled: "to-low",
+        },
+      }),
+    );
+    expect(cfg.providers.external.p?.reasoning).toEqual({
+      wire: "output_config",
+      effortMap: { ...OUTPUT_CONFIG_DEFAULT_MAP, high: "xhigh" },
+      defaultEffort: "medium",
+      thinkingDisabled: "to-low",
+    });
+  });
+
+  test("explicit wire none is allowed on either type (thinkingDisabled reject allowed, default passthrough)", () => {
+    const a = validateConfig(
+      rawWithProvider({ ...REASONING_ANTHROPIC_PROVIDER, reasoning: { wire: "none" } }),
+    );
+    expect(a.providers.external.p?.reasoning).toEqual({
+      wire: "none",
+      effortMap: IDENTITY_EFFORT_MAP,
+      thinkingDisabled: "passthrough",
+    });
+    const o = validateConfig(
+      rawWithProvider({
+        ...REASONING_OPENAI_PROVIDER,
+        reasoning: { wire: "none", thinkingDisabled: "reject" },
+      }),
+    );
+    expect(o.providers.external.p?.reasoning).toEqual({
+      wire: "none",
+      effortMap: IDENTITY_EFFORT_MAP,
+      thinkingDisabled: "reject",
+    });
+  });
+
+  test("absent block with no legacy flags resolves to the wire none capability", () => {
+    const a = validateConfig(rawWithProvider({ ...REASONING_ANTHROPIC_PROVIDER }));
+    const o = validateConfig(rawWithProvider({ ...REASONING_OPENAI_PROVIDER }));
+    expect(a.providers.external.p?.reasoning?.wire).toBe("none");
+    expect(o.providers.external.p?.reasoning?.wire).toBe("none");
+  });
+
+  test("legacy passthroughOutputConfig flags map to the output_config capability", () => {
+    const cfg = validateConfig(
+      rawWithProvider({
+        ...REASONING_ANTHROPIC_PROVIDER,
+        passthroughOutputConfig: true,
+        mapThinkingDisabledToLow: true,
+        defaultOutputConfigEffort: "high",
+      }),
+    );
+    expect(cfg.providers.external.p?.reasoning).toEqual({
+      wire: "output_config",
+      effortMap: OUTPUT_CONFIG_DEFAULT_MAP,
+      defaultEffort: "high",
+      thinkingDisabled: "to-low",
+    });
+  });
+
+  test("legacy zaiWire on type openai maps to openai_reasoning_effort", () => {
+    const cfg = validateConfig(
+      rawWithProvider({ ...REASONING_OPENAI_PROVIDER, zaiWire: ZAI_WIRE_STUB }),
+    );
+    expect(cfg.providers.external.p?.reasoning).toEqual({
+      wire: "openai_reasoning_effort",
+      effortMap: ANTHROPIC_WIRE_MAP,
+      thinkingDisabled: "passthrough",
+    });
+  });
+
+  test("an explicit reasoning block overrides legacy flags and zaiWire", () => {
+    const a = validateConfig(
+      rawWithProvider({
+        ...REASONING_ANTHROPIC_PROVIDER,
+        passthroughOutputConfig: true,
+        mapThinkingDisabledToLow: true,
+        defaultOutputConfigEffort: "high",
+        reasoning: { wire: "anthropic_reasoning_effort" },
+      }),
+    );
+    expect(a.providers.external.p?.reasoning).toEqual({
+      wire: "anthropic_reasoning_effort",
+      effortMap: ANTHROPIC_WIRE_MAP,
+      thinkingDisabled: "passthrough",
+    });
+    const o = validateConfig(
+      rawWithProvider({
+        ...REASONING_OPENAI_PROVIDER,
+        zaiWire: ZAI_WIRE_STUB,
+        reasoning: { wire: "none" },
+      }),
+    );
+    expect(o.providers.external.p?.reasoning?.wire).toBe("none");
+  });
+
+  test("legacy flags placed on the other provider type are ignored in the resolved capability", () => {
+    const a = validateConfig(
+      rawWithProvider({ ...REASONING_ANTHROPIC_PROVIDER, zaiWire: ZAI_WIRE_STUB }),
+    );
+    expect(a.providers.external.p?.reasoning?.wire).toBe("none");
+    const o = validateConfig(
+      rawWithProvider({
+        ...REASONING_OPENAI_PROVIDER,
+        passthroughOutputConfig: true,
+        mapThinkingDisabledToLow: true,
+        defaultOutputConfigEffort: "high",
+      }),
+    );
+    expect(o.providers.external.p?.reasoning?.wire).toBe("none");
+  });
+
+  test("structural errors fail fast with config.providers.<key>.reasoning paths", () => {
+    const cases: Array<[unknown, RegExp]> = [
+      ["bad", /config\.providers\.p\.reasoning must be an object/],
+      [{}, /config\.providers\.p\.reasoning\.wire must be one of/],
+      [{ wire: "bogus" }, /config\.providers\.p\.reasoning\.wire must be one of/],
+      [{ wire: 42 }, /config\.providers\.p\.reasoning\.wire must be one of/],
+      [
+        { wire: "output_config", effortMap: "bad" },
+        /config\.providers\.p\.reasoning\.effortMap must be an object/,
+      ],
+      [
+        { wire: "output_config", effortMap: { bogus: "low" } },
+        /config\.providers\.p\.reasoning\.effortMap has unknown level "bogus"/,
+      ],
+      [
+        { wire: "output_config", effortMap: { low: "bogus" } },
+        /config\.providers\.p\.reasoning\.effortMap\.low must be one of/,
+      ],
+      [
+        { wire: "output_config", effortMap: { low: 7 } },
+        /config\.providers\.p\.reasoning\.effortMap\.low must be one of/,
+      ],
+      [
+        { wire: "none", effortMap: { low: "low" } },
+        /config\.providers\.p\.reasoning\.effortMap is not allowed when wire is "none"/,
+      ],
+      [
+        { wire: "output_config", defaultEffort: "bogus" },
+        /config\.providers\.p\.reasoning\.defaultEffort must be one of/,
+      ],
+      [
+        { wire: "none", defaultEffort: "low" },
+        /config\.providers\.p\.reasoning\.defaultEffort is not allowed when wire is "none"/,
+      ],
+      [
+        { wire: "output_config", thinkingDisabled: "bogus" },
+        /config\.providers\.p\.reasoning\.thinkingDisabled must be one of/,
+      ],
+      [
+        { wire: "none", thinkingDisabled: "to-low" },
+        /config\.providers\.p\.reasoning\.thinkingDisabled "to-low" requires an effort wire/,
+      ],
+    ];
+    for (const [reasoning, pattern] of cases) {
+      expect(() =>
+        validateConfig(rawWithProvider({ ...REASONING_ANTHROPIC_PROVIDER, reasoning })),
+      ).toThrow(pattern);
+    }
+  });
+
+  test("rejects wires incompatible with the provider type structurally", () => {
+    const incompatible: Array<["anthropic" | "openai", string]> = [
+      ["anthropic", "openai_reasoning_effort"],
+      ["openai", "anthropic_reasoning_effort"],
+      ["openai", "output_config"],
+    ];
+    for (const [type, wire] of incompatible) {
+      const base = type === "anthropic" ? REASONING_ANTHROPIC_PROVIDER : REASONING_OPENAI_PROVIDER;
+      expect(() => validateConfig(rawWithProvider({ ...base, reasoning: { wire } }))).toThrow(
+        /config\.providers\.p\.reasoning\.wire .* requires provider type/,
+      );
+    }
+  });
+
+  test("serializeConfig writes the raw reasoning block back preserving user fields", () => {
+    const reasoning = {
+      wire: "anthropic_reasoning_effort",
+      effortMap: { high: "max" },
+      defaultEffort: "medium",
+      thinkingDisabled: "to-low",
+    };
+    const cfg = validateConfig(rawWithProvider({ ...REASONING_ANTHROPIC_PROVIDER, reasoning }));
+    const out = serializeConfig(cfg, {});
+    const p = (out.providers as Record<string, Record<string, unknown>>).p;
+    expect(p?.reasoning).toEqual(reasoning);
+    // Round-trip: the serialized raw block re-validates to the same capability.
+    const again = validateConfig(out);
+    expect(again.providers.external.p?.reasoning).toEqual(cfg.providers.external.p?.reasoning);
+  });
+
+  test("serializeConfig omits reasoning when it came from legacy flags or an absent block", () => {
+    const legacy = validateConfig(
+      rawWithProvider({
+        ...REASONING_ANTHROPIC_PROVIDER,
+        passthroughOutputConfig: true,
+        mapThinkingDisabledToLow: true,
+      }),
+    );
+    const legacyOut = serializeConfig(legacy, {});
+    const legacyP = (legacyOut.providers as Record<string, Record<string, unknown>>).p;
+    expect("reasoning" in (legacyP ?? {})).toBe(false);
+    expect(legacyP?.passthroughOutputConfig).toBe(true);
+
+    const plain = validateConfig(rawWithProvider({ ...REASONING_OPENAI_PROVIDER }));
+    const plainOut = serializeConfig(plain, {});
+    const plainP = (plainOut.providers as Record<string, Record<string, unknown>>).p;
+    expect("reasoning" in (plainP ?? {})).toBe(false);
+
+    const zai = validateConfig(
+      rawWithProvider({ ...REASONING_OPENAI_PROVIDER, zaiWire: ZAI_WIRE_STUB }),
+    );
+    const zaiOut = serializeConfig(zai, {});
+    const zaiP = (zaiOut.providers as Record<string, Record<string, unknown>>).p;
+    expect("reasoning" in (zaiP ?? {})).toBe(false);
+    expect(zaiP?.zaiWire).toEqual(ZAI_WIRE_STUB);
   });
 });

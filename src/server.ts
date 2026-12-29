@@ -31,6 +31,7 @@ import { BEDROCK_DEV_SENTINELS } from "./auth/token-provider.ts";
 import {
   type CredentialPoolEntry,
   externalProviderOrigin,
+  type InboundKeyEntry,
   type LoggingConfig,
   loadConfigResilient,
   type ProxyConfig,
@@ -748,6 +749,7 @@ async function runInference(
   sessionId?: string,
   inboundBytes?: number,
   compactionFrontierStore?: CompactionFrontierStore,
+  callerKey?: InboundKeyEntry,
 ): Promise<{
   response: Response;
   canonicalId: ReturnType<typeof parseCanonicalId>;
@@ -860,6 +862,7 @@ async function runInference(
     ...(cooldownStore ? { cooldownStore } : {}),
     ...(sessionAffinityStore ? { sessionAffinityStore } : {}),
     ...(sessionId ? { sessionId } : {}),
+    ...(callerKey !== undefined ? { callerKey } : {}),
     estimatedInputTokens: estimateInputTokensFromBytes(guardBytes),
     exec: async ({ target, entry }) => {
       logger.debug("routing decision", {
@@ -954,6 +957,7 @@ async function dispatchMessages(
       sessionId,
       bytes,
       compactionFrontierStore,
+      caller,
     );
 
   // Best-effort capture (no-op when logging disabled). Never blocks/alters
@@ -1066,6 +1070,8 @@ async function dispatchChat(
       undefined,
       bodyBytes,
       compactionFrontierStore,
+      // Admin chat runs on the server credential with no inbound-key default effort.
+      undefined,
     );
 
   return maybeCaptureTurn(

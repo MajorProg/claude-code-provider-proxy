@@ -412,3 +412,207 @@ describe("routeCandidates() / virtualTierStatuses() blockedModels", () => {
     expect(t.provider).toBe("deepseek");
   });
 });
+
+/* ------------------------------------------------------------------ *
+ * Reasoning capability + credentialScope (hermetic, design §1.4/§1.7)
+ * ------------------------------------------------------------------ */
+
+function capabilityConfig(): ProxyConfig {
+  return validateConfig({
+    server: { host: "127.0.0.1", port: 8787 },
+    inboundAuth: { keys: ["test"] },
+    primaryRegion: "us",
+    profilePreference: "global",
+    refreshIntervalMinutes: 60,
+    claudeFallbackToMantle: false,
+    regions: [
+      { key: "us", awsRegion: "us-east-1" },
+      { key: "eu", awsRegion: "eu-west-1" },
+    ],
+    providers: {
+      bedrock: {
+        credential: "long-term-secret",
+        hosts: {
+          converse: "bedrock-runtime.{region}.amazonaws.com",
+          mantle: "bedrock-mantle.{region}.api.aws",
+          control: "bedrock.{region}.amazonaws.com",
+        },
+      },
+      deepseek: {
+        type: "anthropic",
+        credential: "k",
+        auth: "x-api-key",
+        baseUrl: "https://api.deepseek.com/anthropic",
+        modelsUrl: "https://api.deepseek.com/v1/models",
+        reasoning: { wire: "anthropic_reasoning_effort", defaultEffort: "high" },
+      },
+      legacy: {
+        type: "anthropic",
+        credential: "k",
+        auth: "x-api-key",
+        baseUrl: "https://api.example.com",
+        modelsUrl: "https://api.example.com/v1/models",
+        passthroughOutputConfig: true,
+        mapThinkingDisabledToLow: true,
+      },
+      plain: {
+        type: "anthropic",
+        credential: "k",
+        auth: "x-api-key",
+        baseUrl: "https://api.example.com",
+        modelsUrl: "https://api.example.com/v1/models",
+      },
+      zai: {
+        type: "openai",
+        credential: "k",
+        auth: "bearer",
+        baseUrl: "https://api.z.ai/api/paas/v4",
+        modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        zaiWire: { forcedThinkingModels: [], reasoningEffortModels: [] },
+      },
+      "zai-explicit": {
+        type: "openai",
+        credential: "k",
+        auth: "bearer",
+        baseUrl: "https://api.z.ai/api/paas/v4",
+        modelsUrl: "https://api.z.ai/api/paas/v4/models",
+        zaiWire: { forcedThinkingModels: [], reasoningEffortModels: [] },
+        reasoning: { wire: "none" },
+      },
+    },
+  });
+}
+
+const CONVERSE_MODEL: DiscoveredModel = {
+  provider: "bedrock",
+  awsRegion: "us-east-1",
+  regionKey: "us",
+  backend: "converse",
+  nativeModelId: "amazon.nova-lite-v1:0",
+  isAnthropic: false,
+  supportsOnDemand: true,
+  profiles: [],
+  streaming: true,
+};
+
+describe("route() reasoning capability + credentialScope (hermetic)", () => {
+  test("external anthropic target carries the resolved capability and provider scope", () => {
+    const config = capabilityConfig();
+    const t = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("deepseek.anthropic.global.some-model"),
+    );
+    expect(t.translationPath).toBe("passthrough");
+    expect(t.credentialScope).toBe("deepseek");
+    expect(t.reasoning).toBe(config.providers.external.deepseek?.reasoning);
+    expect(t.reasoning?.wire).toBe("anthropic_reasoning_effort");
+    expect(t.reasoning?.defaultEffort).toBe("high");
+    expect(t.reasoning?.effortMap).toEqual({
+      minimal: "low",
+      low: "low",
+      medium: "high",
+      high: "high",
+      xhigh: "max",
+      max: "max",
+    });
+  });
+
+  test("legacy output_config flags surface on the target capability; no block is wire none", () => {
+    const config = capabilityConfig();
+    const legacy = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("legacy.anthropic.global.some-model"),
+    );
+    expect(legacy.credentialScope).toBe("legacy");
+    expect(legacy.reasoning?.wire).toBe("output_config");
+    expect(legacy.reasoning?.thinkingDisabled).toBe("to-low");
+    const plain = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("plain.anthropic.global.some-model"),
+    );
+    expect(plain.credentialScope).toBe("plain");
+    expect(plain.reasoning?.wire).toBe("none");
+  });
+
+  test("external openai (mantle) target carries zaiWire-derived or explicit reasoning capability", () => {
+    const config = capabilityConfig();
+    const zai = route(config, new Catalog([]), parseCanonicalId("zai.openai.global.some-model"));
+    expect(zai.translationPath).toBe("mantle");
+    expect(zai.credentialScope).toBe("zai");
+    expect(zai.reasoning).toBe(config.providers.external.zai?.reasoning);
+    expect(zai.reasoning?.wire).toBe("openai_reasoning_effort");
+    expect(zai.zaiWire).toBeDefined();
+
+    const explicit = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("zai-explicit.openai.global.some-model"),
+    );
+    expect(explicit.credentialScope).toBe("zai-explicit");
+    expect(explicit.reasoning?.wire).toBe("none");
+  });
+
+  test("Bedrock targets carry no reasoning capability and scope bedrock", () => {
+    const config = capabilityConfig();
+    const catalog = new Catalog([CONVERSE_MODEL]);
+    const converse = route(
+      config,
+      catalog,
+      parseCanonicalId("bedrock.converse.us.amazon.nova-lite-v1:0"),
+    );
+    expect(converse.credentialScope).toBe("bedrock");
+    expect(converse.reasoning).toBeUndefined();
+
+    const mantlePass = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("bedrock.mantle.us.anthropic.claude-x-v1:0"),
+    );
+    expect(mantlePass.translationPath).toBe("passthrough");
+    expect(mantlePass.credentialScope).toBe("bedrock");
+    expect(mantlePass.reasoning).toBeUndefined();
+
+    const mantleOpenAI = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("bedrock.mantle.us.amazon.nova-lite-v1:0"),
+    );
+    expect(mantleOpenAI.translationPath).toBe("mantle");
+    expect(mantleOpenAI.credentialScope).toBe("bedrock");
+    expect(mantleOpenAI.reasoning).toBeUndefined();
+  });
+
+  test("virtual tier routing preserves the resolved candidate's capability and scope", () => {
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["test"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        deepseek: {
+          type: "anthropic",
+          credential: "k",
+          auth: "x-api-key",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          modelsUrl: "https://api.deepseek.com/v1/models",
+          reasoning: { wire: "anthropic_reasoning_effort" },
+        },
+      },
+      virtualModels: { "sonnet-like": ["deepseek.anthropic.global.some-model"] },
+    });
+    const t = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("virtual.anthropic.global.sonnet-like"),
+    );
+    expect(t.provider).toBe("deepseek");
+    expect(t.credentialScope).toBe("deepseek");
+    expect(t.reasoning?.wire).toBe("anthropic_reasoning_effort");
+  });
+});

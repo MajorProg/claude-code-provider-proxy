@@ -327,6 +327,7 @@ describe("normalized MCP history reaches the upstream as standard blocks", () =>
       invocationId: "muse-ember-1.1",
       isAnthropic: true,
       externalAnthropic: true,
+      credentialScope: "meta",
     };
   }
 

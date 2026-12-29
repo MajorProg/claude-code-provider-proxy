@@ -18,6 +18,7 @@ import {
   type RegionKey,
   type ZaiWireConfig,
 } from "./config.ts";
+import type { ProviderReasoningConfig } from "./effort.ts";
 import { ModelNotFoundError, ProviderDisabledError, UnsupportedProviderError } from "./errors.ts";
 import { errorMessage } from "./logging/logger.ts";
 import { isBlockedCanonicalId } from "./model/blocklist.ts";
@@ -94,6 +95,19 @@ export interface RouteTarget {
    * mantle translator's z.ai-specific request fields.
    */
   readonly zaiWire?: ZaiWireConfig;
+  /**
+   * Resolved reasoning-effort capability (design §1.4, R4–R7): set for
+   * external (non-Bedrock) targets; absent for Bedrock targets (which keep
+   * their native field behavior — only `ccpp_reasoning_effort` is rejected).
+   */
+  readonly reasoning?: ProviderReasoningConfig;
+  /**
+   * Credential/account ownership scope for shared pool health (cooldown/quota
+   * marks, `accountScoped` benching, serving-account alert): `cloneOf ??
+   * provider` for external targets (clone resolution lands in Task 3.4; today
+   * every external provider is its own scope) and `"bedrock"` for Bedrock.
+   */
+  readonly credentialScope: string;
   /**
    * Usable (non-empty, non-placeholder) credential pool for external targets,
    * in failover order (docs/VIRTUAL_MODELS.md). Absent for Bedrock targets (their
@@ -289,6 +303,9 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       invocationId: id.nativeModelId,
       isAnthropic: true,
       externalAnthropic: true,
+      ...(provider.reasoning !== undefined ? { reasoning: provider.reasoning } : {}),
+      // cloneOf ?? provider lands with clone providers (Task 3.4).
+      credentialScope: id.provider,
       ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
       ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
       ...(provider.sanitizeUnsupportedServerTools ? { sanitizeUnsupportedServerTools: true } : {}),
@@ -310,6 +327,9 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
     invocationId: id.nativeModelId,
     isAnthropic: false,
     credentials: usable,
+    ...(provider.reasoning !== undefined ? { reasoning: provider.reasoning } : {}),
+    // cloneOf ?? provider lands with clone providers (Task 3.4).
+    credentialScope: id.provider,
     ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
     ...(provider.strictTools ? { strictTools: true } : {}),
     ...(provider.zaiWire ? { zaiWire: provider.zaiWire } : {}),
@@ -371,6 +391,7 @@ function routeConverse(config: ProxyConfig, catalog: Catalog, id: CanonicalId): 
     streamPath: `${origin}/model/${encoded}/converse-stream`,
     invocationId,
     isAnthropic: isAnthropic(id.nativeModelId),
+    credentialScope: "bedrock",
   });
 }
 
@@ -393,6 +414,7 @@ function routeMantle(config: ProxyConfig, id: CanonicalId): RouteTarget {
       countTokensPath: `${origin}/anthropic/v1/messages/count_tokens`,
       invocationId: id.nativeModelId,
       isAnthropic: true,
+      credentialScope: "bedrock",
     });
   }
   // Path M — Anthropic <-> OpenAI on Mantle. Bare native id.
@@ -405,6 +427,7 @@ function routeMantle(config: ProxyConfig, id: CanonicalId): RouteTarget {
     path: `${origin}/v1/chat/completions`,
     invocationId: id.nativeModelId,
     isAnthropic: false,
+    credentialScope: "bedrock",
   });
 }
 

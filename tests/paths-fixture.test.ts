@@ -36,6 +36,7 @@ function converseRoute(): RouteTarget {
     countTokensPath: undefined,
     invocationId: "amazon.nova-lite-v1:0",
     isAnthropic: false,
+    credentialScope: "bedrock",
   };
 }
 
@@ -51,6 +52,7 @@ function mantleRoute(): RouteTarget {
     countTokensPath: undefined,
     invocationId: "some.mantle-model",
     isAnthropic: false,
+    credentialScope: "bedrock",
   };
 }
 
@@ -67,6 +69,7 @@ function passthroughRoute(): RouteTarget {
     countTokensPath: `${base}/count_tokens`,
     invocationId: "anthropic.claude-sonnet",
     isAnthropic: true,
+    credentialScope: "bedrock",
   };
 }
 
@@ -87,6 +90,7 @@ function metaRoute(
     invocationId: "muse-ember-1.1",
     isAnthropic: true,
     externalAnthropic: true,
+    credentialScope: "meta",
     ...(opts.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
     ...(opts.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
   };

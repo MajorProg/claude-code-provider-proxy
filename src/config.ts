@@ -24,7 +24,16 @@ import {
   isEphemeralInboundKey,
   isPlaceholderInboundKey,
 } from "./auth/inbound.ts";
-import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
+import {
+  isReasoningEffort,
+  type ProviderReasoningConfig,
+  REASONING_EFFORT_LADDER,
+  REASONING_WIRES,
+  type ReasoningEffort,
+  type ReasoningWire,
+  resolveProviderReasoning,
+  type ThinkingDisabledPolicy,
+} from "./effort.ts";
 import { ConfigError } from "./errors.ts";
 import { logger } from "./logging/logger.ts";
 import { compileModelBlocklist, isBlockedCanonicalId } from "./model/blocklist.ts";
@@ -653,6 +662,16 @@ export interface ExternalProviderConfig {
    * specifics live in config, never in source.
    */
   readonly zaiWire?: ZaiWireConfig;
+  /**
+   * Resolved reasoning-effort capability (design §1.4, R4–R7): `wire` names the
+   * provider-side effort field (or `"none"`), `effortMap` is the complete
+   * canonical→wire map (defaults filled), `defaultEffort` is the provider
+   * default, and `thinkingDisabled` is the disabled-thinking policy. Always
+   * present on a validated external provider (derived from an explicit
+   * `reasoning` block, legacy flags / `zaiWire`, or `"none"` when none of
+   * those is set); the raw user block is what serialization round-trips.
+   */
+  readonly reasoning?: ProviderReasoningConfig;
   /**
    * Context-window guard rules (routing-time): a candidate whose model id
    * matches a rule's RegExp pattern is skipped when the request's estimated
@@ -1834,6 +1853,164 @@ function validateExternalProviderRegion(
   };
 }
 
+/** Raw explicit `reasoning` block preserved for serialization round-trips. */
+interface RawProviderReasoningConfig {
+  readonly wire: ReasoningWire;
+  readonly effortMap?: Readonly<Partial<Record<ReasoningEffort, ReasoningEffort>>>;
+  readonly defaultEffort?: ReasoningEffort;
+  readonly thinkingDisabled?: ThinkingDisabledPolicy;
+}
+
+const VALID_THINKING_DISABLED_POLICIES: readonly ThinkingDisabledPolicy[] = [
+  "passthrough",
+  "to-low",
+  "reject",
+];
+
+/**
+ * Raw explicit `reasoning` blocks keyed by their resolved capability object
+ * (same WeakMap-provenance pattern as `secretRefOrigins`): validation resolves
+ * the capability with defaults filled, while serialization must write back the
+ * ORIGINAL fields the operator declared (a partial effortMap stays partial, and
+ * a capability derived from legacy flags/zaiWire emits no `reasoning` block).
+ */
+const explicitReasoningInputs = new WeakMap<ProviderReasoningConfig, RawProviderReasoningConfig>();
+
+/**
+ * Capability objects produced by this module's resolution (the identity check
+ * lets an already-validated provider object be re-validated, e.g. a config
+ * built from `config.providers.external.<id>`; a resolved `wire: "none"`
+ * capability carries the identity placeholder map, which an operator-supplied
+ * raw block must never be allowed to specify).
+ */
+const resolvedReasoningCapabilities = new WeakSet<ProviderReasoningConfig>();
+
+/**
+ * Validate an explicit raw `reasoning: {wire, effortMap?, defaultEffort?,
+ * thinkingDisabled?}` block (structural errors fail fast with `${where}.reasoning…`
+ * paths; the wire must match the provider type) and resolve it via
+ * `resolveProviderReasoning`. The original user fields are recorded for
+ * serialization.
+ */
+function validateExplicitReasoning(
+  raw: unknown,
+  ptype: "anthropic" | "openai",
+  where: string,
+): ProviderReasoningConfig {
+  if (
+    typeof raw === "object" &&
+    raw !== null &&
+    resolvedReasoningCapabilities.has(raw as ProviderReasoningConfig)
+  ) {
+    return raw as ProviderReasoningConfig;
+  }
+  const path = `${where}.reasoning`;
+  assert(isRecord(raw), `${path} must be an object`);
+  const wireRaw = raw.wire;
+  assert(
+    typeof wireRaw === "string" && REASONING_WIRES.includes(wireRaw as ReasoningWire),
+    `${path}.wire must be one of ${REASONING_WIRES.join(", ")}`,
+  );
+  const wire = wireRaw as ReasoningWire;
+  if (wire === "openai_reasoning_effort") {
+    assert(
+      ptype === "openai",
+      `${path}.wire "${wire}" requires provider type "openai" (got "${ptype}")`,
+    );
+  } else if (wire === "anthropic_reasoning_effort" || wire === "output_config") {
+    assert(
+      ptype === "anthropic",
+      `${path}.wire "${wire}" requires provider type "anthropic" (got "${ptype}")`,
+    );
+  }
+
+  let effortMap: Partial<Record<ReasoningEffort, ReasoningEffort>> | undefined;
+  if (raw.effortMap !== undefined) {
+    assert(wire !== "none", `${path}.effortMap is not allowed when wire is "none"`);
+    assert(isRecord(raw.effortMap), `${path}.effortMap must be an object`);
+    const entries: Partial<Record<ReasoningEffort, ReasoningEffort>> = {};
+    for (const [key, value] of Object.entries(raw.effortMap)) {
+      assert(isReasoningEffort(key), `${path}.effortMap has unknown level "${key}"`);
+      assert(
+        isReasoningEffort(value),
+        `${path}.effortMap.${key} must be one of ${REASONING_EFFORT_LADDER.join(", ")}`,
+      );
+      entries[key] = value;
+    }
+    effortMap = entries;
+  }
+
+  let defaultEffort: ReasoningEffort | undefined;
+  if (raw.defaultEffort !== undefined) {
+    assert(wire !== "none", `${path}.defaultEffort is not allowed when wire is "none"`);
+    assert(
+      isReasoningEffort(raw.defaultEffort),
+      `${path}.defaultEffort must be one of ${REASONING_EFFORT_LADDER.join(", ")}`,
+    );
+    defaultEffort = raw.defaultEffort;
+  }
+
+  let thinkingDisabled: ThinkingDisabledPolicy | undefined;
+  if (raw.thinkingDisabled !== undefined) {
+    assert(
+      typeof raw.thinkingDisabled === "string" &&
+        VALID_THINKING_DISABLED_POLICIES.includes(raw.thinkingDisabled as ThinkingDisabledPolicy),
+      `${path}.thinkingDisabled must be one of ${VALID_THINKING_DISABLED_POLICIES.join(", ")}`,
+    );
+    thinkingDisabled = raw.thinkingDisabled as ThinkingDisabledPolicy;
+    assert(
+      !(thinkingDisabled === "to-low" && wire === "none"),
+      `${path}.thinkingDisabled "to-low" requires an effort wire (wire is "none")`,
+    );
+  }
+
+  const rawBlock: RawProviderReasoningConfig = {
+    wire,
+    ...(effortMap !== undefined ? { effortMap } : {}),
+    ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+    ...(thinkingDisabled !== undefined ? { thinkingDisabled } : {}),
+  };
+  const resolved = resolveProviderReasoning({
+    type: ptype,
+    reasoning: rawBlock,
+  }) as ProviderReasoningConfig;
+  resolvedReasoningCapabilities.add(resolved);
+  explicitReasoningInputs.set(resolved, rawBlock);
+  return resolved;
+}
+
+/**
+ * Resolve an external provider's reasoning capability (design §1.4): an
+ * explicit `reasoning` block wins (validated structurally); otherwise legacy
+ * flags / `zaiWire` map to the equivalent capability, ignoring fields misplaced
+ * on the other provider type (mirrors misplacedProviderFieldWarnings); with
+ * none of those the capability is `wire: "none"` (explicit effort → 400).
+ */
+function resolveExternalProviderReasoning(
+  raw: Record<string, unknown>,
+  ptype: "anthropic" | "openai",
+  defaultOutputConfigEffort: unknown,
+  where: string,
+): ProviderReasoningConfig {
+  if (raw.reasoning !== undefined) {
+    return validateExplicitReasoning(raw.reasoning, ptype, where);
+  }
+  const legacy: Record<string, unknown> = {
+    type: ptype,
+    ...(ptype === "openai" && raw.zaiWire !== undefined ? { zaiWire: raw.zaiWire } : {}),
+    ...(ptype === "anthropic" && raw.passthroughOutputConfig === true
+      ? {
+          passthroughOutputConfig: true,
+          ...(raw.mapThinkingDisabledToLow === true ? { mapThinkingDisabledToLow: true } : {}),
+          ...(defaultOutputConfigEffort !== undefined ? { defaultOutputConfigEffort } : {}),
+        }
+      : {}),
+  };
+  const resolved = resolveProviderReasoning(legacy) as ProviderReasoningConfig;
+  resolvedReasoningCapabilities.add(resolved);
+  return resolved;
+}
+
 /**
  * Validate an external provider. Structural errors (bad type/auth enums,
  * non-string credential, non-secure URL schemes, unknown hostTemplate
@@ -2009,9 +2186,16 @@ function validateExternalProvider(
     raw.contextWindows === undefined
       ? undefined
       : validateContextWindows(raw.contextWindows, `${where}.contextWindows`, ctx);
+  const providerType = ptype as "anthropic" | "openai";
+  const reasoning = resolveExternalProviderReasoning(
+    raw,
+    providerType,
+    defaultOutputConfigEffort,
+    where,
+  );
 
   return {
-    type: ptype as "anthropic" | "openai",
+    type: providerType,
     credential: credentials.length > 0 ? (credentials[0] as CredentialPoolEntry).credential : "",
     credentials,
     auth: auth as ProviderAuthStyle,
@@ -2032,6 +2216,7 @@ function validateExternalProvider(
       : {}),
     ...(raw.accountScoped === true ? { accountScoped: true } : {}),
     ...(zaiWire !== undefined ? { zaiWire } : {}),
+    reasoning,
     ...(contextWindows !== undefined && contextWindows.length > 0 ? { contextWindows } : {}),
     modelsUrl,
     ...(regions !== undefined ? { regions } : {}),
@@ -3341,6 +3526,10 @@ export function serializeConfig(
     };
   }
   for (const [key, p] of Object.entries(config.providers.external)) {
+    // An explicit `reasoning` block round-trips with the ORIGINAL user fields
+    // (partial effortMap stays partial); legacy-derived capabilities emit none.
+    const reasoningRaw =
+      p.reasoning !== undefined ? explicitReasoningInputs.get(p.reasoning) : undefined;
     // Regions round-trip in full (secrets restored to ${VAR} refs like the
     // provider level); computed `inactiveReason` is never written.
     const regions = p.regions
@@ -3388,6 +3577,7 @@ export function serializeConfig(
       ...(p.accountScoped ? { accountScoped: true } : {}),
       // zaiWire regex sources round-trip verbatim (model research, not a secret).
       ...(p.zaiWire ? { zaiWire: p.zaiWire } : {}),
+      ...(reasoningRaw !== undefined ? { reasoning: reasoningRaw } : {}),
       // Context-window guard rules round-trip verbatim (operator data, not secrets).
       ...(p.contextWindows ? { contextWindows: p.contextWindows } : {}),
       ...(p.modelsUrl !== "" || p.regions === undefined ? { modelsUrl: embed(p.modelsUrl) } : {}),

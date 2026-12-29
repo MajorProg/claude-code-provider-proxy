@@ -10,7 +10,7 @@
  * never retried once the handler returns.
  */
 import { describe, expect, test } from "bun:test";
-import { type ProxyConfig, validateConfig } from "../src/config.ts";
+import { type InboundKeyEntry, type ProxyConfig, validateConfig } from "../src/config.ts";
 import { UpstreamError } from "../src/errors.ts";
 import {
   COOLDOWN_JITTER_MS,
@@ -1731,5 +1731,70 @@ describe("provider-specific thinking-replay 400 is failover-eligible", () => {
     } finally {
       mock.restore();
     }
+  });
+});
+
+describe("executeWithFailover callerKey threading", () => {
+  function externalConfig(): ProxyConfig {
+    return validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["test-key"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        deepseek: {
+          type: "anthropic",
+          credential: "provider-key",
+          auth: "x-api-key",
+          baseUrl: "https://api.deepseek.com/anthropic",
+          modelsUrl: "https://api.deepseek.com/v1/models",
+        },
+      },
+      logging: { enabled: false },
+      chatPage: { enabled: false },
+    });
+  }
+
+  test("exec context receives the caller key entry when provided", async () => {
+    const callerKey: InboundKeyEntry = {
+      label: "dev",
+      secret: { kind: "literal", value: "test-key" },
+      defaultEffort: "high",
+    };
+    let seen: { callerKey?: InboundKeyEntry } | undefined;
+    const outcome = await executeWithFailover({
+      config: externalConfig(),
+      catalog: new Catalog([]),
+      tokenProvider: null,
+      canonicalId: parseCanonicalId("deepseek.anthropic.global.some-model"),
+      callerKey,
+      exec: async (ctx) => {
+        seen = ctx;
+        return new Response("ok", { status: 200 });
+      },
+    });
+    expect(outcome.response.status).toBe(200);
+    expect(seen?.callerKey).toBe(callerKey);
+    expect(seen?.callerKey?.defaultEffort).toBe("high");
+  });
+
+  test("exec context omits callerKey when none was passed (admin /api/chat)", async () => {
+    let seen: { callerKey?: InboundKeyEntry } | undefined;
+    const outcome = await executeWithFailover({
+      config: externalConfig(),
+      catalog: new Catalog([]),
+      tokenProvider: null,
+      canonicalId: parseCanonicalId("deepseek.anthropic.global.some-model"),
+      exec: async (ctx) => {
+        seen = ctx;
+        return new Response("ok", { status: 200 });
+      },
+    });
+    expect(outcome.response.status).toBe(200);
+    expect(seen).toBeDefined();
+    expect(seen?.callerKey).toBeUndefined();
   });
 });

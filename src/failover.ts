@@ -36,7 +36,7 @@
  * The cooldown expires automatically via a TTL map; no restart is needed.
  */
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
-import type { CredentialPoolEntry, ProxyConfig } from "./config.ts";
+import type { CredentialPoolEntry, InboundKeyEntry, ProxyConfig } from "./config.ts";
 import {
   BadRequestError,
   PayloadTooLargeError,
@@ -844,7 +844,14 @@ export async function executeWithFailover(opts: {
   tokenProvider: RegionTokenProvider | null;
   canonicalId: CanonicalId;
   signal?: AbortSignal | undefined;
-  exec: (ctx: { target: RouteTarget; entry: CredentialPoolEntry | undefined }) => Promise<Response>;
+  exec: (ctx: {
+    target: RouteTarget;
+    entry: CredentialPoolEntry | undefined;
+    /** Matched inbound key entry (limits + `defaultEffort`); absent for admin chat. */
+    callerKey?: InboundKeyEntry;
+  }) => Promise<Response>;
+  /** Matched inbound key entry threaded into the `exec` context. */
+  callerKey?: InboundKeyEntry | undefined;
   /** count_tokens mode: keep only passthrough targets with a countTokensPath. */
   countTokensOnly?: boolean | undefined;
   /** Cross-request cooldown store; when present, 429s mark keys degraded. */
@@ -943,7 +950,11 @@ export async function executeWithFailover(opts: {
     // Correlate engine lines with the inbound request (absent in unit tests).
     const reqId = currentRequestContext()?.requestId;
     try {
-      const response = await exec({ target, entry });
+      const response = await exec({
+        target,
+        entry,
+        ...(opts.callerKey !== undefined ? { callerKey: opts.callerKey } : {}),
+      });
       const keyLabel = identity;
       const logFields = {
         ...(reqId !== undefined ? { requestId: reqId } : {}),
