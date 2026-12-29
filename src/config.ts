@@ -36,7 +36,9 @@ import {
   type SecretRef,
   secretEnvRef,
 } from "./secrets.ts";
+import type { TlsConfig } from "./tls.ts";
 
+export type { TlsConfig };
 export { EPHEMERAL_INBOUND_KEY_PREFIX, generateEphemeralInboundKey, isEphemeralInboundKey };
 
 /**
@@ -181,6 +183,14 @@ function isFilteredLiteralSecret(secret: SecretRef): boolean {
   if (secret.kind !== "literal") return false;
   const value = secret.value;
   return value === "" || isPlaceholderInboundKey(value) || isEphemeralInboundKey(value);
+}
+
+/**
+ * A `keyFile` entry whose decoded path is empty (an unset `${PATH_VAR}` path
+ * reference) can never resolve to a readable file — unusable at load.
+ */
+function isEmptyFilePathSecret(secret: SecretRef): boolean {
+  return secret.kind === "file" && "path" in secret && secret.path.length === 0;
 }
 
 /**
@@ -942,6 +952,33 @@ export interface InboundAuthConfig {
 }
 
 /**
+ * One admin-listener credential (spec §1.5, R23): caller label plus the secret
+ * resolved at request time (literal / `${VAR}` env ref / file ref). Parsed with
+ * the same `key`/`keyFile` rules as inbound entries, without inference limits.
+ */
+export interface AdminKeyEntry {
+  readonly label: string;
+  readonly secret: SecretRef;
+}
+
+/**
+ * Admin listener block (spec §1.5, R23): separate management listener + admin
+ * credential. `port` defaults to {@link DEFAULT_ADMIN_PORT}; `host` defaults to
+ * the server bind resolution; `tls` is optional here (the listener enforces
+ * TLS on non-loopback binds, inheriting `server.tls` when absent). `keys`
+ * requires at least one usable entry — there is no ephemeral admin key.
+ */
+export interface AdminConfig {
+  readonly port: number;
+  readonly host?: string;
+  readonly tls?: TlsConfig;
+  readonly keys: readonly AdminKeyEntry[];
+}
+
+/** Default admin listener port (inference stays 8787). */
+export const DEFAULT_ADMIN_PORT = 8788;
+
+/**
  * Opt-in, threshold-triggered deterministic context pruning for the message
  * path (src/paths/context-optimizer.ts). DISABLED by default (block absent):
  * requests at or below `compactAboveTokens` estimated tokens are forwarded
@@ -998,8 +1035,10 @@ export const DEFAULT_TOKEN_OPTIMIZATION: TokenOptimizationConfig = {
 };
 
 export interface ProxyConfig {
-  readonly server: { readonly host: string; readonly port: number };
+  readonly server: { readonly host: string; readonly port: number; readonly tls?: TlsConfig };
   readonly inboundAuth: InboundAuthConfig;
+  /** Optional admin listener config (R23); absent = no admin listener. */
+  readonly admin?: AdminConfig;
   /**
    * Set (only) by {@link loadConfig} — never by validateConfig (a UI save has
    * no load-time warnings) and never serialized. Entries are either an env var
@@ -1379,7 +1418,28 @@ function isSecureExternalUrl(url: string): boolean {
 
 // --- Per-section validators (each returns its typed slice of ProxyConfig) ---
 
-function validateServer(raw: unknown, ctx: ValidationContext): { host: string; port: number } {
+/**
+ * Validate a `tls` block (`{certFile, keyFile}`): both must be non-empty
+ * strings after `${ENV}` path marker decoding (paths may be `${ENV}` path
+ * references, not secret values). The files themselves are read at startup by
+ * `loadTlsMaterial` (src/tls.ts), which raises an actionable ConfigError.
+ */
+function validateTls(raw: unknown, where: string, ctx: ValidationContext): TlsConfig {
+  assert(isRecord(raw), `${where} must be an object`);
+  const certFile = decodeMarkers(
+    assertNonEmptyString(raw.certFile, `${where}.certFile`),
+    ctx.table,
+  );
+  assert(certFile.length > 0, `${where}.certFile must be a non-empty string`);
+  const keyFile = decodeMarkers(assertNonEmptyString(raw.keyFile, `${where}.keyFile`), ctx.table);
+  assert(keyFile.length > 0, `${where}.keyFile must be a non-empty string`);
+  return { certFile, keyFile };
+}
+
+function validateServer(
+  raw: unknown,
+  ctx: ValidationContext,
+): { host: string; port: number; tls?: TlsConfig } {
   assert(isRecord(raw), "config.server must be an object");
   const host = assertNonEmptyString(
     decodeMarkers(assertNonEmptyString(raw.host, "config.server.host"), ctx.table),
@@ -1400,7 +1460,8 @@ function validateServer(raw: unknown, ctx: ValidationContext): { host: string; p
     typeof port === "number" && Number.isInteger(port) && port > 0 && port < 65536,
     "config.server.port must be an integer in (0, 65536)",
   );
-  return { host, port };
+  const tls = raw.tls === undefined ? undefined : validateTls(raw.tls, "config.server.tls", ctx);
+  return { host, port, ...(tls !== undefined ? { tls } : {}) };
 }
 
 /**
@@ -1475,6 +1536,76 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
     };
   }
   return { keys: kept };
+}
+
+/**
+ * Validate the optional `admin` listener block (spec §1.5, R23): port 1..65535
+ * (default {@link DEFAULT_ADMIN_PORT}), optional decoded host, optional `tls`,
+ * and a list of keyed admin entries `{label, key|keyFile}`. Unlike inboundAuth
+ * there is NO ephemeral fallback: at least one USABLE key entry is required
+ * (empty/placeholder/stale-ephemeral literals, unresolvable env refs, and an
+ * empty keyFile path are filtered; zero survivors is a structural error).
+ * Duplicate labels are rejected; literal-path keyFile entries stay for
+ * runtime fail-closed / rotation.
+ */
+function validateAdmin(raw: unknown, ctx: ValidationContext): AdminConfig {
+  assert(isRecord(raw), "config.admin must be an object");
+  let port = DEFAULT_ADMIN_PORT;
+  if (raw.port !== undefined) {
+    assert(
+      typeof raw.port === "number" &&
+        Number.isInteger(raw.port) &&
+        raw.port > 0 &&
+        raw.port < 65536,
+      "config.admin.port must be an integer in (0, 65536)",
+    );
+    port = raw.port;
+  }
+  let host: string | undefined;
+  if (raw.host !== undefined) {
+    host = decodeMarkers(assertNonEmptyString(raw.host, "config.admin.host"), ctx.table);
+    assert(host.length > 0, "config.admin.host must be a non-empty string");
+  }
+  const tls = raw.tls === undefined ? undefined : validateTls(raw.tls, "config.admin.tls", ctx);
+  assert(Array.isArray(raw.keys), "config.admin.keys must be an array");
+  const kept: AdminKeyEntry[] = [];
+  const seenLabels = new Set<string>();
+  for (let i = 0; i < raw.keys.length; i++) {
+    const item: unknown = raw.keys[i];
+    const where = `config.admin.keys[${i}]`;
+    assert(isRecord(item), `${where} must be an object`);
+    assert(typeof item.label === "string", `${where}.label must be a non-empty string`);
+    const label = decodeMarkers(item.label, ctx.table);
+    assert(label.length > 0, `${where}.label must be a non-empty string`);
+    assert(!seenLabels.has(label), `${where}.label "${label}" is not unique`);
+    seenLabels.add(label);
+    const hasKey = item.key !== undefined;
+    const hasKeyFile = item.keyFile !== undefined;
+    assert(hasKey !== hasKeyFile, `${where} must set exactly one of key or keyFile`);
+    let secret: SecretRef;
+    if (hasKey) {
+      const parsed = parseSecretFieldWithContext(assertString(item.key, `${where}.key`), ctx);
+      secret = toSecretRef(parsed);
+    } else {
+      const rawPath = assertString(item.keyFile, `${where}.keyFile`);
+      secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
+    }
+    if (
+      isEmptyFilePathSecret(secret) ||
+      isFilteredLiteralSecret(secret) ||
+      isUnusableEnvSecret(secret, ctx.table)
+    ) {
+      continue;
+    }
+    kept.push({ label, secret });
+  }
+  assert(kept.length > 0, "config.admin.keys must contain at least one usable key entry");
+  return {
+    port,
+    ...(host !== undefined ? { host } : {}),
+    ...(tls !== undefined ? { tls } : {}),
+    keys: kept,
+  };
 }
 
 function validateRegions(
@@ -2165,6 +2296,7 @@ function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyC
 
   const server = validateServer(raw.server, ctx);
   const inboundAuth = validateInboundAuth(raw.inboundAuth, ctx);
+  const admin = raw.admin === undefined ? undefined : validateAdmin(raw.admin, ctx);
 
   const primaryRegionRaw =
     typeof raw.primaryRegion === "string"
@@ -2227,6 +2359,7 @@ function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyC
   const config: ProxyConfig = {
     server,
     inboundAuth,
+    ...(admin !== undefined ? { admin } : {}),
     primaryRegion,
     profilePreference: profilePreferenceRaw as ProfilePreference,
     refreshIntervalMinutes: raw.refreshIntervalMinutes,
@@ -2828,6 +2961,40 @@ function restoreInboundKeys(
 }
 
 /**
+ * Restore secret refs for admin key entries by label across the display→save
+ * hop (same contract as {@link restoreInboundKeys}; label-match only — admin
+ * entries always carry an explicit label and have no legacy string form).
+ */
+function restoreAdminKeys(
+  currentKeys: readonly AdminKeyEntry[],
+  nextKeys: readonly AdminKeyEntry[],
+  env?: Record<string, string | undefined>,
+): AdminKeyEntry[] {
+  const used = new Set<number>();
+  return nextKeys.map((entry) => {
+    let matchedIndex = -1;
+    for (let i = 0; i < currentKeys.length; i++) {
+      const candidate = currentKeys[i] as AdminKeyEntry;
+      if (!used.has(i) && candidate.label === entry.label) {
+        matchedIndex = i;
+        break;
+      }
+    }
+    if (matchedIndex === -1) return entry;
+    used.add(matchedIndex);
+    const currentEntry = currentKeys[matchedIndex] as AdminKeyEntry;
+    const secret = restoreSecretInput(
+      currentEntry.secret,
+      entry.secret,
+      { provider: "admin", label: currentEntry.label },
+      env,
+    );
+    if (secret === entry.secret) return entry;
+    return { ...entry, secret: toSecretRef(secret) };
+  });
+}
+
+/**
  * Preserve secret refs across the display→save hop: GET /api/config returns
  * resolved values, and a UI save posts them back as plain literals. For every
  * provider/bedrock/pool/region credential and inbound key whose incoming raw
@@ -2900,9 +3067,19 @@ export function preserveSecretRefsFrom(
     };
   }
   const keys = restoreInboundKeys(current.inboundAuth.keys, next.inboundAuth.keys, env);
+  const admin =
+    next.admin === undefined
+      ? undefined
+      : current.admin === undefined
+        ? next.admin
+        : {
+            ...next.admin,
+            keys: restoreAdminKeys(current.admin.keys, next.admin.keys, env),
+          };
   return Object.freeze({
     ...next,
     inboundAuth: { ...next.inboundAuth, keys },
+    ...(admin !== undefined ? { admin } : {}),
     providers: {
       ...(bedrock !== undefined ? { bedrock } : {}),
       external,
@@ -3027,6 +3204,25 @@ export function serializeConfig(
     };
   };
 
+  /** TLS path serialization: refs restored via `exact` (paths are not secrets). */
+  const serializeTls = (tls: TlsConfig): Record<string, unknown> => ({
+    certFile: exact(tls.certFile),
+    keyFile: exact(tls.keyFile),
+  });
+
+  /** Admin key serialization: always an object `{label, key|keyFile}`. */
+  const serializeAdminKey = (entry: AdminKeyEntry): Record<string, unknown> => {
+    const secret = entry.secret;
+    const origin = secretRefOrigins.get(secret);
+    const out: Record<string, unknown> = { label: entry.label };
+    if (secret.kind === "literal") out.key = exact(secret.value);
+    else if ("path" in secret && origin === undefined) out.keyFile = exact(secret.path);
+    else if (displayRef !== undefined) out.key = displayRef(secret);
+    else if (origin !== undefined) out.key = origin;
+    else out.key = secretEnvRef(secret) ?? "";
+    return out;
+  };
+
   /** Inbound key serialization: ephemeral/legacy strings, objects otherwise. */
   const serializeInboundKey = (entry: InboundKeyEntry): string | Record<string, unknown> => {
     const secret = entry.secret;
@@ -3133,10 +3329,24 @@ export function serializeConfig(
     };
   }
   return {
-    server: { host: config.server.host, port: config.server.port },
+    server: {
+      host: config.server.host,
+      port: config.server.port,
+      ...(config.server.tls ? { tls: serializeTls(config.server.tls) } : {}),
+    },
     inboundAuth: {
       keys: config.inboundAuth.keys.map(serializeInboundKey),
     },
+    ...(config.admin !== undefined
+      ? {
+          admin: {
+            port: config.admin.port,
+            ...(config.admin.host !== undefined ? { host: config.admin.host } : {}),
+            ...(config.admin.tls !== undefined ? { tls: serializeTls(config.admin.tls) } : {}),
+            keys: config.admin.keys.map(serializeAdminKey),
+          },
+        }
+      : {}),
     primaryRegion: config.primaryRegion,
     profilePreference: config.profilePreference,
     refreshIntervalMinutes: config.refreshIntervalMinutes,

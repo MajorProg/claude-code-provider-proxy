@@ -10,6 +10,7 @@ import {
   loadConfig,
   MAX_REGEX_PATTERN_LENGTH,
   type ProxyConfig,
+  preserveSecretRefsFrom,
   serializeConfig,
   validateConfig,
 } from "../src/config.ts";
@@ -1922,5 +1923,442 @@ describe("loadConfig — blockedModels load warnings", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("validateConfig — server.tls + admin listener config (R23/R25)", () => {
+  const TLS_RAW = { certFile: "/run/tls/cert.pem", keyFile: "/run/tls/key.pem" };
+  const ADMIN_KEYS_RAW = [{ label: "owner", key: "admin-secret-123" }];
+
+  test("accepts server.tls + admin block; admin.port defaults to 8788", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW },
+      admin: { keys: ADMIN_KEYS_RAW },
+    });
+    expect(cfg.server.tls).toEqual(TLS_RAW);
+    expect(cfg.admin).toEqual({
+      port: 8788,
+      keys: [{ label: "owner", secret: { kind: "literal", value: "admin-secret-123" } }],
+    });
+  });
+
+  test("omits server.tls and admin when absent", () => {
+    const cfg = validateConfig(structuredClone(VALID_RAW));
+    expect(cfg.server.tls).toBeUndefined();
+    expect(cfg.admin).toBeUndefined();
+  });
+
+  test("honors explicit admin port/host/tls and key/keyFile entries", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      admin: {
+        port: 9000,
+        host: "127.0.0.1",
+        tls: { certFile: "/admin/cert.pem", keyFile: "/admin/key.pem" },
+        keys: [
+          { label: "owner", key: "admin-secret-123" },
+          { label: "file-admin", keyFile: "/run/secrets/admin.key" },
+        ],
+      },
+    });
+    expect(cfg.admin).toEqual({
+      port: 9000,
+      host: "127.0.0.1",
+      tls: { certFile: "/admin/cert.pem", keyFile: "/admin/key.pem" },
+      keys: [
+        { label: "owner", secret: { kind: "literal", value: "admin-secret-123" } },
+        { label: "file-admin", secret: { kind: "file", path: "/run/secrets/admin.key" } },
+      ],
+    });
+  });
+
+  test("rejects out-of-range / malformed admin port and missing keys array", () => {
+    for (const port of [0, 65536, -1, 1.5, "8788"]) {
+      expect(() =>
+        validateConfig({
+          ...structuredClone(VALID_RAW),
+          admin: { port, keys: ADMIN_KEYS_RAW },
+        }),
+      ).toThrow(ConfigError);
+    }
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), admin: "nope" })).toThrow(
+      ConfigError,
+    );
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), admin: { port: 8788 } })).toThrow(
+      /keys must be an array/,
+    );
+  });
+
+  test("rejects empty/non-string admin host", () => {
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), admin: { host: "", keys: ADMIN_KEYS_RAW } }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), admin: { host: 1, keys: ADMIN_KEYS_RAW } }),
+    ).toThrow(ConfigError);
+  });
+
+  test("tls requires non-empty certFile and keyFile (on server and admin)", () => {
+    const badTls = [
+      null,
+      "tls",
+      {},
+      { certFile: "/c" },
+      { keyFile: "/k" },
+      { certFile: "", keyFile: "/k" },
+      { certFile: "/c", keyFile: "" },
+      { certFile: 1, keyFile: "/k" },
+    ];
+    for (const tls of badTls) {
+      expect(() =>
+        validateConfig({
+          ...structuredClone(VALID_RAW),
+          server: { ...structuredClone(VALID_RAW.server), tls },
+        }),
+      ).toThrow(ConfigError);
+      expect(() =>
+        validateConfig({
+          ...structuredClone(VALID_RAW),
+          admin: { keys: ADMIN_KEYS_RAW, tls },
+        }),
+      ).toThrow(ConfigError);
+    }
+  });
+
+  test("admin requires at least one usable key entry", () => {
+    for (const keys of [
+      [],
+      [{ label: "empty", key: "" }],
+      [{ label: "placeholder", key: "change-me-to-a-strong-random-string" }],
+      [{ label: "ephemeral", key: "ccpp-ephemeral-deadbeef" }],
+      [{ label: "nopath", keyFile: "" }],
+    ]) {
+      expect(() => validateConfig({ ...structuredClone(VALID_RAW), admin: { keys } })).toThrow(
+        /at least one usable key entry/,
+      );
+    }
+  });
+
+  test("admin keys filter unusable entries while keeping usable ones", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      admin: {
+        keys: [
+          { label: "empty", key: "" },
+          { label: "placeholder", key: "change-me-to-a-strong-random-string" },
+          { label: "ephemeral", key: "ccpp-ephemeral-deadbeef" },
+          { label: "nopath", keyFile: "" },
+          { label: "good", key: "admin-secret" },
+        ],
+      },
+    });
+    expect(cfg.admin?.keys).toEqual([
+      { label: "good", secret: { kind: "literal", value: "admin-secret" } },
+    ]);
+  });
+
+  test("admin key entries require objects with unique labels and exactly one of key/keyFile", () => {
+    const badEntries = [
+      "legacy-string",
+      { key: "x" },
+      { label: "", key: "x" },
+      { label: 123, key: "x" },
+      { label: "a" },
+      { label: "a", key: "x", keyFile: "/p" },
+      { label: "a", key: 5 },
+      { label: "a", keyFile: 5 },
+    ];
+    for (const entry of badEntries) {
+      expect(() =>
+        validateConfig({ ...structuredClone(VALID_RAW), admin: { keys: [entry] } }),
+      ).toThrow(ConfigError);
+    }
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        admin: {
+          keys: [
+            { label: "dup", key: "a" },
+            { label: "dup", key: "b" },
+          ],
+        },
+      }),
+    ).toThrow(/not unique/);
+  });
+
+  test("loadConfig decodes ${ENV} TLS paths and admin host; unset tls paths fail validation", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-cfg-"));
+    try {
+      const env = {
+        TLS_CERT_PATH: "/etc/ccpp/tls/cert.pem",
+        TLS_KEY_PATH: "/etc/ccpp/tls/key.pem",
+        ADMIN_HOST: "127.0.0.1",
+        ADMIN_KEY: "admin-env-secret",
+      };
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          server: {
+            ...structuredClone(VALID_RAW.server),
+            tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+          },
+          admin: {
+            host: "${ADMIN_HOST}",
+            tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+            keys: [{ label: "owner", key: "${ADMIN_KEY}" }],
+          },
+        }),
+      );
+      const cfg = await loadConfig(path, env);
+      expect(cfg.server.tls).toEqual({
+        certFile: "/etc/ccpp/tls/cert.pem",
+        keyFile: "/etc/ccpp/tls/key.pem",
+      });
+      expect(cfg.admin?.host).toBe("127.0.0.1");
+      expect(cfg.admin?.tls).toEqual({
+        certFile: "/etc/ccpp/tls/cert.pem",
+        keyFile: "/etc/ccpp/tls/key.pem",
+      });
+      expect(cfg.admin?.keys).toEqual([
+        { label: "owner", secret: { kind: "env", envVar: "ADMIN_KEY" } },
+      ]);
+      expect(cfg.loadWarnings).toEqual(["legacy_env_secret:ADMIN_KEY"]);
+      // Unset env resolves the tls paths empty -> structural validation error.
+      await expect(loadConfig(path, {})).rejects.toThrow(/certFile must be a non-empty string/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("loadConfig drops admin keys with unset env refs and errors when none remain", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-cfg-"));
+    try {
+      const onlyEnvPath = join(dir, "only-env.json");
+      writeFileSync(
+        onlyEnvPath,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: { keys: [{ label: "env", key: "${ADMIN_KEY}" }] },
+        }),
+      );
+      await expect(loadConfig(onlyEnvPath, {})).rejects.toThrow(/at least one usable key entry/);
+
+      const mixedPath = join(dir, "mixed.json");
+      writeFileSync(
+        mixedPath,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: {
+            keys: [
+              { label: "env", key: "${ADMIN_KEY}" },
+              { label: "lit", key: "admin-secret" },
+            ],
+          },
+        }),
+      );
+      const cfg = await loadConfig(mixedPath, {});
+      expect(cfg.admin?.keys).toEqual([
+        { label: "lit", secret: { kind: "literal", value: "admin-secret" } },
+      ]);
+      expect(cfg.loadWarnings).toContain("ADMIN_KEY");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("loadConfig accepts admin keyFile path interpolation and ${NAME_FILE} refs", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-cfg-"));
+    try {
+      const env = { KEY_PATH: "/run/secrets/admin.key", ADMIN_KEY_FILE: "/run/secrets/admin-file" };
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: {
+            keys: [
+              { label: "path", keyFile: "${KEY_PATH}" },
+              { label: "envfile", key: "${ADMIN_KEY_FILE}" },
+            ],
+          },
+        }),
+      );
+      const cfg = await loadConfig(path, env);
+      expect(cfg.admin?.keys).toEqual([
+        { label: "path", secret: { kind: "file", path: "/run/secrets/admin.key" } },
+        { label: "envfile", secret: { kind: "file", envVar: "ADMIN_KEY_FILE" } },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("serializeConfig — server.tls / admin round-trip (R23/R25)", () => {
+  test("serializes server.tls + admin and re-validates to the same config", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      server: {
+        ...structuredClone(VALID_RAW.server),
+        tls: { certFile: "/tls/cert.pem", keyFile: "/tls/key.pem" },
+      },
+      admin: {
+        port: 9443,
+        host: "127.0.0.1",
+        tls: { certFile: "/admin/cert.pem", keyFile: "/admin/key.pem" },
+        keys: [
+          { label: "owner", key: "admin-secret" },
+          { label: "file", keyFile: "/run/secrets/admin.key" },
+        ],
+      },
+    });
+    const out = serializeConfig(cfg, {});
+    expect(out.server).toEqual({
+      host: "127.0.0.1",
+      port: 8787,
+      tls: { certFile: "/tls/cert.pem", keyFile: "/tls/key.pem" },
+    });
+    expect(out.admin).toEqual({
+      port: 9443,
+      host: "127.0.0.1",
+      tls: { certFile: "/admin/cert.pem", keyFile: "/admin/key.pem" },
+      keys: [
+        { label: "owner", key: "admin-secret" },
+        { label: "file", keyFile: "/run/secrets/admin.key" },
+      ],
+    });
+    expect(validateConfig(out)).toEqual(cfg);
+  });
+
+  test("omits server.tls and admin when absent", () => {
+    const out = serializeConfig(validateConfig(structuredClone(VALID_RAW)), {});
+    expect((out.server as Record<string, unknown>).tls).toBeUndefined();
+    expect(out.admin).toBeUndefined();
+  });
+
+  test("preserves TLS path refs and admin key refs across load -> save; display resolves keys", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-save-"));
+    try {
+      const env = {
+        TLS_CERT_PATH: "/etc/ccpp/tls/cert.pem",
+        TLS_KEY_PATH: "/etc/ccpp/tls/key.pem",
+        ADMIN_KEY: "admin-env-secret",
+        KEY_PATH: "/run/secrets/admin.key",
+        ADMIN_KEY_FILE: "/run/secrets/admin-file",
+      };
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          server: {
+            ...structuredClone(VALID_RAW.server),
+            tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+          },
+          admin: {
+            tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+            keys: [
+              { label: "env", key: "${ADMIN_KEY}" },
+              { label: "path", keyFile: "${KEY_PATH}" },
+              { label: "envfile", key: "${ADMIN_KEY_FILE}" },
+              { label: "fallback", key: "${ADMIN_KEY_FILE:-/run/secrets/default.key}" },
+            ],
+          },
+        }),
+      );
+      const cfg = await loadConfig(path, env);
+      const saved = serializeConfig(cfg, env);
+      expect(saved.server).toEqual({
+        host: "127.0.0.1",
+        port: 8787,
+        tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+      });
+      expect(saved.admin).toEqual({
+        port: 8788,
+        tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+        keys: [
+          { label: "env", key: "${ADMIN_KEY}" },
+          { label: "path", keyFile: "${KEY_PATH}" },
+          { label: "envfile", key: "${ADMIN_KEY_FILE}" },
+          { label: "fallback", key: "${ADMIN_KEY_FILE:-/run/secrets/default.key}" },
+        ],
+      });
+      const savedText = JSON.stringify(saved);
+      expect(savedText).not.toContain("admin-env-secret");
+      expect(savedText).not.toContain("/etc/ccpp/tls/cert.pem");
+      expect(savedText).not.toContain("/run/secrets/admin.key");
+
+      // Display mode resolves secret keys; keyFile and TLS paths stay paths.
+      const display = serializeConfig(cfg, env, { resolveSecrets: true });
+      expect(display.admin).toEqual({
+        port: 8788,
+        tls: { certFile: "/etc/ccpp/tls/cert.pem", keyFile: "/etc/ccpp/tls/key.pem" },
+        keys: [
+          { label: "env", key: "admin-env-secret" },
+          { label: "path", keyFile: "/run/secrets/admin.key" },
+          { label: "envfile", key: "" },
+          { label: "fallback", key: "" },
+        ],
+      });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserveSecretRefsFrom restores admin key refs after a display -> save hop", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-preserve-"));
+    try {
+      const env = {
+        ADMIN_KEY: "admin-env-secret",
+        KEY_PATH: "/run/secrets/admin.key",
+      };
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: {
+            keys: [
+              { label: "env", key: "${ADMIN_KEY}" },
+              { label: "path", keyFile: "${KEY_PATH}" },
+              { label: "literal", key: "literal-admin" },
+            ],
+          },
+        }),
+      );
+      const current = await loadConfig(path, env);
+      const display = serializeConfig(current, env, { resolveSecrets: true });
+      // Simulate a UI edit: changed literal key + a brand-new label, ref-backed
+      // entries posted back as resolved literals.
+      const edited = structuredClone(display) as {
+        admin: { keys: Array<Record<string, unknown>> };
+      };
+      edited.admin.keys.push({ label: "new", key: "new-admin" });
+      const next = validateConfig(edited);
+      const restored = preserveSecretRefsFrom(current, next, env);
+      expect(restored.admin?.keys).toEqual([
+        { label: "env", secret: { kind: "env", envVar: "ADMIN_KEY" } },
+        { label: "path", secret: { kind: "file", path: "/run/secrets/admin.key" } },
+        { label: "literal", secret: { kind: "literal", value: "literal-admin" } },
+        { label: "new", secret: { kind: "literal", value: "new-admin" } },
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("preserveSecretRefsFrom handles admin appearing or disappearing", () => {
+    const withoutAdmin = validateConfig(structuredClone(VALID_RAW));
+    const withAdmin = validateConfig({
+      ...structuredClone(VALID_RAW),
+      admin: { keys: [{ label: "owner", key: "admin-secret" }] },
+    });
+    expect(preserveSecretRefsFrom(withoutAdmin, withAdmin, {}).admin?.keys).toEqual([
+      { label: "owner", secret: { kind: "literal", value: "admin-secret" } },
+    ]);
+    expect(preserveSecretRefsFrom(withAdmin, withoutAdmin, {}).admin).toBeUndefined();
   });
 });
