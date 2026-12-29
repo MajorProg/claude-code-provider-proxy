@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "1249,1295,1380,1886-1888,2772,2776-2778,2780,2782-2788,2790-2796,2799-2812,2815," +
-      "2824-2839,2841-2842,2845-2852,2857-2862,2864-2873,2880,2882-2885",
+      "1260,1306,1391,1897-1899,2783,2787-2789,2791,2793-2799,2801-2807,2810-2823,2826," +
+      "2835-2850,2852-2853,2856-2863,2868-2873,2875-2884,2891,2893-2896",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 1249 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1260 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 1295 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1306 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1380 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1391 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; line " +
       "1875-1877 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2772-2885 are main(), the nested " +
+      "impractical to allocate in a hermetic test. Lines 2783-2896 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +

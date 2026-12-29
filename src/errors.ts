@@ -74,10 +74,10 @@ export class BadRequestError extends ProxyError {
 
 /** 413 — inbound request body exceeds the configured size limit (SEC-1). */
 export class PayloadTooLargeError extends ProxyError {
-  constructor(message: string) {
+  constructor(message: string, options?: { cause?: unknown }) {
     // Anthropic's own 413 type is "request_too_large" — matching it keeps the
     // client's error taxonomy consistent with the endpoint it proxies.
-    super(413, "request_too_large", message);
+    super(413, "request_too_large", message, options);
   }
 }
 

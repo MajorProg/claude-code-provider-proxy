@@ -7,6 +7,9 @@
  * and cooldown code under test is the real implementation.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
 import {
   ProviderCooldownError,
@@ -21,6 +24,8 @@ import {
   UPSTREAM_HEADER_TIMEOUT_MESSAGE,
   UpstreamRequestError,
 } from "../src/http/upstream.ts";
+import { LogStore } from "../src/logging/log-store.ts";
+import type { UpstreamErrorRecord } from "../src/logging/upstream-errors.ts";
 import { Catalog } from "../src/model/catalog.ts";
 import { errorResponse, mapErrorClass, type Runtime } from "../src/server.ts";
 import { installFetchMock, readFixtureText } from "./helpers/fetch-mock.ts";
@@ -36,6 +41,7 @@ interface ConfigOpts {
   zaiPool?: unknown[];
   deepseekPool?: unknown[];
   virtualModels?: Record<string, string[]>;
+  logging?: Record<string, unknown>;
 }
 
 function makeConfig(opts: ConfigOpts = {}): ProxyConfig {
@@ -67,7 +73,12 @@ function makeConfig(opts: ConfigOpts = {}): ProxyConfig {
       },
     },
     ...(opts.virtualModels ? { virtualModels: opts.virtualModels } : {}),
-    logging: { enabled: false, dir: "./logs", systemDir: "system", sessionDir: "sessions" },
+    logging: opts.logging ?? {
+      enabled: false,
+      dir: "./logs",
+      systemDir: "system",
+      sessionDir: "sessions",
+    },
     chatPage: { enabled: true },
   });
 }
@@ -79,13 +90,14 @@ const TIER_CONFIG: ConfigOpts = {
 function makeHandler(
   config: ProxyConfig = makeConfig(),
   cooldownStore: CredentialCooldownStore = new CredentialCooldownStore(),
+  logStore: unknown = { isEnabled: () => false, captureActive: () => false },
 ) {
   const catalog = new Catalog([]);
   const runtime = {
     config,
     tokenProvider: null,
     catalogManager: { current: () => catalog, stop: () => {} },
-    logStore: { isEnabled: () => false, captureActive: () => false },
+    logStore,
     cooldownStore,
   };
   return createDualHandler(() => runtime as unknown as Runtime);
@@ -453,6 +465,100 @@ describe("R14: context-too-long final error → 413 request_too_large", () => {
     expect(longMessage.endsWith("…")).toBe(true);
     expect(longMessage).toContain("x".repeat(500));
     expect(longMessage).not.toContain("x".repeat(501));
+  });
+
+  test("SSE-shaped bodies extract the data: JSON message instead of echoing the envelope", () => {
+    const simpleSse = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: 'event:error\ndata:{"error":{"message":"prompt is too long"}}\n\n',
+    });
+    expect(contextTooLongMessage(simpleSse)).toBe(
+      "Request exceeds the model's context window (Upstream 400): prompt is too long",
+    );
+
+    const wrappedSse = new UpstreamError(400, "Upstream 400", {
+      upstreamBody:
+        'event:error\ndata:{"request_id":"x","code":"InvalidParameter","message":"data: {\\"error\\":{\\"code\\":\\"invalid_parameter_error\\",\\"message\\":\\"Range of input length should be [1, 204800]\\"}}"}\n\n',
+    });
+    expect(contextTooLongMessage(wrappedSse)).toBe(
+      "Request exceeds the model's context window (Upstream 400): Range of input length should be [1, 204800]",
+    );
+
+    const nestedNoMessage = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: 'data:{"message":"data: {}"}',
+    });
+    expect(contextTooLongMessage(nestedNoMessage)).toContain("data:");
+
+    const malformedThenValid = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: 'data: {oops\ndata: {"message":"prompt too long"}',
+    });
+    expect(contextTooLongMessage(malformedThenValid)).toBe(
+      "Request exceeds the model's context window (Upstream 400): prompt too long",
+    );
+
+    const primitiveThenValid = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: 'data: 42\ndata: {"message":"prompt too long"}',
+    });
+    expect(contextTooLongMessage(primitiveThenValid)).toContain("prompt too long");
+
+    const dataWithoutMessage = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: 'data: {"error":{"code":"1261"}}',
+    });
+    expect(contextTooLongMessage(dataWithoutMessage)).toContain("data:");
+  });
+
+  test("opt-in upstream-error capture persists the final context-too-long upstream body (status 400)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-error-contract-capture-"));
+    const config = makeConfig({
+      logging: {
+        enabled: true,
+        dir,
+        systemDir: "system",
+        sessionDir: "sessions",
+        capture: { systemPrompts: false, chatTurns: false, upstreamErrors: true },
+      },
+    });
+    const store = new LogStore(config.logging, { writerMode: "inline" });
+    const mock = installFetchMock(ZAI_1261);
+    try {
+      const res = await makeHandler(
+        config,
+        new CredentialCooldownStore(),
+        store,
+      )(postMessages(messageBody(ZAI_MODEL)));
+      // Client contract unchanged: 413 request_too_large preserving wording,
+      // no raw JSON body in the client response.
+      expect(res.status).toBe(413);
+      const clientText = await res.text();
+      expect(JSON.parse(clientText)).toEqual({
+        type: "error",
+        error: {
+          type: "request_too_large",
+          message: expect.stringContaining("[1261][Prompt too long]"),
+        },
+      });
+      expect(clientText).not.toContain('"code":"1261"');
+
+      await store.flush();
+      const captureRoot = join(dir, "upstream-errors");
+      const files = readdirSync(captureRoot).flatMap((day) =>
+        readdirSync(join(captureRoot, day)).map((f) => join(day, f)),
+      );
+      expect(files).toHaveLength(1);
+      const rec = JSON.parse(
+        readFileSync(join(captureRoot, files[0] ?? ""), "utf8"),
+      ) as UpstreamErrorRecord;
+      // The capture reflects the ORIGINAL upstream error (400 + raw 1261 body),
+      // not the wrapping 413.
+      expect(rec.status).toBe(400);
+      expect(rec.body).toContain("[1261][Prompt too long]");
+      expect(rec.body).toContain('"code":"1261"');
+      expect(rec.route).toBe("https://api.z.ai/api/anthropic/v1/messages");
+      expect(JSON.stringify(rec)).not.toContain(KEY);
+    } finally {
+      mock.restore();
+      await store.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
 

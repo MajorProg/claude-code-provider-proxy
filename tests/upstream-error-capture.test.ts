@@ -31,7 +31,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoggingConfig } from "../src/config.ts";
 import { type ProxyConfig, validateConfig } from "../src/config.ts";
-import { UpstreamError } from "../src/errors.ts";
+import { PayloadTooLargeError, UpstreamError } from "../src/errors.ts";
 import { LogStore } from "../src/logging/log-store.ts";
 import {
   MAX_BODY_BYTES,
@@ -468,6 +468,66 @@ describe("noteUpstreamError: the server-side capture hook", () => {
     noteUpstreamError(store as never, new Error("not upstream"), undefined, "r", "/");
     expect(calls).toHaveLength(0);
     noteUpstreamError({} as never, new UpstreamError(500, "x"), undefined, "r", "/");
+    expect(calls).toHaveLength(0);
+  });
+
+  test("unwraps a context-too-long PayloadTooLargeError cause and captures the upstream error", () => {
+    const calls: Captured[] = [];
+    const store = {
+      captureUpstreamError: (e: UpstreamError, m: Record<string, unknown>) => {
+        calls.push({ err: e, meta: m });
+      },
+    };
+    const upstream = new UpstreamError(400, "Upstream 400", {
+      upstreamBody: '{"error":{"code":"1261","message":"Prompt too long"}}',
+      context: { route: "https://api.z.ai/api/anthropic/v1/messages", model: "glm-5.3" },
+    });
+    noteUpstreamError(
+      store as never,
+      new PayloadTooLargeError("Request exceeds the model's context window", { cause: upstream }),
+      { requestedModel: "virtual.anthropic.global.fable", provider: "zai", keyLabel: "primary" },
+      "r3",
+      "/v1/messages",
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.err).toBe(upstream);
+    expect(calls[0]?.meta).toMatchObject({
+      requestId: "r3",
+      path: "/v1/messages",
+      route: "https://api.z.ai/api/anthropic/v1/messages",
+      provider: "zai",
+      requestedModel: "virtual.anthropic.global.fable",
+      servedModel: "glm-5.3",
+      servingKey: "zai/primary",
+    });
+  });
+
+  test("does not unwrap a PayloadTooLargeError without a context-too-long UpstreamError cause", () => {
+    const calls: Captured[] = [];
+    const store = {
+      captureUpstreamError: (e: UpstreamError, m: Record<string, unknown>) => {
+        calls.push({ err: e, meta: m });
+      },
+    };
+    noteUpstreamError(store as never, new PayloadTooLargeError("too big"), undefined, "r", "/");
+    noteUpstreamError(
+      store as never,
+      new PayloadTooLargeError("too big", { cause: new Error("not upstream") }),
+      undefined,
+      "r",
+      "/",
+    );
+    noteUpstreamError(
+      store as never,
+      new PayloadTooLargeError("too big", {
+        cause: new UpstreamError(400, "Upstream 400", {
+          upstreamBody: '{"error":{"message":"unknown model"}}',
+        }),
+      }),
+      undefined,
+      "r",
+      "/",
+    );
     expect(calls).toHaveLength(0);
   });
 });

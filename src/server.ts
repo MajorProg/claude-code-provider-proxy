@@ -745,11 +745,14 @@ function recordFailedTurn(
  * so future fixture captures can record real provider error bodies instead of
  * hand-authored payloads. Only surfaced {@link UpstreamError}s reach this hook
  * (failover-consumed intermediate errors and in-stream SSE errors do not — see
- * the upstream-errors module doc). Nothing here reads request headers or
- * credentials: the serving key travels as a LABEL, and free-text context is
- * redacted inside the capture. Minimal-Runtime stubs in tests may omit the
- * method, so it is called as an OPTIONAL method — a missing hook must never
- * break the error path.
+ * the upstream-errors module doc). A final context-too-long upstream 400 is
+ * surfaced to the client as a typed 413 `PayloadTooLargeError` (R14) carrying
+ * the original UpstreamError as `cause`; that cause is unwrapped here so the
+ * raw upstream body (e.g. z.ai 1261) is still captured with its upstream
+ * status/context. Nothing here reads request headers or credentials: the
+ * serving key travels as a LABEL, and free-text context is redacted inside the
+ * capture. Minimal-Runtime stubs in tests may omit the method, so it is called
+ * as an OPTIONAL method — a missing hook must never break the error path.
  */
 export function noteUpstreamError(
   store: LogStore,
@@ -758,14 +761,22 @@ export function noteUpstreamError(
   requestId: string,
   pathname: string,
 ): void {
-  if (!(err instanceof UpstreamError)) return;
+  const upstream =
+    err instanceof UpstreamError
+      ? err
+      : err instanceof PayloadTooLargeError &&
+          err.cause instanceof UpstreamError &&
+          isContextTooLong(err.cause)
+        ? err.cause
+        : undefined;
+  if (upstream === undefined) return;
   // Optional method call (never a detached reference) so `this` stays bound to
   // the store: minimal Runtime stubs in tests may omit the method entirely.
   const capture = (store as { captureUpstreamError?: (e: UpstreamError, m: unknown) => void })
     .captureUpstreamError;
   if (capture === undefined) return;
-  const context = err.context ?? {};
-  store.captureUpstreamError(err, {
+  const context = upstream.context ?? {};
+  store.captureUpstreamError(upstream, {
     requestId,
     path: pathname,
     route: typeof context.route === "string" ? context.route : null,

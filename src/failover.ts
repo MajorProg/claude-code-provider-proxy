@@ -541,12 +541,54 @@ export function isContextTooLong(err: UpstreamError): boolean {
 /** Bound on upstream wording embedded in the client-facing 413 message. */
 const MAX_CONTEXT_WORDING_CHARS = 500;
 
+/** Extract `error.message` (or top-level `message`) from a parsed JSON value. */
+function extractJsonMessage(parsed: unknown): string | undefined {
+  if (parsed === null || typeof parsed !== "object") return undefined;
+  const record = parsed as Record<string, unknown>;
+  const errorField = record.error;
+  const nested =
+    errorField !== null && typeof errorField === "object"
+      ? (errorField as { message?: unknown }).message
+      : undefined;
+  if (typeof nested === "string" && nested.trim() !== "") return nested.trim();
+  if (typeof record.message === "string" && record.message.trim() !== "") {
+    return record.message.trim();
+  }
+  return undefined;
+}
+
+/**
+ * Extract wording from an SSE-shaped body (`event:error` / `data:{…}` lines)
+ * some providers return: parse the `data:` JSON envelope and take its message.
+ * Some providers wrap the real error JSON as a `data: {...}` message string, so
+ * unwrap one additional `data:` layer. Returns undefined when no `data:` line
+ * carries a message.
+ */
+function extractSseDataWording(raw: string): string | undefined {
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    try {
+      let message = extractJsonMessage(JSON.parse(trimmed.slice("data:".length).trim()));
+      while (typeof message === "string" && message.startsWith("data:")) {
+        const inner = extractJsonMessage(JSON.parse(message.slice("data:".length).trim()));
+        if (inner === undefined) return undefined;
+        message = inner;
+      }
+      if (message !== undefined) return message;
+    } catch {
+      // Malformed data line — try the next one / fall back to raw wording.
+    }
+  }
+  return undefined;
+}
+
 /**
  * Extract the human-readable wording from an upstream context-too-long error
- * body: JSON `error.message` (or top-level `message`) when present, else the
- * bounded raw text for non-JSON bodies (some providers return SSE-shaped error
- * text). A JSON body with no message field yields undefined so the raw JSON
- * envelope is never echoed to the client.
+ * body: JSON `error.message` (or top-level `message`) when present; an SSE
+ * `data:` JSON envelope when the body is not one JSON document; else the
+ * bounded raw text. A JSON body with no message field yields undefined so the
+ * raw JSON envelope is never echoed to the client.
  */
 function extractUpstreamWording(body: string | undefined): string | undefined {
   if (body === undefined) return undefined;
@@ -556,27 +598,20 @@ function extractUpstreamWording(body: string | undefined): string | undefined {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (parsed !== null && typeof parsed === "object") {
-      const record = parsed as Record<string, unknown>;
-      const errorField = record.error;
-      const nested =
-        errorField !== null && typeof errorField === "object"
-          ? (errorField as { message?: unknown }).message
-          : undefined;
-      if (typeof nested === "string" && nested.trim() !== "") {
-        wording = nested.trim();
-      } else if (typeof record.message === "string" && record.message.trim() !== "") {
-        wording = record.message.trim();
-      } else {
-        wording = undefined;
-      }
+      const message = extractJsonMessage(parsed);
+      if (message === undefined) return undefined;
+      wording = message;
     }
   } catch {
-    // Non-JSON body (e.g. SSE-shaped provider error): keep the bounded raw text.
+    // Non-JSON body (e.g. SSE-shaped provider error): prefer a `data:` JSON
+    // message when present, else keep the bounded raw text.
+    const fromData = extractSseDataWording(raw);
+    if (fromData !== undefined) wording = fromData;
   }
-  if (wording === undefined) return undefined;
-  return wording.length > MAX_CONTEXT_WORDING_CHARS
-    ? `${wording.slice(0, MAX_CONTEXT_WORDING_CHARS)}…`
-    : wording;
+  if (wording.length > MAX_CONTEXT_WORDING_CHARS) {
+    return `${wording.slice(0, MAX_CONTEXT_WORDING_CHARS)}…`;
+  }
+  return wording;
 }
 
 /**
@@ -1247,8 +1282,10 @@ export async function executeWithFailover(opts: {
   }
   // R14: a context-too-long 400 that survived every failover candidate is a
   // request-size limit — answer 413 request_too_large preserving upstream wording.
+  // The original UpstreamError stays as `cause` so opt-in upstream-error capture
+  // still persists the raw 1261 body (noteUpstreamError unwraps it).
   if (lastError instanceof UpstreamError && isContextTooLong(lastError)) {
-    throw new PayloadTooLargeError(contextTooLongMessage(lastError));
+    throw new PayloadTooLargeError(contextTooLongMessage(lastError), { cause: lastError });
   }
   throw lastError;
 }
