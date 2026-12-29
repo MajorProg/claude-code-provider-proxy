@@ -338,12 +338,6 @@ export interface ZaiWireOptions {
    * (`openai_reasoning_effort` capability); emitted as `reasoning_effort`.
    */
   reasoningEffort?: ReasoningEffort;
-  /**
-   * Post-policy Anthropic thinking config from `applyReasoningControls`;
-   * zaiWire lanes consume it for Preserved-Thinking activation / disabled
-   * forwarding.
-   */
-  thinking?: unknown;
 }
 
 /** Per-message translation options (threaded from {@link ZaiWireOptions}). */
@@ -591,14 +585,11 @@ export function anthropicToOpenAIRequest(
   // z.ai openai-wire thinking/effort controls — gated on the zaiWire config:
   // only api.z.ai has verified these fields, and a strict OpenAI-compatible
   // backend would reject an unknown parameter outright. The effort value and
-  // post-policy thinking arrive preprocessed from `applyReasoningControls`.
+  // post-policy thinking arrive preprocessed from `applyReasoningControls`
+  // (`req` is the preprocessed body).
   if (zaiOpts?.zaiWire !== undefined) {
     const cfg = zaiOpts.zaiWire;
-    const thinking = zaiOpts.thinking !== undefined ? zaiOpts.thinking : req.thinking;
-    const thinkingDisabled =
-      typeof thinking === "object" &&
-      thinking !== null &&
-      (thinking as { type?: unknown }).type === "disabled";
+    const thinkingDisabled = req.thinking?.type === "disabled";
     let forwardedDisabled = false;
     if (thinkingDisabled) {
       if (isZaiForcedThinkingModel(model, cfg)) {
@@ -753,7 +744,6 @@ export async function handleMantleMessages(
       ? { keyDefaultEffort: reasoningOptions.callerKey.defaultEffort }
       : {}),
   });
-  reasoningOptions?.onEffectiveEffort?.(controls.effectiveEffort);
   const parsed = controls.body as AnthropicRequest;
   const zaiWire = route.zaiWire;
   // zai-wire correlation id: the caller's extension when present, else the
@@ -771,10 +761,12 @@ export async function handleMantleMessages(
       ? {
           ...(zaiWire !== undefined ? { zaiWire, requestId: callerRequestId } : {}),
           ...(controls.wireEffort !== undefined ? { reasoningEffort: controls.wireEffort } : {}),
-          ...(controls.thinking !== undefined ? { thinking: controls.thinking } : {}),
         }
       : undefined,
   );
+  // Report the effort ACTUALLY emitted on the OpenAI wire — never the
+  // pre-translation wireEffort when a zaiWire model pattern dropped it.
+  reasoningOptions?.onEffectiveEffort?.(openaiBody.reasoning_effort);
   const headers = buildOpenAIHeaders(bearer);
   // PC2: a message body is NEVER replayed on a status code (streaming or not) —
   // a 5xx after the model generated would be a second billed generation. 429s

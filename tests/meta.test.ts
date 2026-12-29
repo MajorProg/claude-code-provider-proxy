@@ -82,31 +82,30 @@ describe("Meta Model API routing (unit)", () => {
     expect(t.countTokensPath).toBe("https://api.meta.ai/v1/messages/count_tokens");
     expect(t.invocationId).toBe(LIVE_MODEL);
     expect(t.externalAnthropic).toBe(true);
-    // Capability flags ride the route (opt-in output_config passthrough + mapping).
-    expect(t.passthroughOutputConfig).toBe(true);
-    expect(t.mapThinkingDisabledToLow).toBe(true);
+    // Resolved reasoning capability rides the route (legacy flags → output_config).
+    expect(t.reasoning?.wire).toBe("output_config");
+    expect(t.reasoning?.thinkingDisabled).toBe("to-low");
+    expect(t.reasoning?.defaultEffort).toBeUndefined();
     expect(t.sanitizeUnsupportedServerTools).toBe(true);
-    // No defaultOutputConfigEffort configured on CONFIG -> absent on the route.
-    expect(t.defaultOutputConfigEffort).toBeUndefined();
   });
 
-  test("defaultOutputConfigEffort rides the route when configured", () => {
+  test("provider default rides the reasoning capability when configured", () => {
     const t = route(
       metaConfig(true, "high"),
       new Catalog([]),
       parseCanonicalId(`meta.anthropic.global.${LIVE_MODEL}`),
     );
-    expect(t.defaultOutputConfigEffort).toBe("high");
+    expect(t.reasoning?.defaultEffort).toBe("high");
   });
 
-  test("capability flags default off when omitted from the provider config", () => {
+  test("legacy mapping flag off → thinkingDisabled passthrough on the capability", () => {
     const t = route(
       CONFIG_NO_MAP,
       new Catalog([]),
       parseCanonicalId(`meta.anthropic.global.${LIVE_MODEL}`),
     );
-    expect(t.passthroughOutputConfig).toBe(true);
-    expect(t.mapThinkingDisabledToLow).toBeUndefined();
+    expect(t.reasoning?.wire).toBe("output_config");
+    expect(t.reasoning?.thinkingDisabled).toBe("passthrough");
   });
 
   test("buildAnthropicHeaders emits x-api-key for Meta", () => {

@@ -486,15 +486,29 @@ when wiring or debugging a provider.
   reads (subtracted at the emitter, streaming and JSON alike). Converse /
   passthrough are already exclusive and unchanged.
 - **Reasoning-effort controls:** the inbound proxy extension
-  `ccpp_reasoning_effort` (ladder `low|medium|high|xhigh|max`; invalid values
-  logged + ignored) is ALWAYS stripped from outbound bodies. On Path M/zaiWire
-  it maps to z.ai `reasoning_effort` as before. On Path P targets with
-  `passthroughOutputConfig: true` (Meta) it maps to `output_config.effort`;
-  precedence is client `output_config.effort` > `ccpp_reasoning_effort` >
-  thinking-disabled→`low` rewrite (`mapThinkingDisabledToLow`) >
-  `defaultOutputConfigEffort` (new optional provider field, same condition;
-  a misplaced value earns a load warning). Providers without the flag are
-  unchanged (`ccpp_reasoning_effort` simply stripped).
+  `ccpp_reasoning_effort` (full ladder `minimal|low|medium|high|xhigh|max`;
+  invalid values rejected 400, never silently ignored) is never forwarded
+  as-is. External providers use their resolved `reasoning` capability
+  (`src/effort.ts`: explicit provider `reasoning` block, else legacy
+  `passthroughOutputConfig` / `zaiWire` flags, else `wire: "none"`):
+  `anthropic_reasoning_effort` (DeepSeek anthropic wire) emits top-level
+  `reasoning_effort` via the map minimal→low, low→low, medium→high,
+  high→high, xhigh→max, max→max, passes `thinking` verbatim, and removes
+  `output_config` + `ccpp_reasoning_effort`; `output_config` keeps other
+  fields, map identity low..max with minimal→low, and `thinkingDisabled:
+  "to-low"` (legacy `mapThinkingDisabledToLow`) rewrites
+  `thinking:{type:"disabled"}` to `output_config.effort:"low"` unless an
+  explicit effort exists; `openai_reasoning_effort` (z.ai `zaiWire`) maps
+  with the same DeepSeek map onto OpenAI `reasoning_effort`
+  (`reasoningEffortModels` gating and preserved-thinking/disabled policy
+  unchanged); `wire: "none"` rejects explicit `ccpp_reasoning_effort` or a
+  valid-ladder `output_config.effort` with 400 naming the provider while
+  `output_config` non-effort fields keep stripping. Precedence: client
+  `output_config.effort` > `ccpp_reasoning_effort` > thinking-disabled
+  `to-low` rewrite > inbound-key `defaultEffort` > provider
+  `reasoning.defaultEffort` (legacy `defaultOutputConfigEffort`).
+  Bedrock targets (Paths C/P/M) keep native field behavior and reject
+  `ccpp_reasoning_effort` with 400 everywhere.
 - **Token optimization (`tokenOptimization` config block, opt-in, default
   off):** threshold-triggered deterministic context pruning
   (`src/paths/context-optimizer.ts`) on the message path only (never

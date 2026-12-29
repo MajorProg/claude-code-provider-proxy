@@ -151,7 +151,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/paths/mantle.ts",
-    lines: "454,458",
+    lines: "448,452",
     reason:
       'The content-block mapper\'s `default` arm: assertNever(block, "AnthropicBlock.type"). ' +
       "Unreachable BY CONSTRUCTION — validateInboundBlock rejects unknown types with a 400 " +

@@ -98,8 +98,6 @@ function metaRoute(
     externalAnthropic: true,
     credentialScope: "meta",
     ...(reasoning !== undefined ? { reasoning } : {}),
-    ...(opts.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
-    ...(opts.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
   };
 }
 

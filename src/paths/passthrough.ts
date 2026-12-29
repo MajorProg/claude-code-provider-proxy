@@ -40,10 +40,10 @@ import {
  *   - `output_config` — Anthropic structured-output/format config, unsupported
  *     by Bedrock and most external providers (rejected as
  *     `output_config.format`); dropping it falls back to normal free-form
- *     output. EXCEPTION: a provider that live-verifies `output_config` support
- *     (e.g. Meta Model API, where `output_config.effort` sets the reasoning
- *     effort) opts in via `passthroughOutputConfig`; for those the field is
- *     forwarded instead of stripped. Default = strip.
+ *     output. EXCEPTION: a provider whose resolved reasoning capability wire
+ *     is `output_config` (explicit block or legacy `passthroughOutputConfig`)
+ *     accepts the field; for those it is forwarded instead of stripped.
+ *     Default = strip.
  *
  * Same rationale as the `anthropic-beta` header drop: unconditional removal
  * rather than a maintained allowlist, since none of the default passthrough

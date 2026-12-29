@@ -662,6 +662,8 @@ describe("Path M — openai_reasoning_effort wire", () => {
     ];
     for (const [client, wire] of cases) {
       const mock = fixtureMock("openai-text.json");
+      let called = false;
+      let effective: ReasoningEffort | undefined;
       try {
         const res = await handleMantleMessages(
           target,
@@ -681,6 +683,13 @@ describe("Path M — openai_reasoning_effort wire", () => {
               { role: "user", content: "second" },
             ],
           }),
+          undefined,
+          {
+            onEffectiveEffort: (effort) => {
+              called = true;
+              effective = effort;
+            },
+          },
         );
         expect(res.status).toBe(200);
         expect(res.headers.get("x-ccpp-upstream-request-id")).toBe("req_abc-123");
@@ -692,6 +701,9 @@ describe("Path M — openai_reasoning_effort wire", () => {
         const messages = sent.messages as Array<{ role: string; reasoning_content?: string }>;
         const assistant = messages.find((m) => m.role === "assistant");
         expect(assistant?.reasoning_content).toBe("plan");
+        // Matching reasoningEffortModels model: callback reports the emitted value.
+        expect(called).toBe(true);
+        expect(effective).toBe(wire);
       } finally {
         mock.restore();
       }
@@ -701,17 +713,29 @@ describe("Path M — openai_reasoning_effort wire", () => {
   test("zaiWire: disabled thinking forwarded on optional model; reasoning_effort gated by model patterns", async () => {
     const optional = targetFor(CONFIG, "zai.openai.global.glm-5-turbo");
     const mock = fixtureMock("openai-text.json");
+    let called = false;
+    let effective: ReasoningEffort | undefined;
     try {
       const res = await handleMantleMessages(
         optional,
         "test-zai-key",
         openaiRequest({ thinking: { type: "disabled" }, ccpp_reasoning_effort: "high" }),
+        undefined,
+        {
+          onEffectiveEffort: (effort) => {
+            called = true;
+            effective = effort;
+          },
+        },
       );
       expect(res.status).toBe(200);
       const sent = sentBody(mock);
       expect(sent.thinking).toEqual({ type: "disabled" });
       // glm-5-turbo is outside reasoningEffortModels (^glm-5.[2-9]) -> no effort.
       expect("reasoning_effort" in sent).toBe(false);
+      // Nothing was emitted on the wire, so effective effort is undefined.
+      expect(called).toBe(true);
+      expect(effective).toBeUndefined();
     } finally {
       mock.restore();
     }

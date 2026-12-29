@@ -13,7 +13,6 @@ import {
   type ExternalProviderConfig,
   externalProviderOrigin,
   hostForRegion,
-  type OutputConfigEffort,
   type ProxyConfig,
   type RegionKey,
   type ZaiWireConfig,
@@ -57,30 +56,11 @@ export interface RouteTarget {
   /** OpenAI strict function-calling opt-in (TC3); only set for external openai providers. */
   readonly strictTools?: boolean;
   /**
-   * Path P capability: forward the top-level `output_config` field instead of
-   * stripping it (only set for external anthropic providers that accept it —
-   * see ExternalProviderConfig.passthroughOutputConfig).
-   */
-  readonly passthroughOutputConfig?: boolean;
-  /**
-   * Path P capability: rewrite a client `thinking: {type: "disabled"}` to
-   * `output_config.effort: "low"` for endpoints that reject disabled
-   * reasoning (see ExternalProviderConfig.mapThinkingDisabledToLow).
-   */
-  readonly mapThinkingDisabledToLow?: boolean;
-  /**
    * Path P capability: strip fields Meta-style endpoints reject from
    * server-side `web_search_*` tools and drop unsupported `web_fetch_*`
    * server tools (see ExternalProviderConfig.sanitizeUnsupportedServerTools).
    */
   readonly sanitizeUnsupportedServerTools?: boolean;
-  /**
-   * Path P capability: default `output_config.effort` injected when the client
-   * set neither `output_config.effort` nor `ccpp_reasoning_effort`. Only set
-   * for external anthropic providers with `passthroughOutputConfig: true`
-   * (see ExternalProviderConfig.defaultOutputConfigEffort).
-   */
-  readonly defaultOutputConfigEffort?: OutputConfigEffort;
   /**
    * True for a *third-party* Anthropic-compatible provider (an external
    * `type: "anthropic"` entry such as DeepSeek or z.ai), false/absent for the
@@ -306,13 +286,8 @@ function routeExternal(config: ProxyConfig, id: CanonicalId): RouteTarget {
       ...(provider.reasoning !== undefined ? { reasoning: provider.reasoning } : {}),
       // cloneOf ?? provider lands with clone providers (Task 3.4).
       credentialScope: id.provider,
-      ...(provider.passthroughOutputConfig ? { passthroughOutputConfig: true } : {}),
-      ...(provider.mapThinkingDisabledToLow ? { mapThinkingDisabledToLow: true } : {}),
       ...(provider.sanitizeUnsupportedServerTools ? { sanitizeUnsupportedServerTools: true } : {}),
       ...(contextWindowTokens !== undefined ? { contextWindowTokens } : {}),
-      ...(provider.passthroughOutputConfig && provider.defaultOutputConfigEffort
-        ? { defaultOutputConfigEffort: provider.defaultOutputConfigEffort }
-        : {}),
       credentials: usable,
     });
   }
