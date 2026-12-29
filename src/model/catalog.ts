@@ -23,7 +23,8 @@ import {
 import { ConfigError, ModelNotFoundError } from "../errors.ts";
 import { errorMessage, logger } from "../logging/logger.ts";
 import { resolveSecret } from "../secrets.ts";
-import { type Backend, isAnthropic } from "./canonical-id.ts";
+import { isBlockedCanonicalId } from "./blocklist.ts";
+import { type Backend, formatCanonicalId, isAnthropic } from "./canonical-id.ts";
 
 /** Timeout for a single discovery HTTP request (bounds startup/refresh hangs). */
 const DISCOVERY_TIMEOUT_MS = 15_000;
@@ -732,7 +733,32 @@ export async function discoverExternalCatalog(
       }
     }),
   );
-  return { models: out, statuses };
+  return { models: filterBlockedModels(out, config.blockedModels), statuses };
+}
+
+/**
+ * Filter models matched by `config.blockedModels` out of a discovery result
+ * (R2): blocked models never enter the Catalog, so listings (/v1/models,
+ * /status.json) and counts omit them. The canonical id is constructed exactly
+ * as the router's `formatCanonicalId` does.
+ */
+function filterBlockedModels(
+  models: readonly DiscoveredModel[],
+  blockedModels: readonly string[] | undefined,
+): DiscoveredModel[] {
+  if (blockedModels === undefined || blockedModels.length === 0) return [...models];
+  return models.filter(
+    (m) =>
+      !isBlockedCanonicalId(
+        formatCanonicalId({
+          provider: m.provider,
+          backend: m.backend,
+          profilePrefix: m.regionKey,
+          nativeModelId: m.nativeModelId,
+        }),
+        blockedModels,
+      ),
+  );
 }
 
 /** Key used to look up a discovered model. */
@@ -856,7 +882,7 @@ export async function discoverCatalog(
   const external = await discoverExternalCatalog(config, backoff);
   all.push(...external.models);
   sources.push(...external.statuses);
-  return new Catalog(all, sources);
+  return new Catalog(filterBlockedModels(all, config.blockedModels), sources);
 }
 
 /**

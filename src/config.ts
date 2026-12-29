@@ -26,6 +26,7 @@ import {
 } from "./auth/inbound.ts";
 import { REASONING_EFFORT_LADDER, type ReasoningEffort } from "./effort.ts";
 import { ConfigError } from "./errors.ts";
+import { compileModelBlocklist, isBlockedCanonicalId } from "./model/blocklist.ts";
 import { type CanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
 import {
   FILE_REF_SENTINEL,
@@ -1034,6 +1035,14 @@ export interface ProxyConfig {
    */
   readonly virtualModels?: Readonly<Record<string, readonly string[]>>;
   /**
+   * Canonical-id glob blocklist (R2): `*` any sequence, `?` one character,
+   * anchored full-string, case-sensitive. A matching id never routes (404
+   * `Model "<id>" is blocked by configuration`), is filtered from virtual-tier
+   * candidates (reason "blocked by policy") and discovered-model listings.
+   * Optional; an empty array is allowed. Frozen after validation.
+   */
+  readonly blockedModels?: readonly string[];
+  /**
    * Session-sticky candidate affinity for virtual tiers (default TRUE):
    * a session's last successfully served candidate is ordered first on the
    * next request (prompt-cache prefix preservation), with full failover
@@ -1893,6 +1902,28 @@ function validateLogging(raw: unknown, ctx: ValidationContext): LoggingConfig {
 }
 
 /**
+ * Validate the optional `blockedModels` block (R2). Structural errors fail
+ * fast: the block must be an array of non-empty strings, and each glob is
+ * compiled (≤ 256 chars) so an invalid pattern is rejected with a
+ * `config.blockedModels[i]` message. The validated array is frozen so the
+ * compiled-matcher cache can key on its identity.
+ */
+function validateBlockedModels(
+  raw: unknown,
+  ctx: ValidationContext,
+): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  assert(Array.isArray(raw), "config.blockedModels must be an array");
+  const decoded = raw.map((entry, index) => {
+    assert(typeof entry === "string", `config.blockedModels[${index}] must be a non-empty string`);
+    return decodeMarkers(entry, ctx.table);
+  });
+  const frozen = Object.freeze(decoded);
+  compileModelBlocklist(frozen); // validates non-empty / max length (ConfigError)
+  return frozen;
+}
+
+/**
  * Validate the optional `virtualModels` block (docs/VIRTUAL_MODELS.md). Missing-info
  * tolerant: an entry is DROPPED (not fatal) when it is not a string, fails
  * `parseCanonicalId`, or nests a `virtual.` id; a tier left empty is dropped;
@@ -2139,6 +2170,7 @@ function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyC
       ? undefined
       : validateBedrockProvider(raw.providers.bedrock, ctx);
   const external = validateExternalProviders(raw.providers, ctx);
+  const blockedModels = validateBlockedModels(raw.blockedModels, ctx);
   const virtualModels = validateVirtualModels(raw.virtualModels, ctx);
   const experiments = validateExperiments(raw.experiments, virtualModels, ctx);
 
@@ -2170,6 +2202,7 @@ function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyC
     // Sticky affinity defaults ON; only an explicit `false` disables it.
     stickySessions: raw.stickySessions !== false,
     ...(tokenOptimization !== undefined ? { tokenOptimization } : {}),
+    ...(blockedModels !== undefined ? { blockedModels } : {}),
     ...(virtualModels !== undefined ? { virtualModels } : {}),
     ...(experiments !== undefined ? { experiments } : {}),
   };
@@ -2273,6 +2306,8 @@ async function configFromText(
   for (const w of expWarnings) console.warn(`config: ${w}`);
   const optimizerWarnings = tokenOptimizationWarnings(validated);
   for (const w of optimizerWarnings) console.warn(`config: ${w}`);
+  const blockedWarnings = blockedModelWarnings(validated);
+  for (const w of blockedWarnings) console.warn(`config: ${w}`);
   // The 0.0.0.0 bind warning was already logged by validateServer; it is
   // surfaced here too so /status.json, /api/config/status, and doctor see it.
   const hostWarnings = serverHostWarnings(validated);
@@ -2284,6 +2319,7 @@ async function configFromText(
     ...misplaced,
     ...expWarnings,
     ...optimizerWarnings,
+    ...blockedWarnings,
     ...vmWarnings,
   ];
   if (missing.size > 0) {
@@ -2391,6 +2427,44 @@ function droppedVirtualEntryWarnings(
       if (typeof decoded === "string" && kept.includes(decoded)) continue;
       const label = typeof decoded === "string" ? `"${decoded}"` : JSON.stringify(decoded);
       warnings.push(`virtualModels["${tier}"] dropped unusable entry ${label}`);
+    }
+  }
+  return warnings;
+}
+
+/**
+ * Load warnings for `blockedModels` interactions (non-fatal): a virtualModels
+ * tier that references a blocked candidate, and a blocked glob that matches a
+ * configured provider's canonical prefix (every model of that provider is
+ * blocked). Emitted by {@link configFromText} into `loadWarnings`.
+ */
+function blockedModelWarnings(config: ProxyConfig): string[] {
+  const globs = config.blockedModels;
+  if (globs === undefined || globs.length === 0) return [];
+  const warnings: string[] = [];
+  for (const [tier, entries] of Object.entries(config.virtualModels ?? {})) {
+    for (const entry of entries) {
+      if (isBlockedCanonicalId(entry, globs)) {
+        warnings.push(`blockedModels: virtualModels["${tier}"] references blocked "${entry}"`);
+      }
+    }
+  }
+  const matchesProvider = (prefixes: readonly string[]): boolean =>
+    prefixes.some((prefix) => isBlockedCanonicalId(prefix, globs));
+  for (const [key, provider] of Object.entries(config.providers.external)) {
+    const backend = provider.type === "anthropic" ? "anthropic" : "openai";
+    const profilePrefixes = provider.regions ? Object.keys(provider.regions) : ["global"];
+    if (matchesProvider(profilePrefixes.map((prefix) => `${key}.${backend}.${prefix}.`))) {
+      warnings.push(`blockedModels matches provider "${key}"`);
+    }
+  }
+  if (config.providers.bedrock !== undefined) {
+    const prefixes: string[] = [];
+    for (const region of config.regions) {
+      prefixes.push(`bedrock.converse.${region.key}.`, `bedrock.mantle.${region.key}.`);
+    }
+    if (matchesProvider(prefixes)) {
+      warnings.push('blockedModels matches provider "bedrock"');
     }
   }
   return warnings;
@@ -2986,6 +3060,8 @@ export function serializeConfig(
     // Tier lists round-trip verbatim (model ids are not secrets; availability
     // filtering happens at routing time, never at serialization).
     ...(config.virtualModels ? { virtualModels: config.virtualModels } : {}),
+    // Blocklist globs round-trip verbatim (operator routing policy, not secrets).
+    ...(config.blockedModels ? { blockedModels: config.blockedModels } : {}),
     // Sticky affinity defaults ON: only an explicit `false` is written, so an
     // unchanged config round-trips byte-identical.
     ...(config.stickySessions === false ? { stickySessions: false } : {}),

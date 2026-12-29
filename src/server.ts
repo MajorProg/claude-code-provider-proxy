@@ -81,6 +81,7 @@ import {
   updateRequestContext,
 } from "./logging/request-context.ts";
 import { noteServing } from "./logging/serving-alert.ts";
+import { isBlockedCanonicalId } from "./model/blocklist.ts";
 import { formatCanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
 import {
   type Catalog,
@@ -1295,9 +1296,9 @@ function handleRegistryJson({ config, catalogManager }: RouteContext): Response 
 }
 
 function handleModelsList({ config, catalogManager }: RouteContext): Response {
-  const data = catalogManager
-    .current()
-    .models.map((m) => ({
+  const catalog = catalogManager.current();
+  const models = catalog.models
+    .map((m) => ({
       id: formatCanonicalId({
         provider: m.provider,
         backend: m.backend,
@@ -1305,20 +1306,21 @@ function handleModelsList({ config, catalogManager }: RouteContext): Response {
         nativeModelId: m.nativeModelId,
       }),
     }))
-    .concat(
-      // Virtual tiers are listed as addressable ids, each annotated with the
-      // candidate it currently resolves to (null = nothing available now).
-      virtualTierStatuses(config, catalogManager.current()).map((t) => ({
-        id: formatCanonicalId({
-          provider: VIRTUAL_PROVIDER,
-          backend: "anthropic",
-          profilePrefix: "global",
-          nativeModelId: t.name,
-        }),
-        aliasOf: t.resolution,
-      })),
-    )
-    .sort((a, b) => a.id.localeCompare(b.id));
+    .filter((m) => !isBlockedCanonicalId(m.id, config.blockedModels));
+  const tiers = virtualTierStatuses(config, catalog)
+    .map((t) => ({
+      id: formatCanonicalId({
+        provider: VIRTUAL_PROVIDER,
+        backend: "anthropic",
+        profilePrefix: "global",
+        nativeModelId: t.name,
+      }),
+      aliasOf: t.resolution,
+    }))
+    // A blocked tier id is omitted; blocked candidates were already excluded
+    // from `resolution` by virtualTierStatuses.
+    .filter((t) => !isBlockedCanonicalId(t.id, config.blockedModels));
+  const data = models.concat(tiers).sort((a, b) => a.id.localeCompare(b.id));
   return Response.json({ data });
 }
 

@@ -20,7 +20,13 @@ import {
 } from "./config.ts";
 import { ModelNotFoundError, ProviderDisabledError, UnsupportedProviderError } from "./errors.ts";
 import { errorMessage } from "./logging/logger.ts";
-import { type CanonicalId, isAnthropic, parseCanonicalId } from "./model/canonical-id.ts";
+import { isBlockedCanonicalId } from "./model/blocklist.ts";
+import {
+  type CanonicalId,
+  formatCanonicalId,
+  isAnthropic,
+  parseCanonicalId,
+} from "./model/canonical-id.ts";
 import { type Catalog, resolveInvocationId } from "./model/catalog.ts";
 
 /** Which translation path handles the request (DESIGN §6). */
@@ -465,6 +471,12 @@ export function routeCandidates(
   const sources: string[] = [];
   const reasons: (string | undefined)[] = [];
   for (const entry of entries) {
+    // Blocked candidates are skipped before any routing/catalog work and
+    // recorded with the stable "blocked by policy" reason.
+    if (isBlockedCanonicalId(entry, config.blockedModels)) {
+      reasons.push("blocked by policy");
+      continue;
+    }
     try {
       const parsed = parseCanonicalId(entry);
       targets.push(routeCandidate(config, catalog, parsed));
@@ -532,6 +544,12 @@ export function virtualTierStatuses(config: ProxyConfig, catalog: Catalog): Virt
  *   target region/backend, or cannot be invoked there.
  */
 export function route(config: ProxyConfig, catalog: Catalog, id: CanonicalId): RouteTarget {
+  // Blocklist enforcement (R2) comes first: a blocked canonical id is a clean
+  // 404 regardless of provider/backend/catalog state.
+  const canonicalId = formatCanonicalId(id);
+  if (isBlockedCanonicalId(canonicalId, config.blockedModels)) {
+    throw new ModelNotFoundError(`Model "${canonicalId}" is blocked by configuration`);
+  }
   // Virtual tiers expand to their first available candidate.
   if (id.provider === VIRTUAL_PROVIDER) return routeVirtual(config, catalog, id);
   // External providers are driven by config provider `type`, not the model string.

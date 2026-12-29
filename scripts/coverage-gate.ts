@@ -110,18 +110,19 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "942,988,1071,1565-1567,2355,2359-2361,2363,2365-2371,2373-2379,2382-2395,2398," +
-      "2407-2421,2423-2424,2427,2432-2436,2438-2441,2444-2445,2449,2451-2453,2459,2461-2464",
+      "943,989,1072,1567-1569,2357,2361-2363,2365,2367-2373,2375-2381,2384-2397,2400," +
+      "2409-2423,2425-2426,2429,2434-2438,2440-2443,2446-2447,2451,2453-2455,2461," +
+      "2463-2466",
     funcs: 4,
     reason:
-      "Line-scoped defensive/child-only guards only: line 942 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 943 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 988 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 989 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1071 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1072 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "1565-1567 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2355-2464 are main(), the nested " +
+      "1567-1569 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2357-2466 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts), which carries no in-process line coverage. The 4 permitted " +
@@ -170,7 +171,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/model/catalog.ts",
-    lines: "931,935-937",
+    lines: "957,961-963",
     reason:
       "CatalogManager.refresh()'s catch block: discoverCatalog is documented and tested to " +
       "NEVER throw — every bedrock region and external provider failure is caught inside " +

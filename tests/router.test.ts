@@ -16,7 +16,7 @@ import {
   createHttpDiscoveryClient,
   type DiscoveredModel,
 } from "../src/model/catalog.ts";
-import { route } from "../src/router.ts";
+import { route, routeCandidates, virtualTierStatuses } from "../src/router.ts";
 import { awsCreds, describeLive } from "./helpers/live.ts";
 
 const CONFIG: ProxyConfig = validateConfig({
@@ -223,5 +223,192 @@ describe("route() claudeFallbackToMantle", () => {
       ModelNotFoundError,
     );
     expect(() => route(fbConfig(true), new Catalog([]), id)).toThrow(ModelNotFoundError);
+  });
+});
+
+// ── blockedModels glob enforcement (R2) ──────────────────────────────────────
+// Hermetic: fixed Catalog + validateConfig, no live discovery.
+
+function blockedConfig(overrides?: {
+  blockedModels?: string[];
+  virtualModels?: Record<string, string[]>;
+}): ProxyConfig {
+  return validateConfig({
+    server: { host: "127.0.0.1", port: 8787 },
+    inboundAuth: { keys: ["test"] },
+    primaryRegion: "us",
+    profilePreference: "global",
+    refreshIntervalMinutes: 60,
+    claudeFallbackToMantle: false,
+    regions: [{ key: "us", awsRegion: "us-east-1" }],
+    providers: {
+      bedrock: {
+        credential: "bedrock-api-key-test",
+        hosts: {
+          converse: "bedrock-runtime.{region}.amazonaws.com",
+          mantle: "bedrock-mantle.{region}.api.aws",
+          control: "bedrock.{region}.amazonaws.com",
+        },
+      },
+      meta: {
+        type: "anthropic",
+        credential: "meta-key",
+        auth: "x-api-key",
+        baseUrl: "https://api.meta.ai",
+        countTokens: true,
+        modelsUrl: "https://api.meta.ai/v1/models",
+      },
+      deepseek: {
+        type: "anthropic",
+        credential: "deepseek-key",
+        auth: "x-api-key",
+        baseUrl: "https://api.deepseek.com/anthropic",
+        countTokens: true,
+        modelsUrl: "https://api.deepseek.com/v1/models",
+      },
+    },
+    ...(overrides?.blockedModels !== undefined
+      ? { blockedModels: overrides.blockedModels }
+      : { blockedModels: ["meta.*", "*muse-ember*"] }),
+    ...(overrides?.virtualModels !== undefined ? { virtualModels: overrides.virtualModels } : {}),
+    logging: { enabled: false },
+    chatPage: { enabled: false },
+  });
+}
+
+const NOVA: DiscoveredModel = {
+  provider: "bedrock",
+  awsRegion: "us-east-1",
+  regionKey: "us",
+  backend: "converse",
+  nativeModelId: NONCLAUDE_MODEL,
+  isAnthropic: false,
+  supportsOnDemand: true,
+  profiles: [],
+  streaming: true,
+};
+
+describe("route() blockedModels", () => {
+  test("a blocked canonical id throws ModelNotFoundError with the block message", () => {
+    const id = parseCanonicalId("meta.anthropic.global.muse-ember-1.1");
+    try {
+      route(blockedConfig(), new Catalog([]), id);
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ModelNotFoundError);
+      expect(err instanceof Error ? err.message : "").toBe(
+        'Model "meta.anthropic.global.muse-ember-1.1" is blocked by configuration',
+      );
+      expect((err as ModelNotFoundError).status).toBe(404);
+    }
+  });
+
+  test("a non-matching model still routes normally", () => {
+    const config = blockedConfig({ blockedModels: ["meta.anthropic.global.muse-ember*"] });
+    const t = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("deepseek.anthropic.global.deepseek-chat"),
+    );
+    expect(t.provider).toBe("deepseek");
+    expect(t.translationPath).toBe("passthrough");
+    const unblockedMeta = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("meta.anthropic.global.muse-spark-1.3"),
+    );
+    expect(unblockedMeta.provider).toBe("meta");
+  });
+
+  test("'?' single-char glob blocks via route()", () => {
+    const config = blockedConfig({ blockedModels: ["deepseek.anthropic.global.deepseek-flas?"] });
+    expect(() =>
+      route(config, new Catalog([]), parseCanonicalId("deepseek.anthropic.global.deepseek-flash")),
+    ).toThrow(ModelNotFoundError);
+    const other = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("deepseek.anthropic.global.deepseek-chat"),
+    );
+    expect(other.provider).toBe("deepseek");
+  });
+
+  test("a blocked Bedrock model is rejected before catalog lookup", () => {
+    const config = blockedConfig({ blockedModels: ["bedrock.converse.us.*"] });
+    expect(() =>
+      route(
+        config,
+        new Catalog([NOVA]),
+        parseCanonicalId(`bedrock.converse.us.${NONCLAUDE_MODEL}`),
+      ),
+    ).toThrow('Model "bedrock.converse.us.amazon.nova-lite-v1:0" is blocked by configuration');
+  });
+});
+
+describe("routeCandidates() / virtualTierStatuses() blockedModels", () => {
+  test("blocked tier candidate is skipped with reason 'blocked by policy'", () => {
+    const config = blockedConfig({
+      blockedModels: ["meta.*"],
+      virtualModels: {
+        "sonnet-like": [
+          "meta.anthropic.global.muse-ember-1.1",
+          "deepseek.anthropic.global.deepseek-chat",
+        ],
+      },
+    });
+    const expansion = routeCandidates(config, new Catalog([]), [
+      "meta.anthropic.global.muse-ember-1.1",
+      "deepseek.anthropic.global.deepseek-chat",
+    ]);
+    expect(expansion.sources).toEqual(["deepseek.anthropic.global.deepseek-chat"]);
+    expect(expansion.targets[0]?.provider).toBe("deepseek");
+    expect(expansion.reasons).toEqual(["blocked by policy", undefined]);
+
+    const statuses = virtualTierStatuses(config, new Catalog([]));
+    expect(statuses[0]?.available).toEqual(["deepseek.anthropic.global.deepseek-chat"]);
+    expect(statuses[0]?.reasons[0]).toBe("blocked by policy");
+    expect(statuses[0]?.resolution).toBe("deepseek.anthropic.global.deepseek-chat");
+    expect(statuses[0]?.candidates).toEqual([
+      "meta.anthropic.global.muse-ember-1.1",
+      "deepseek.anthropic.global.deepseek-chat",
+    ]);
+  });
+
+  test("a tier whose only candidate is blocked resolves to nothing and routes to a 404", () => {
+    const config = blockedConfig({
+      blockedModels: ["meta.*"],
+      virtualModels: { "meta-only": ["meta.anthropic.global.muse-ember-1.1"] },
+    });
+    const statuses = virtualTierStatuses(config, new Catalog([]));
+    expect(statuses[0]?.available).toEqual([]);
+    expect(statuses[0]?.resolution).toBeNull();
+    expect(statuses[0]?.reasons[0]).toBe("blocked by policy");
+    try {
+      route(config, new Catalog([]), parseCanonicalId("virtual.anthropic.global.meta-only"));
+      expect.unreachable();
+    } catch (err) {
+      expect(err).toBeInstanceOf(ModelNotFoundError);
+      const msg = err instanceof Error ? err.message : "";
+      expect(msg).toContain("meta-only");
+      expect(msg).toContain("blocked by policy");
+    }
+  });
+
+  test("a tier resolves to the next unblocked candidate", () => {
+    const config = blockedConfig({
+      blockedModels: ["meta.*"],
+      virtualModels: {
+        "sonnet-like": [
+          "meta.anthropic.global.muse-ember-1.1",
+          "deepseek.anthropic.global.deepseek-chat",
+        ],
+      },
+    });
+    const t = route(
+      config,
+      new Catalog([]),
+      parseCanonicalId("virtual.anthropic.global.sonnet-like"),
+    );
+    expect(t.provider).toBe("deepseek");
   });
 });

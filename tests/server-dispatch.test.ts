@@ -611,3 +611,92 @@ describe("log routes: traversal, malformed escapes, single-row reads, yields", (
     expect(html).toContain("window.esc(o.limitBytes)");
   });
 });
+
+describe("GET /v1/models — blockedModels filtering (R2)", () => {
+  const metaModel: DiscoveredModel = {
+    provider: "meta",
+    awsRegion: "",
+    regionKey: "global",
+    backend: "anthropic",
+    nativeModelId: "muse-ember-1.1",
+    isAnthropic: true,
+    supportsOnDemand: true,
+    profiles: [],
+    streaming: true,
+  };
+
+  function blockedRuntime(blockedModels: string[]): Runtime {
+    const config = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: [KEY] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "long-term-secret",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+            control: "bedrock.{region}.amazonaws.com",
+          },
+        },
+        meta: {
+          type: "anthropic",
+          credential: "meta-key",
+          auth: "x-api-key",
+          baseUrl: "https://api.meta.ai",
+          modelsUrl: "https://api.meta.ai/v1/models",
+        },
+      },
+      blockedModels,
+      virtualModels: {
+        "sonnet-like": [
+          "meta.anthropic.global.muse-ember-1.1",
+          "bedrock.converse.us.amazon.nova-lite-v1:0",
+        ],
+      },
+      logging: { enabled: false, dir: "./logs", systemDir: "system", sessionDir: "sessions" },
+      chatPage: { enabled: false },
+    });
+    const catalog = new Catalog([novaModel, metaModel]);
+    const runtime = {
+      config,
+      tokenProvider: async () => "test-bearer",
+      catalogManager: { current: () => catalog, stop: () => {} },
+      logStore: { isEnabled: () => false, captureActive: () => false },
+    };
+    return runtime as unknown as Runtime;
+  }
+
+  test("/v1/models omits blocked models and resolves a tier past a blocked candidate", async () => {
+    const handler = createFetchHandler(
+      () => blockedRuntime(["meta.*"]),
+      async () => undefined,
+    );
+    const res = await handler(new Request("http://localhost/v1/models", { method: "GET" }));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      data?: Array<{ id: string; aliasOf?: string | null }>;
+    };
+    const ids = (json.data ?? []).map((m) => m.id);
+    expect(ids).not.toContain("meta.anthropic.global.muse-ember-1.1");
+    expect(ids).toContain("bedrock.converse.us.amazon.nova-lite-v1:0");
+    const tier = (json.data ?? []).find((m) => m.id === "virtual.anthropic.global.sonnet-like");
+    expect(tier?.aliasOf).toBe("bedrock.converse.us.amazon.nova-lite-v1:0");
+  });
+
+  test("/v1/models omits a virtual tier whose own id is blocked", async () => {
+    const handler = createFetchHandler(
+      () => blockedRuntime(["meta.*", "virtual.anthropic.global.sonnet-like"]),
+      async () => undefined,
+    );
+    const res = await handler(new Request("http://localhost/v1/models", { method: "GET" }));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { data?: Array<{ id: string }> };
+    const ids = (json.data ?? []).map((m) => m.id);
+    expect(ids).not.toContain("virtual.anthropic.global.sonnet-like");
+  });
+});

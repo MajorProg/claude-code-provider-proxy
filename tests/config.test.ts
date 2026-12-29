@@ -1781,3 +1781,146 @@ describe("loadConfig — token-optimizer A/B knobs warn (non-fatal)", () => {
     expect(cfg.loadWarnings?.[1]).toContain("all zero");
   });
 });
+
+// blockedModels (R2): config validation + load warnings.
+describe("validateConfig — blockedModels", () => {
+  test("accepts a glob list, freezes it, and round-trips through serializeConfig", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      blockedModels: ["meta.*", "*muse-ember*"],
+    });
+    expect(cfg.blockedModels).toEqual(["meta.*", "*muse-ember*"]);
+    expect(Object.isFrozen(cfg.blockedModels)).toBe(true);
+    const round = serializeConfig(cfg);
+    expect(round.blockedModels).toEqual(["meta.*", "*muse-ember*"]);
+    const again = validateConfig(structuredClone(round));
+    expect(again.blockedModels).toEqual(["meta.*", "*muse-ember*"]);
+  });
+
+  test("an empty array is allowed and stays distinct from absent", () => {
+    const empty = validateConfig({ ...structuredClone(VALID_RAW), blockedModels: [] });
+    expect(empty.blockedModels).toEqual([]);
+    expect(serializeConfig(empty).blockedModels).toEqual([]);
+    const absent = validateConfig(structuredClone(VALID_RAW));
+    expect(absent.blockedModels).toBeUndefined();
+    expect("blockedModels" in serializeConfig(absent)).toBe(false);
+  });
+
+  test("invalid type or element fails fast with a config.blockedModels[i] message", () => {
+    expect(() =>
+      validateConfig({ ...structuredClone(VALID_RAW), blockedModels: "meta.*" }),
+    ).toThrow(ConfigError);
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), blockedModels: [42] })).toThrow(
+      /config\.blockedModels\[0\]/,
+    );
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), blockedModels: [""] })).toThrow(
+      /config\.blockedModels\[0\]/,
+    );
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        blockedModels: ["a".repeat(257)],
+      }),
+    ).toThrow(/config\.blockedModels\[0\]/);
+  });
+});
+
+describe("loadConfig — blockedModels load warnings", () => {
+  test("warns when a virtualModels candidate is blocked", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-blocklist-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          blockedModels: ["meta.*"],
+          virtualModels: {
+            "sonnet-like": [
+              "meta.anthropic.global.muse-ember-1.1",
+              "deepseek.anthropic.global.deepseek-chat",
+            ],
+          },
+        }),
+      );
+      const cfg = await loadConfig(path, {});
+      const warnings = cfg.loadWarnings ?? [];
+      expect(warnings).toContain(
+        'blockedModels: virtualModels["sonnet-like"] references blocked "meta.anthropic.global.muse-ember-1.1"',
+      );
+      expect(warnings.some((w) => w.includes("deepseek.anthropic.global.deepseek-chat"))).toBe(
+        false,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("warns when a blocked pattern matches a configured provider prefix", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-blocklist-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      const raw = structuredClone(VALID_RAW);
+      (raw.providers as Record<string, unknown>).meta = {
+        type: "anthropic",
+        credential: "meta-key",
+        auth: "x-api-key",
+        baseUrl: "https://api.meta.ai",
+        modelsUrl: "https://api.meta.ai/v1/models",
+      };
+      writeFileSync(path, JSON.stringify({ ...raw, blockedModels: ["meta.*"] }));
+      const cfg = await loadConfig(path, {});
+      expect(cfg.loadWarnings ?? []).toContain('blockedModels matches provider "meta"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("warns when a blocked pattern matches the bedrock provider prefix", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-blocklist-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          blockedModels: ["bedrock.converse.us.*"],
+        }),
+      );
+      const cfg = await loadConfig(path, {});
+      expect(cfg.loadWarnings ?? []).toContain('blockedModels matches provider "bedrock"');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("no blockedModels warning when nothing matches", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-blocklist-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          blockedModels: ["other.*"],
+          virtualModels: { "sonnet-like": ["deepseek.anthropic.global.deepseek-chat"] },
+        }),
+      );
+      const cfg = await loadConfig(path, {});
+      expect((cfg.loadWarnings ?? []).some((w) => w.includes("blockedModels"))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("invalid blockedModels in a config file fails loadConfig fast", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-blocklist-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(path, JSON.stringify({ ...structuredClone(VALID_RAW), blockedModels: [1] }));
+      await expect(loadConfig(path, {})).rejects.toThrow(ConfigError);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
