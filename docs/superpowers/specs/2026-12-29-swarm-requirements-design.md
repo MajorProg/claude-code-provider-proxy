@@ -10,27 +10,41 @@ routing/policy, reasoning-effort, context-limit, error-contract, measurement,
 security and operations guarantees from the proxy. This document turns the 26
 requirements into one shippable design.
 
-## Owner decisions (fixed)
+## Owner decisions (dated; not design decisions)
 
-| ID | Decision |
-|----|----------|
-| H1 | Keep the four existing virtual tiers (Meta/Ember removed everywhere) **and** add `ds-max` / `ds-high` / `ds-low` tiers backed by DeepSeek provider clones with provider-default effort. |
-| H2 | Legal gate 2026-12-27: no Meta/Ember lane. DeepSeek and z.ai stay (development under conditions). |
-| H3 | Native TLS in ccpp (`Bun.serve` `tls`), no Caddy. |
-| H4 | The agent builds and rolls to `.90` after the full gate is green (with image/config/secret backups + rollback tag + live verification). |
-| R4/R5/R7 | Full effort implementation including provider defaults/DeepSeek clones. |
-| R23 | Separate admin listener on its own port with TLS and its own admin credential; inference keys never authorize management. |
-| R12 | Exact `countTokens` only near a limit (estimate ≥ 90 % of an applicable limit); otherwise estimate, and always record estimate + upstream-reported input tokens for calibration. |
-| Approach | Layered branches/PRs on `main`, each with green DoD (100 % line/function coverage) + independent subagent review; one production rollout at the end. |
+| ID | Date | Decision |
+|----|------|----------|
+| H1 | 2026-12-29 | Keep the four existing virtual tiers (Meta/Ember removed everywhere) **and** add `ds-max` / `ds-high` / `ds-low` tiers backed by DeepSeek provider clones with provider-default effort. Selected option included the opus-like/fable-like candidates zai glm-5.4 first, deepseek-flash backup, eurouter kimi-k3.1-pro third — this third candidate extends the R2 mapping and is recorded as a dated Owner decision; compliance confirms legal basis under H2 before rollout. |
+| H2 | 2026-12-27 / 2026-12-29 | Legal gate: no Meta/Ember lane. DeepSeek and z.ai stay (development under conditions). |
+| H3 | 2026-12-29 | Native TLS in ccpp (`Bun.serve` `tls`), no Caddy. |
+| H4 | 2026-12-29 | The ccpp agent builds and rolls to `.90` **only** after the full gate is green, an independent review of the implementation delta, and the Owner's explicit go while the Owner is present. Preparation (runbook, declaration, file list) is allowed before that; no production change without the explicit go. |
+| R4/R5/R7 | 2026-12-29 | Full effort implementation including provider defaults/DeepSeek clones. |
+| R23 | 2026-12-29 | Separate admin listener on its own port with TLS and its own admin credential; inference keys never authorize management. |
+| R12 | 2026-12-29 | Exact `countTokens` only near a limit (estimate ≥ 90 % of an applicable limit); otherwise estimate, and always record estimate + upstream-reported input tokens for calibration. |
+| Approach | 2026-12-29 | Layered branches/PRs on `main`, each with green DoD (100 % line/function coverage) + independent subagent review; one production rollout at the end, gated by H4. |
+| Live probes | 2026-12-29 | Tests and live probes use DeepSeek flash only; every other model needs the Owner's personal approval. |
 
-## Hard rules (from handoff)
+## Hard rules (from handoff + #1055 constraints)
 
 1. No Meta/Ember lane, not primary and not fallback (enforced in config + `blockedModels`).
 2. Secrets only as file paths (`${NAME_FILE}`, mode 0600, read at call time), never as env values.
 3. No capture by default: no prompts, bodies, headers or credentials logged.
 4. TLS on every listener.
 5. No model IDs in `src/` (config/tests only).
-6. Owner decisions above govern rollout; build/rollout only after full green gate.
+6. No swarm role compiles, builds or rolls out ccpp; ccpp runs on `.90` and only there.
+7. A production rollout needs the explicit approval of the Owner in every case (H4).
+
+## Design decisions (made by the designer, not Owner decisions)
+
+Absent `reasoning` block on external provider = `wire: "none"` with explicit
+400; Bedrock keeps native stripping and rejects `ccpp_reasoning_effort`; admin
+without TLS only on loopback; `cloneOf` shares pool/cooldown via
+`credentialScope`; secret read-failure semantics; one telemetry/metrics owner;
+raw-inbound key-limit basis vs post-optimizer provider guard; all non-2xx
+statuses preserved, mid-stream errors excluded; `startListeners` seam with
+runtime-generated test certificates; metadata writer job shape; doctor
+`--config` flag; verified DeepSeek native id (`deepseek-flash`); log dir/file
+modes 0700/0600; docs are hand-maintained (no generator).
 
 ## Non-goals / anti-goals
 
@@ -174,29 +188,39 @@ export const REASONING_EFFORT_LADDER: readonly ReasoningEffort[] = ["minimal","l
 
 export type ReasoningWire = "none" | "output_config" | "anthropic_reasoning_effort" | "openai_reasoning_effort";
 
+/** Resolved capability: effortMap is complete (raw config may override a partial map; defaults fill the rest). */
 export interface ProviderReasoningConfig {
-  readonly wire: ReasoningWire;                      // declared capability
-  readonly effortMap?: Readonly<Partial<Record<ReasoningEffort, ReasoningEffort>>>; // canonical→wire level (null = reject)
+  readonly wire: ReasoningWire;
+  readonly effortMap: Readonly<Record<ReasoningEffort, ReasoningEffort>>;
   readonly defaultEffort?: ReasoningEffort;          // R5 provider default
-  readonly thinkingDisabled?: "passthrough" | "to-low" | "reject";
+  readonly thinkingDisabled: "passthrough" | "to-low" | "reject";
 }
 ```
 
 Raw provider field `reasoning: { wire, effortMap?, defaultEffort?, thinkingDisabled? }`
-on external providers. Built-in documented defaults by `wire` when the block is
-present (`effortMap` omitted):
+on external providers (`effortMap` raw type:
+`Readonly<Partial<Record<ReasoningEffort, ReasoningEffort>>>`, validated
+levels; resolved config fills the documented default map). Documented defaults
+by `wire` when the block is present (`effortMap` omitted):
+
+| Surface / provider | `wire` | effort map (canonical → wire) | `thinking` handling |
+|---|---|---|---|
+| DeepSeek anthropic (`api.deepseek.com/anthropic`) | `anthropic_reasoning_effort` | minimal→low, low→low, medium→high, high→high, xhigh→max, max→max | `thinking.type` (`enabled\|disabled`) passed through verbatim; `output_config` always removed; `ccpp_reasoning_effort` always removed; emits top-level `reasoning_effort` |
+| z.ai openai (`zaiWire`) | `openai_reasoning_effort` | same map as DeepSeek | existing zaiWire preserved-thinking/disabled policy; emits OpenAI `reasoning_effort` |
+| Meta legacy flags (blocked) | `output_config` | identity low..max; minimal→low | `thinkingDisabled:"to-low"` rewrites `thinking:{type:"disabled"}` to `output_config.effort:"low"` unless explicit effort exists; output_config kept |
+| eurouter / gemini / mistral | `none` | rejects every effort | explicit effort control → 400; `output_config` format fields stripped as today |
+| Bedrock (Paths C/P/M) | n/a (native) | no new mapping | existing native stripping; `ccpp_reasoning_effort` → 400 everywhere |
+
 - `output_config`: identity map `low..max`; `minimal` maps to `low` (R7); levels
   allowed on the wire: `low|medium|high|xhigh|max`; `thinkingDisabled:"to-low"`
   maps `thinking:{type:"disabled"}` to `output_config.effort:"low"` unless an
   explicit client effort exists.
-- `anthropic_reasoning_effort` (DeepSeek anthropic wire): map
-  `{minimal:low, low:low, medium:high, high:high, xhigh:max, max:max}`; emits
-  top-level `reasoning_effort`; `thinking.type` (`enabled|disabled`) is passed
-  through verbatim; `output_config` is always removed from the outbound body;
-  `ccpp_reasoning_effort` always removed.
-- `openai_reasoning_effort` (z.ai `zaiWire`): map
-  `{minimal:low, low:low, medium:high, high:high, xhigh:max, max:max}` to
-  `reasoning_effort` (same as existing zaiWire mapping, plus minimal→low).
+- `anthropic_reasoning_effort` (DeepSeek anthropic wire): live-probed
+  2026-12-29 on `deepseek-flash`: `reasoning_effort` (`low|medium|high|max|minimal`)
+  and `thinking.disabled/enabled` all returned 200; the documented map above is
+  used (minimal→low, medium→high, xhigh→max).
+- `openai_reasoning_effort` (z.ai `zaiWire`): same map to `reasoning_effort`
+  (same as existing zaiWire mapping plus minimal→low).
 - `none`: no effort wire (also the default for an external provider with no
   `reasoning` block). Explicit client effort control (`ccpp_reasoning_effort`
   or a valid-ladder `output_config.effort`) is **rejected** with 400
@@ -233,8 +257,11 @@ Routing/processing:
   `thinkingDisabled` policy applies only when no explicit effort was chosen.
 - `minimal` is accepted everywhere in the client ladder; providers lacking it
   map to `low` per the documented map.
-- `extractRequestTelemetry` records the client effort plus the effective emitted
-  effort (new `effectiveEffort` telemetry field).
+- `extractRequestTelemetry` records the requested effort (client `output_config.effort`
+  or `ccpp_reasoning_effort`) and `applyReasoningControls` returns the
+  `effectiveEffort` actually emitted; both ride into `request_metadata`
+  (`requested_effort`, `effective_effort`) so R8 can be shown in production via
+  `/api/logs/metadata` even with capture off.
 
 #### 1.5 Server TLS + admin listener (R23, R25)
 
@@ -264,28 +291,32 @@ readonly admin?: {
   `/metrics`, `/healthz` (HEAD/GET `/api/hello` too). All management API routes
   authenticate against `admin.keys` only; inference keys are rejected.
   `/status.json` and `/v1/models` are no longer public on any listener.
-  Admin requires TLS (admin.tls or server.tls); if neither is configured, the
-  admin listener is not started and management routes return 404 on the
-  inference listener (refuse to serve admin over plaintext).
+  Without an `admin` block no admin listener starts and all management routes
+  return 404 on every listener. Admin TLS rule (single rule): TLS is required
+  on any non-loopback bind (`admin.tls` or inherited `server.tls`); when no TLS
+  is configured the admin listener is allowed only on loopback
+  (`127.0.0.1`/`::1`) and a non-loopback admin bind is downgraded to loopback
+  with a warning (same principle as `resolveBindHost`). Local dev therefore
+  keeps the Web UI on loopback; an exposed admin listener always speaks TLS.
 - `ADMIN_HOST` env override mirrors `HOST`; `resolveBindHost` applies to both.
 - HTTP/HTTPS: when TLS is configured the server logs `https://` and workers for
   CLI/healthcheck use HTTPS. Without server.tls (local dev) the inference
   listener stays HTTP with a load warning + doctor warning; production
-  declaration always sets TLS. Admin without TLS is allowed only on loopback
-  (`127.0.0.1`/`::1`): a non-loopback admin bind without TLS is downgraded to
-  loopback with a warning (same principle as `resolveBindHost`), so local dev
-  still has the Web UI while an exposed admin listener always speaks TLS.
+  declaration always sets TLS.
 - Listener topology (server host/port/tls, admin host/port/tls) is read at
   startup. Config hot-reload applies runtime fields (routing, keys, logging,
   reasoning); if a reload changes listener-topology fields it saves the config
   and logs `restart required for listener changes` while the running listeners
   stay unchanged. Admin key contents/refs reload with the runtime.
 - Testability/coverage: startup is extracted into an exported
-  `startListeners(config, handler, deps)` with injectable `serve` and TLS file
-  readers; hermetic unit tests cover HTTP + HTTPS (committed test-only
-  self-signed cert/key fixtures in `tests/fixtures/tls/`, 127.0.0.1 SAN) plus a
-  hermetic subprocess HTTPS smoke test on ephemeral ports — no coverage
-  allowlist for `main()`.
+  `startListeners(opts: { config; inferenceHandler; adminHandler; env; serve?: typeof Bun.serve })`
+  returning `{ inference, admin? }`, with injectable `serve` and TLS file
+  readers; hermetic unit tests cover HTTP + HTTPS with certificates generated
+  at test runtime (`openssl` into a temp dir, mode 0600 — no committed
+  private-key fixture) plus a hermetic subprocess HTTPS smoke test on
+  ephemeral ports. `main()` keeps only the process bootstrap; any truly
+  unreachable branch stays on the existing coverage allowlist with the
+  stale-mask self-check (no claim that `main()` needs no allowlist).
 - CLI: `.env` gains `ADMIN_PORT`, `CCPP_ADMIN_URL` (optional override),
   `CCPP_TLS_CA_FILE` (CA bundle for self-signed/private CA). `status`, `ping`,
   `doctor`, `config-claude` talk to the admin listener over HTTPS with the admin
@@ -438,6 +469,8 @@ CREATE TABLE IF NOT EXISTS request_metadata (
   tier TEXT,                       -- virtual tier name or NULL when direct
   status INTEGER,
   error_class TEXT,
+  requested_effort TEXT,
+  effective_effort TEXT,
   input_tokens INTEGER,
   output_tokens INTEGER,
   cache_read_tokens INTEGER,
@@ -483,6 +516,11 @@ CREATE TABLE IF NOT EXISTS request_metadata (
     `translation_path`; `tier` = requested tier name when virtual;
   - `status` = client response status; `error_class` same mapping as failure
     turns; `failover_attempts` = attempts − 1;
+  - `requested_effort` = client `output_config.effort` / `ccpp_reasoning_effort`
+    (or key/provider default when client sent none? No: requested = client-sent
+    value only, null when none) and `effective_effort` = the effort actually
+    emitted after precedence/mapping (null when no effort field emitted); R8
+    live assertion per level reads `effective_effort` from `/api/logs/metadata`;
   - usage: `input_tokens`, `output_tokens`, `cache_read_tokens`,
     `cache_creation_tokens` (new extraction from `cache_creation_input_tokens`),
     `thinking_tokens`;
@@ -495,10 +533,12 @@ CREATE TABLE IF NOT EXISTS request_metadata (
   - `latency_ms`: request receipt to response completion;
   - `requested_at`/`responded_at`; `session_id`; `streamed`.
 - New read API on admin listener: `GET /api/logs/metadata?days=7&key=&tier=`
-  returns `{days, rows, byKey: [{keyLabel, requests, inputTokens,
+  returns `{days, rows, total, byKey: [{keyLabel, tier, requests, inputTokens,
   outputTokens, cacheReadTokens, cacheCreationTokens, thinkingTokens,
-  avgEstimatedInputTokens, avgInputTokens, avgTtfbMs, errors}]}`; `LogStore`
-  exposes `listRequestMetadata` / `requestMetadataSummary`.
+  avgEstimatedInputTokens, avgInputTokens, avgTtfbMs, errors,
+  requestedEffort, effectiveEffort}]}` (row list bounded by `limit`/`offset`;
+  `byKey` summarizes the full window); `LogStore` exposes
+  `listRequestMetadata` / `summarizeRequestMetadata`.
 - Turn capture (existing `turns`/`turn_telemetry`) keeps working when
   `chatTurns` is on; add `cacheCreationTokens` extraction there too.
 
@@ -522,12 +562,18 @@ Extend `MetricsRegistry` (in-memory, bounded):
   no counter is double-counted and tokens exist even with capture off.
 - `/metrics` remains admin-listener gated (admin key).
 
-#### 4.4 Capture defaults (R21)
+#### 4.4 Capture defaults and log-file permissions (R21)
 
 - `DEFAULT_LOG_CAPTURE = { systemPrompts: false, chatTurns: false, upstreamErrors: false }`.
 - `config.example.jsonc` capture block all false + updated comment; test
   defaults updated.
 - Production declaration sets `logging.enabled: true`, capture all false.
+- Log storage permissions: the logging root and session subdirectories are
+  created with mode `0700`; all written files (turn bodies, index.db + WAL/SHM,
+  spool, upstream-error files) are created with mode `0600` and existing files
+  under the logging dir are tightened to `0600` during writer startup and the
+  retention sweep (`chmod` best-effort, warn on failure). `doctor` checks and
+  reports any looser directory/file modes under `logging.dir`.
 
 ### 5. Tier endpoint + models listing (R1, R2, R3)
 
@@ -540,6 +586,15 @@ Extend `MetricsRegistry` (in-memory, bounded):
 - New `GET /v1/tiers` (inference-key gated): `{ tiers: [{ name, candidates,
   available, resolution, reasons }] }` in config order for drift checks
   (R3).
+- R1 pinning test: `tests/tiers-contract.test.ts` asserts the four ids
+  `virtual.anthropic.global.{opus-like,sonnet-like,haiku-like,fable-like}` stay
+  routable and appear in `/v1/models` (with `candidates`/`available`) and
+  `/v1/tiers`.
+- R2 acceptance is a **structured** check, never a text grep for `meta` (which
+  would match the declaration's own `blockedModels` literal): parse the
+  declaration/config and assert no tier candidate, provider list or
+  `/v1/tiers` entry contains a blocked id, plus a live `/v1/tiers` check after
+  rollout.
 - `virtualTierStatuses` powers both; `/status.json` (admin) keeps its view.
 - Tier addresses `virtual.anthropic.global.{opus-like,sonnet-like,haiku-like,fable-like}`
   remain (R1).
@@ -562,7 +617,14 @@ Extend `MetricsRegistry` (in-memory, bounded):
     source, and credential cooldown/quota/account-scoped state is keyed by the
     base `credentialScope` (`cloneOf ?? provider`) so a 429 benches all clones
     together; eurouter, gemini, mistral (each with explicit `reasoning.wire`,
-    `none` unless verified), zai (zaiWire + reasoning); **no meta provider**;
+    `none` unless verified), zai (zaiWire + reasoning); **no meta provider**.
+    **DeepSeek native model id (#1086):** verified with one live request on
+    2026-12-29 — `deepseek-flash` is a valid native id (`POST
+    api.deepseek.com/anthropic/v1/messages` with `model: "deepseek-flash"` →
+    200). Before M3 finalizes tests, list `/v1/models` on DeepSeek to confirm
+    the exact discovered id; use that single verified id in the declaration,
+    `tests/deepseek.test.ts` (which currently pins `deepseek-v4-flash`) and all
+    docs. Live probes stay on DeepSeek flash only (Owner constraint).
   - `blockedModels: ["meta.*", "*muse-ember*"]`;
   - `virtualModels`:
     - `sonnet-like`: [`deepseek.anthropic.global.deepseek-flash`]
@@ -575,12 +637,13 @@ Extend `MetricsRegistry` (in-memory, bounded):
   - `contextWindows` on every external provider (DeepSeek + clones 600000;
     others with verified documented windows recorded in AGENTS.md);
   - `inboundAuth.keys`: owner key (legacy `PROXY_INBOUND_KEY_FILE`, no limits)
-    + role keys with labels/limits/defaultEffort from the handoff matrix:
+    + **13 role keys** (derived from the list) with labels/limits/defaultEffort:
     orchestrator 400000/high, worker-1..3 400000/high, security-review
     300000/max, code-review 300000/max, reliability 300000/high, ai-review
     256000/high, design 256000/high, improver 256000/high, compliance
-    200000/high, performance 256000/low — each `keyFile:
-    "${CCPP_KEY_<ROLE>_FILE}"` (paths only);
+    200000/high, performance 256000/low, **coordinator 300000/high** — each
+    `keyFile: "${CCPP_KEY_<ROLE>_PATH}"` (path refs only; total 14 key files
+    incl. owner);
   - `admin`: port 8788, owner admin key file ref, TLS inherited;
   - `server.tls`: cert/key file refs; `server.port` 8787;
   - `logging`: enabled true, capture all false, dir `./logs`.
@@ -597,58 +660,114 @@ Extend `MetricsRegistry` (in-memory, bounded):
   - TLS files present/readable when TLS configured; warning when missing;
   - admin configured with TLS and admin keys;
   - external providers without `contextWindows` (warning);
-  - `blockedModels` matches in `virtualModels` (warning);
+  - `blockedModels` matches in `virtualModels` → **error** (doctor refuses:
+    exit non-zero; config load still warns and routes around the blocked entry);
+  - log directory/file modes under `logging.dir` (0700 dirs, 0600 files) —
+    error when looser;
   - `--config <path>` flag validates a specific declaration file with the
     process env (for pre-deploy checks on a laptop).
 - **Deploy notes**: `docs/deploy-notes.md` with a dated entry per change
   (what changed, config/secret/TLS prerequisites, backup/rollback tag, live
   verification commands/results). Every PR in this program adds/updates an
   entry; the rollout entry records .90 backup tags and verification.
-- **AGENTS.md**: update verified facts (DeepSeek effort ladder verified live,
-  new config fields, TLS/admin, secrets, metadata, metrics labels, error
-  classes) and remove Meta/Ember from example tiers.
+- **AGENTS.md + docs/VIRTUAL_MODELS.md**: update verified facts (DeepSeek
+  effort ladder + verified native id, new config fields, TLS/admin, secrets,
+  metadata, metrics labels, error classes, log modes) and remove Meta/Ember
+  from example tiers. **Generated docs (#1090):** this repo has no doc
+  generator; generated-layout docs (`docs/architecture.md`, `docs/components.md`,
+  `docs/interfaces.md`, `docs/workflows.md`, `docs/data_models.md`,
+  `docs/threat_model.md`) are hand-maintained. The plan includes the explicit
+  update step for the affected docs and records the deviation ("no generator;
+  hand-updated in the milestone that changes the surface") in the deploy note.
 
-### 7. Rollout to `.90` (H4, at the end only)
+### 7. Rollout to `.90` — prepared runbook, gated execution (H4)
 
-1. Full gate green on `main` (`format`, `typecheck`, `lint`, `test:coverage`,
-   independent review).
-2. Backups on `.90`: current image tag → rollback tag; config backup; `.env`
-   backup; `~/.claude/settings.json` backup (local).
-3. Migrate secrets: read current `.env` provider/inbound values on `.90`
+Section 7 is a **runbook for preparation**; execution happens only after the
+H4 gate: full green DoD on the final head, independent review of the
+implementation delta `e2ad057..<head>`, the swarm-side readiness (#1092 /
+§8), and the Owner's explicit go **while the Owner is present**. No swarm role
+builds, deploys or rolls out ccpp; ccpp runs on `.90` and only there.
+
+Preparation (may be done before the go):
+1. Runbook package: exact file list with paths/owners/modes on `.90`
+   (`/volume1/docker/ccpp/secrets/*` 0600 owner 1002:10, TLS files, config
+   copy), backup commands, rollback commands, verification commands, deploy
+   note template. No secrets in the repo, notes or logs — only paths.
+2. Verify `.90` is the compose deployment and record current image tag,
+   config hash/mtime, compose file, `.env` keys (values never printed);
+   prepare rollback tag/backup steps.
+3. Prepare certificate plan: private CA + server cert with SAN
+   `IP:192.168.1.90` (issuer/custody decided with the Owner; cert/key paths
+   noted for local trust and for swarm hosts).
+
+Execution (ONLY after the explicit Owner go, Owner present):
+4. Backups: tag current `.90` image as rollback tag; copy
+   `config.local.jsonc`, `.env`, compose file to timestamped backups on NAS;
+   backup local `~/.claude/settings.json`.
+5. Migrate secrets: read current `.env` provider/inbound values on `.90`
    (never printed), write to `/volume1/docker/ccpp/secrets/*` mode 0600 owned
-   by container UID 1002 / GID 10, write `*_FILE` paths into `.env` (only
-   paths), generate admin key file + role key files; generate/install TLS
+   by container UID 1002 / GID 10, write only `*_PATH`/`*_FILE` paths into
+   `.env`, generate admin key + 13 role key files; generate/install TLS
    cert+key (private CA + server cert with SAN `IP:192.168.1.90`, optional
-   DNS; CA cert + role key file paths recorded in the deploy note for the
-   swarm/owner to distribute — other swarm hosts' CA trust and key delivery is
-   outside this machine/.90 and is an owner/swarm step, not an agent step).
-   Verify `.90` is the compose deployment before changing files.
-4. Copy `deploy/config.jsonc` → `.90:/volume1/docker/ccpp/config.local.jsonc`
+   DNS; CA cert + role key paths recorded in the deploy note for the
+   Owner/swarm to distribute — other swarm hosts' CA trust and key delivery is
+   an Owner/swarm step, not an agent step).
+6. Copy `deploy/config.jsonc` → `.90:/volume1/docker/ccpp/config.local.jsonc`
    (backup existing), sync compose/Dockerfile changes, build new image with
    `CCPP_VERSION`/`CCPP_COMMIT` build args.
-5. Update local `~/.claude/settings.json`: base URL `https://192.168.1.90:8787`,
+7. Update local `~/.claude/settings.json`: base URL `https://192.168.1.90:8787`,
    trust CA (`NODE_EXTRA_CA_CERTS=<ca path>`), keep existing token (same
    `PROXY_INBOUND_KEY_FILE` content), `ENABLE_TOOL_SEARCH=true`; backup first.
-6. Restart, verify live:
+8. Restart, verify live:
    - health `/api/hello` reports version+commit over HTTPS;
    - `/v1/models` + `/v1/tiers` with inference key show tier candidate lists;
-     unauthenticated `/status.json` on inference + admin rejected (401 on
-     admin, 404/401 on inference);
+     structured check for no Meta/Ember outside `blockedModels`; unauthenticated
+     `/status.json` on inference + admin rejected (401 on admin, 404/401 on
+     inference);
    - 413 over 600000 estimated tokens (deepseek) and over each role-key band
      (with that key); below-limit request succeeds on deepseek;
-   - metadata row present per request with capture off; `/api/logs/metadata`
-     shows rows; logs JSON with keyLabel; `/metrics` labels;
+   - metadata row present per request with capture off, incl.
+     `requested_effort`/`effective_effort`; `/api/logs/metadata` shows rows;
+     logs JSON with keyLabel; `/metrics` labels;
    - `x-ccpp-served-model` header present;
-   - `docker inspect` environment shows only `*_FILE` names (no secret
-     values);
+   - `docker inspect` environment shows only `*_PATH`/`*_FILE` names (no
+     secret values);
    - DeepSeek effort levels live via `ds-high`/`ds-low`/`ds-max` clone tiers
-     (check request accepted, effective effort logged);
+     (check request accepted, `effective_effort` in metadata per level);
    - existing sessions (sonnet/haiku/opus/fable) work; WebSearch/WebFetch
      checked (note: with Meta/Ember removed, server-side `web_search` has no
      supporting provider unless DeepSeek supports it — verify and report
      honestly; do not re-enable Meta);
-   - logs contain no prompts/bodies.
-7. Record deploy note; rollback procedure if any check fails.
+   - logs contain no prompts/bodies; log dir/file modes 0700/0600.
+9. Record deploy note; rollback procedure if any check fails.
+
+### 8. Swarm-side interface contract (#1092; not implemented in ccpp)
+
+The swarm half must be ready before the rollout; ccpp provides and documents
+the artifacts, the swarm/Owner configures the role sessions:
+
+- **Role keys:** 13 key files on `.90` (paths in the deploy note); each swarm
+  role session must use its own role key (never the owner key) so
+  `caller_key_label` and per-key limits identify the role. Key delivery is an
+  Owner/swarm step.
+- **Trust + base URL:** every swarm host/role session needs the private CA
+  trusted (`NODE_EXTRA_CA_CERTS` or OS store) and
+  `ANTHROPIC_BASE_URL=https://192.168.1.90:8787` (port 8787 inference
+  listener). CA distribution is not done by the ccpp agent.
+- **Routing drift check:** the swarm compares each role's expected
+  tier/candidates against `GET /v1/tiers` (inference key) and alerts on drift.
+- **Error classes:** the swarm treats 504 `upstream_timeout`, 502
+  `upstream_unreachable`, 429 `Retry-After` and 413 `request_too_large` as
+  typed retry/limit classes per R15/R16/R14.
+- **Metrics scrape:** Prometheus scrapes `GET https://192.168.1.90:8788/metrics`
+  (admin listener) with the admin key; labels include `key_label`, `tier`,
+  `provider`, `model`, `status`, plus `ccpp_ttfb_ms_*`. Admin key delivery to
+  the scraper is an Owner/swarm step.
+- **Metadata read:** `GET https://192.168.1.90:8788/api/logs/metadata?days=…`
+  with the admin key for per-role token/effort calibration.
+- **Swarm-side test/handoff:** the Owner/swarm verifies per-role key usage
+  (labels in metadata), TLS trust, drift check and 502/504/429 handling before
+  the first swarm turn after rollout.
 
 ## Risks / constraints to verify during build
 
@@ -670,8 +789,9 @@ Extend `MetricsRegistry` (in-memory, bounded):
 - **Coverage gate**: every new module 100 % line/function; allowlist only for
   provably unreachable defense with stale-mask self-check.
 - **Existing production logs**: `.90` has historical captured prompts/bodies
-  from before R21; rollout does not delete them without owner instruction
-  (note in deploy note).
+  from before R21; retention/deletion is decided by role `compliance`
+  (`chimera/chimera-swarm#799`); rollout does not delete them without an
+  Owner instruction (note in deploy note).
 
 ## Test plan (summary)
 
@@ -683,9 +803,11 @@ Extend `MetricsRegistry` (in-memory, bounded):
   format + keyLabel enrichment, metrics labels/bounds, tier endpoint, admin vs
   inference listener auth, TLS config validation, doctor checks, config
   serialization round-trips (`${NAME_FILE}`, key objects), version/health.
-- Live (RUN_LIVE=1, gated per key): `tests/deepseek.test.ts` effort ladder per
-  level (minimal/low/medium/high/xhigh/max) + default clone behavior; existing
-  provider suites unchanged; TLS smoke on `.90` during rollout.
+- Live (RUN_LIVE=1, gated per key; **DeepSeek flash only** — no other model
+  without Owner approval): `tests/deepseek.test.ts` effort ladder per level
+  (minimal/low/medium/high/xhigh/max), `thinking` enabled/disabled variant,
+  + default clone behavior; existing provider suites unchanged; TLS smoke on
+  `.90` during rollout.
 - DoD per package: `bun run format && bun run typecheck && bun run lint &&
   bun run test:coverage` green, then independent review subagent.
 
@@ -708,12 +830,16 @@ Extend `MetricsRegistry` (in-memory, bounded):
   (post-optimizer preview): §2.
 - TLS/admin test seam + fixture certs + hermetic subprocess smoke: §1.5.
 
-## Open items for the implementation plan (builder may decide)
+## Resolved implementation choices (no open decision markers)
 
-- Exact writer-worker job shape for metadata (new job union member vs separate
-  queue) — must preserve ordering/flush/shutdown semantics and 100 % coverage.
-- Exact `--config` doctor flag wiring and CLI `version` alias naming.
-- Concrete verified `contextWindows` values for non-DeepSeek external providers
-  (research provider docs; record sources in AGENTS.md/config comment).
-- `x-ccpp-served-model` header on `/api/chat` and metadata endpoint query
-  parameter validation details.
+- Writer-worker job shape for metadata: `WriterJob` becomes a union
+  `{ kind: "turn"; ... } | { kind: "metadata"; record: RequestMetadataRecord }`
+  in the same worker queue/batch (no second queue).
+- Doctor flag: `doctor --config <path>`; CLI version: `ccpp --version` and
+  `ccpp version`.
+- Non-DeepSeek `contextWindows`: researched from official provider docs during
+  M6 Task 6.1 with sources recorded in AGENTS.md/config comment; unknown →
+  provider stays without window with a doctor warning (never invented).
+- `x-ccpp-served-model` also on `/api/chat`; metadata endpoint query params:
+  `days` clamp 1..90, `limit` 1..5000 default 500, `offset` ≥ 0, `key`/`tier`
+  exact string filters.
