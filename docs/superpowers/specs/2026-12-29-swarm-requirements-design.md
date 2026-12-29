@@ -102,6 +102,19 @@ Rules:
   resolved (admin-gated).
 - All credential reads happen at call time: inbound auth, discovery headers,
   outbound auth resolution, Bedrock token minting. No load-time caching.
+- Read-failure semantics: an unreadable/loose-mode inbound key file simply
+  cannot match → request gets the normal 401 (fail closed) + warn; an
+  unreadable provider credential makes that pool entry unusable (filtered like
+  an empty entry; provider with no usable entry → `ProviderDisabledError`,
+  never a bogus upstream call / cooldown poisoning) + warn; discovery skips
+  the credential.
+- Bedrock dev-mode AWS env credentials (`AWS_ACCESS_KEY_ID` /
+  `AWS_SECRET_ACCESS_KEY`, SigV4 minting only) remain env-based for local dev
+  and earn a doctor warning; production uses the long-term
+  `BEDROCK_API_KEY_FILE` ref.
+- Rollout: files under `/volume1/docker/ccpp/secrets/` are owned by the
+  container's runtime UID (1002, group 10) and mode 0600; the loader accepts
+  owner-only modes (0400/0600).
 
 Apply to: `providers.<id>.credential` / `credentials[].credential` (flat +
 `regions`), `providers.bedrock.credential`, `inboundAuth.keys[]`
@@ -184,16 +197,28 @@ present (`effortMap` omitted):
 - `openai_reasoning_effort` (z.ai `zaiWire`): map
   `{minimal:low, low:low, medium:high, high:high, xhigh:max, max:max}` to
   `reasoning_effort` (same as existing zaiWire mapping, plus minimal→low).
-- `none`: no effort wire. Explicit client effort control (`ccpp_reasoning_effort`
-  or `output_config.effort`) is **rejected** with 400
+- `none`: no effort wire (also the default for an external provider with no
+  `reasoning` block). Explicit client effort control (`ccpp_reasoning_effort`
+  or a valid-ladder `output_config.effort`) is **rejected** with 400
   `invalid_request_error` naming the provider and "reasoning effort is not
-  supported"; `output_config` non-effort fields keep existing stripping rules.
+  supported"; `output_config` non-effort fields (e.g. `format`) keep existing
+  stripping rules. Invalid ladder values in either client effort field are
+  rejected with 400, never silently ignored.
+
+Scope: `applyReasoningControls` runs for all **external** providers on Path P
+and Path M (zaiWire included). Bedrock targets (Paths C/P/M) keep their
+existing native field behavior (no new effort mapping), except that the
+proxy-only extension `ccpp_reasoning_effort` is still rejected with 400 on
+every target instead of being silently dropped (it can never be honored
+natively).
 
 Backward compatibility: the old flags (`passthroughOutputConfig`,
 `mapThinkingDisabledToLow`, `defaultOutputConfigEffort`) map internally to the
-equivalent `ProviderReasoningConfig` when `reasoning` is absent (Meta behavior
-unchanged); new configs should prefer `reasoning`. `zaiWire` keeps implying
-`openai_reasoning_effort` unless `reasoning.wire` explicitly overrides.
+equivalent `ProviderReasoningConfig` when `reasoning` is absent (legacy Meta
+behavior unchanged); new configs should prefer `reasoning`. `zaiWire` keeps
+implying `openai_reasoning_effort` unless `reasoning.wire` explicitly
+overrides. An external provider with none of these and no `reasoning` block is
+`wire: "none"`.
 
 Routing/processing:
 - `RouteTarget` carries the resolved `ProviderReasoningConfig` (one capability
@@ -246,7 +271,21 @@ readonly admin?: {
 - HTTP/HTTPS: when TLS is configured the server logs `https://` and workers for
   CLI/healthcheck use HTTPS. Without server.tls (local dev) the inference
   listener stays HTTP with a load warning + doctor warning; production
-  declaration always sets TLS.
+  declaration always sets TLS. Admin without TLS is allowed only on loopback
+  (`127.0.0.1`/`::1`): a non-loopback admin bind without TLS is downgraded to
+  loopback with a warning (same principle as `resolveBindHost`), so local dev
+  still has the Web UI while an exposed admin listener always speaks TLS.
+- Listener topology (server host/port/tls, admin host/port/tls) is read at
+  startup. Config hot-reload applies runtime fields (routing, keys, logging,
+  reasoning); if a reload changes listener-topology fields it saves the config
+  and logs `restart required for listener changes` while the running listeners
+  stay unchanged. Admin key contents/refs reload with the runtime.
+- Testability/coverage: startup is extracted into an exported
+  `startListeners(config, handler, deps)` with injectable `serve` and TLS file
+  readers; hermetic unit tests cover HTTP + HTTPS (committed test-only
+  self-signed cert/key fixtures in `tests/fixtures/tls/`, 127.0.0.1 SAN) plus a
+  hermetic subprocess HTTPS smoke test on ephemeral ports — no coverage
+  allowlist for `main()`.
 - CLI: `.env` gains `ADMIN_PORT`, `CCPP_ADMIN_URL` (optional override),
   `CCPP_TLS_CA_FILE` (CA bundle for self-signed/private CA). `status`, `ping`,
   `doctor`, `config-claude` talk to the admin listener over HTTPS with the admin
@@ -270,11 +309,34 @@ readonly admin?: {
 - Dockerfile accepts build args `CCPP_VERSION`/`CCPP_COMMIT` and bakes them as
   ENV.
 
+#### 1.7 Clone providers (H1/R5)
+
+External provider entries may set `cloneOf: "<baseProviderId>"`. Validation: the
+base must exist, be an external provider, and not itself be a clone (no chains).
+A clone inherits `type`, `auth`, `baseUrl`/`hostTemplate`/`regions`, `modelsUrl`,
+`countTokens`, `credential`/`credentials` (same `CredentialPoolEntry[]` object),
+`zaiWire`, legacy output flags; it may override only `reasoning` and an
+optional display label. A clone may not declare credentials/baseUrl/auth/type
+(structural error). Routing canonical ids use the clone's provider name
+(`deepseek-max.anthropic.global.deepseek-flash`). Discovery runs once per base
+provider and maps the discovered models under both base and clone provider ids
+(so `/v1/models` lists clone ids too). Cooldown, quota marks, `accountScoped`
+benching and the serving-account key use the base `credentialScope`
+(`target.credentialScope = cloneOf ?? provider`), so all clones share one
+account health picture and a 429 on one clone benches the shared pool.
+
 ### 2. Limits & exact counting (R9–R12, R13)
 
 - **Trust-boundary key limits** (in `dispatchMessages`, before routing/upstream):
   - Resolve matched inbound key entry; at least one of `authenticateInbound`
     and error rendering know `callerKeyLabel`.
+  - Key limits use the raw inbound JSON byte estimate
+    (`estimateInputTokensFromBytes(inbound bytes)`) **before** any token
+    optimization — the key band is a caller budget and must reject before
+    any work. The provider context guard keeps using the post-optimizer
+    preview estimate as today. The metadata `estimated_input_tokens` is this
+    raw inbound estimate (comparable to upstream input tokens when the
+    optimizer is off; prod has it off).
   - `assertKeyLimits(parsed, keyEntry, estimatedInputTokens)`:
     - if `keyEntry.contextWindowTokens !== undefined && estimate > limit` →
       `PayloadTooLargeError` (413 `request_too_large`) message contains key
@@ -312,11 +374,17 @@ readonly admin?: {
 - **R14**: add `tests/error-contract.test.ts` pinning:
   - upstream 402 → client HTTP 402, body `Upstream 402`;
   - upstream 429 / 500 / 502 / 503 / 504 → same status, `Upstream <status>`;
+  - **every** other non-2xx upstream status (401/403/404/422/non-context 400)
+    after failover exhaustion keeps its status verbatim with
+    `Upstream <status>` (no normalization);
   - 400 with context-too-long wording (captured fixture) after failover
     exhausts → 413 `request_too_large` (map final `isContextTooLong` errors via
     `PayloadTooLargeError`; message preserves upstream wording);
   - guard overflow (key/provider) → 413 `request_too_large`;
   - upstream body raw is never forwarded in the client body, only logged.
+  - Mid-stream failures (headers already sent) are excluded from the HTTP
+    status contract: they keep the existing typed in-stream SSE error event /
+    stream termination (zaiWire finish-reason mapping unchanged).
 - **R15**: new typed errors in `src/errors.ts`:
   - `UpstreamTimeoutError` → status 504, type `api_error`, message
     `Upstream timeout (upstream_timeout)`.
@@ -387,9 +455,17 @@ CREATE TABLE IF NOT EXISTS request_metadata (
 ```
 
 - One row per authenticated inference request (`POST /v1/messages` and
-  `/api/chat`), success or error, whenever `logging.enabled` is true —
-  **independent of `logging.capture.*`** (works with all capture modules off).
-  Request-id is the server `requestId`; no prompt/body/header content is stored.
+  `/api/chat`), success or error. The lightweight observation (usage/TTFB/
+  latency/status for JSON logs + metrics) is **always active** for inference
+  requests, regardless of `logging.enabled`; the SQLite row is persisted when
+  `logging.enabled` is true — **independent of `logging.capture.*`** (works
+  with all capture modules off). Request-id is the server `requestId`; no
+  prompt/body/header content is stored. `/api/chat` uses the matched admin
+  key's label as `caller_key_label`.
+- Retention: `request_metadata` rows are pruned by the same
+  `logging.retentionDays` window (0 = keep forever) in the writer's
+  maintenance pass. The read API bounds `rows` (`limit` default 500, max 5000,
+  `offset`) while `byKey` summarizes the full window.
 - Recording path: when `logging.enabled`, the response is wrapped by a
   lightweight, non-buffering observer (`src/logging/request-metadata.ts`) that
   tees the response stream, extracts ONLY usage/stop_reason/first-chunk time
@@ -438,11 +514,12 @@ Extend `MetricsRegistry` (in-memory, bounded):
 - New global TTFB pair: `ccpp_ttfb_ms_sum` / `ccpp_ttfb_ms_count` (only finite
   non-negative observations counted), plus `ccpp_request_latency_ms_sum/count`
   remains (one definition: time-to-response/completion).
-- Metadata observer feeds TTFB/usage/metrics; the server completion hook
-  continues as single owner of request/latency/failover counters (avoid double
-  counting when capture/metadata observer also completes — define metrics
-  recording exclusively in the completion hook plus TTFB/usage from the
-  observer; update tests accordingly).
+- **Single metrics owner**: the request-metadata observer (success path, at
+  stream/response completion) and the dispatch-error path record ALL inference
+  metrics (`observeRequest` + tokens/usage + TTFB + latency + failover) exactly
+  once. The server completion hook no longer observes metrics for
+  `messages`/`chat` (it still emits the completion log line); update tests so
+  no counter is double-counted and tokens exist even with capture off.
 - `/metrics` remains admin-listener gated (admin key).
 
 #### 4.4 Capture defaults (R21)
@@ -477,9 +554,15 @@ Extend `MetricsRegistry` (in-memory, bounded):
   Declaration contents:
   - providers: bedrock, deepseek (+ `reasoning` capability
     `anthropic_reasoning_effort`), clones `deepseek-max`/`deepseek-high`/
-    `deepseek-low` (same baseUrl/modelsUrl/credential, `reasoning.defaultEffort`
-    max/high/low), eurouter, gemini, mistral, zai (zaiWire + reasoning);
-    **no meta provider**;
+    `deepseek-low` via a new `cloneOf: "deepseek"` field that inherits
+    type/auth/baseUrl/hostTemplate/regions/modelsUrl/countTokens and reuses the
+    base provider's credential-pool object, overriding only `reasoning`
+    (`defaultEffort` max/high/low) — canonical ids still use the clone name
+    (`deepseek-max.anthropic.global.deepseek-flash`), discovery shares the base
+    source, and credential cooldown/quota/account-scoped state is keyed by the
+    base `credentialScope` (`cloneOf ?? provider`) so a 429 benches all clones
+    together; eurouter, gemini, mistral (each with explicit `reasoning.wire`,
+    `none` unless verified), zai (zaiWire + reasoning); **no meta provider**;
   - `blockedModels: ["meta.*", "*muse-ember*"]`;
   - `virtualModels`:
     - `sonnet-like`: [`deepseek.anthropic.global.deepseek-flash`]
@@ -532,10 +615,14 @@ Extend `MetricsRegistry` (in-memory, bounded):
 2. Backups on `.90`: current image tag → rollback tag; config backup; `.env`
    backup; `~/.claude/settings.json` backup (local).
 3. Migrate secrets: read current `.env` provider/inbound values on `.90`
-   (never printed), write to `/volume1/docker/ccpp/secrets/*` mode 0600, write
-   `*_FILE` paths into `.env` (only paths), generate admin key file + role key
-   files; generate/install TLS cert+key (private CA + server cert for
-   `192.168.1.90`; CA cert placed where clients trust it).
+   (never printed), write to `/volume1/docker/ccpp/secrets/*` mode 0600 owned
+   by container UID 1002 / GID 10, write `*_FILE` paths into `.env` (only
+   paths), generate admin key file + role key files; generate/install TLS
+   cert+key (private CA + server cert with SAN `IP:192.168.1.90`, optional
+   DNS; CA cert + role key file paths recorded in the deploy note for the
+   swarm/owner to distribute — other swarm hosts' CA trust and key delivery is
+   outside this machine/.90 and is an owner/swarm step, not an agent step).
+   Verify `.90` is the compose deployment before changing files.
 4. Copy `deploy/config.jsonc` → `.90:/volume1/docker/ccpp/config.local.jsonc`
    (backup existing), sync compose/Dockerfile changes, build new image with
    `CCPP_VERSION`/`CCPP_COMMIT` build args.
@@ -601,6 +688,25 @@ Extend `MetricsRegistry` (in-memory, bounded):
   provider suites unchanged; TLS smoke on `.90` during rollout.
 - DoD per package: `bun run format && bun run typecheck && bun run lint &&
   bun run test:coverage` green, then independent review subagent.
+
+## Builder-check resolutions (settled here; no owner question open)
+
+- Absent `reasoning` block on an external provider = `wire: "none"` (explicit
+  effort controls rejected 400); Bedrock keeps native behavior, only
+  `ccpp_reasoning_effort` is rejected everywhere. See §1.4.
+- Admin without TLS runs only on loopback (downgraded + warning); listener
+  topology changes on reload save + log "restart required". See §1.5.
+- Secret read failure semantics + Bedrock dev AWS env + 0600 ownership: §1.1.
+- DeepSeek clones share credential pool/cooldown via `cloneOf` +
+  `credentialScope`: §1.7.
+- Telemetry observer/metrics single owner, always-active observation,
+  retention + endpoint bounds, `/api/chat` caller label: §4.2–4.3.
+- Error contract for all non-2xx statuses and exclusion of mid-stream errors:
+  §3.
+- Rollout CA SAN/distribution scope: §7.
+- Key-limit estimate basis (raw inbound, pre-optimizer) vs provider guard
+  (post-optimizer preview): §2.
+- TLS/admin test seam + fixture certs + hermetic subprocess smoke: §1.5.
 
 ## Open items for the implementation plan (builder may decide)
 
