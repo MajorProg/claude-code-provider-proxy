@@ -209,6 +209,31 @@ describe("resolveAdminEndpoint (.env)", () => {
   });
 });
 
+/** Trap `die()`'s process.exit and capture stderr. */
+function trapExit(fn: () => unknown): { code: number | undefined; stderr: string } {
+  let code: number | undefined;
+  const errs: string[] = [];
+  const origExit = process.exit;
+  const origErr = process.stderr.write.bind(process.stderr);
+  process.exit = ((c?: number) => {
+    code = c ?? 1;
+    throw new Error("EXIT");
+  }) as unknown as typeof process.exit;
+  process.stderr.write = ((chunk: unknown) => {
+    errs.push(String(chunk));
+    return true;
+  }) as typeof process.stderr.write;
+  try {
+    fn();
+  } catch {
+    // die() throws after setting the trapped exit code
+  } finally {
+    process.exit = origExit;
+    process.stderr.write = origErr;
+  }
+  return { code, stderr: errs.join("") };
+}
+
 describe("bootstrap key files under secrets/", () => {
   let paths: BootstrapPaths;
   beforeEach(() => {
@@ -559,6 +584,79 @@ describe("realCliEnv.pollStatus admin auth + TLS", () => {
       server.stop(true);
       fixture.cleanup();
     }
+  });
+});
+
+describe("bootstrap never silently rotates unreadable key files", () => {
+  let paths: BootstrapPaths;
+  beforeEach(() => {
+    paths = bootstrapPaths(dir);
+    writeFileSync(paths.envExample, "PORT=8787\n");
+    writeFileSync(paths.configExample, "{}\n");
+  });
+
+  test("loose-mode inbound key file dies with chmod/--rotate guidance and is not replaced", () => {
+    ensureConfigFiles(paths);
+    const keyFile = join(dir, "secrets", "proxy_inbound_key");
+    writeKey(keyFile, "keep-this-key", 0o644);
+    writeFileSync(paths.env, "PROXY_INBOUND_KEY_FILE=secrets/proxy_inbound_key\n");
+    const { code, stderr } = trapExit(() => ensureAuthToken(paths, false));
+    expect(code).toBe(1);
+    expect(stderr).toContain("chmod 0600");
+    expect(stderr).toContain("--rotate");
+    expect(readFileSync(keyFile, "utf8").trim()).toBe("keep-this-key");
+    // rotate is allowed to replace + re-tighten the key.
+    const rotated = ensureAuthToken(paths, true);
+    expect(rotated).not.toBe("keep-this-key");
+    expect(readFileSync(keyFile, "utf8").trim()).toBe(rotated);
+    if (process.platform !== "win32") {
+      expect(statSync(keyFile).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test("unreadable inbound key file (read-error) also dies instead of regenerating", () => {
+    ensureConfigFiles(paths);
+    const dirKey = join(dir, "secrets", "inbound_dir");
+    mkdirSync(dirKey, { recursive: true });
+    chmodSync(dirKey, 0o700);
+    writeFileSync(paths.env, "PROXY_INBOUND_KEY_FILE=secrets/inbound_dir\n");
+    const { code, stderr } = trapExit(() => ensureAuthToken(paths, false));
+    expect(code).toBe(1);
+    expect(stderr).toContain("could not be read");
+  });
+
+  test("missing configured inbound key file is generated at that path", () => {
+    ensureConfigFiles(paths);
+    writeFileSync(paths.env, "PROXY_INBOUND_KEY_FILE=custom/inbound.key\n");
+    const token = ensureAuthToken(paths, false);
+    expect(readFileSync(join(dir, "custom", "inbound.key"), "utf8").trim()).toBe(token);
+    expect(getEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE")).toBe("custom/inbound.key");
+  });
+
+  test("loose-mode admin key file dies; --rotate replaces it and re-tightens", () => {
+    ensureConfigFiles(paths);
+    const keyFile = join(dir, "secrets", "admin_key");
+    writeKey(keyFile, "keep-admin", 0o644);
+    writeFileSync(paths.env, "ADMIN_KEY_FILE=secrets/admin_key\n");
+    const { code, stderr } = trapExit(() => ensureAdminKey(paths, false));
+    expect(code).toBe(1);
+    expect(stderr).toContain("ADMIN_KEY_FILE");
+    expect(stderr).toContain("chmod 0600");
+    expect(readFileSync(keyFile, "utf8").trim()).toBe("keep-admin");
+    const rotated = ensureAdminKey(paths, true);
+    expect(rotated).not.toBe("keep-admin");
+    expect(readFileSync(keyFile, "utf8").trim()).toBe(rotated);
+    if (process.platform !== "win32") {
+      expect(statSync(keyFile).mode & 0o777).toBe(0o600);
+    }
+  });
+
+  test("missing configured admin key file is generated at that path", () => {
+    ensureConfigFiles(paths);
+    writeFileSync(paths.env, "ADMIN_KEY_FILE=custom/admin.key\n");
+    const token = ensureAdminKey(paths);
+    expect(readFileSync(join(dir, "custom", "admin.key"), "utf8").trim()).toBe(token);
+    expect(getEnvValue(paths.env, "ADMIN_KEY_FILE")).toBe("custom/admin.key");
   });
 });
 

@@ -18,6 +18,22 @@ describe("config.example.jsonc (Task 1.4)", () => {
     expect(cfg.inboundAuth.ephemeralKey).toBe(true);
   });
 
+  test("activates the admin block when ADMIN_KEY_FILE is set; degrades without it", async () => {
+    const cfg = await loadConfig("config.example.jsonc", {
+      PROXY_INBOUND_KEY_FILE: "secrets/proxy_inbound_key",
+      ADMIN_KEY_FILE: "secrets/admin_key",
+    });
+    expect(cfg.admin).toEqual({
+      port: 8788,
+      keys: [{ label: "admin", secret: { kind: "file", path: "secrets/admin_key" } }],
+    });
+    expect(cfg.loadWarnings).toBeUndefined();
+
+    const degraded = await loadConfig("config.example.jsonc", {});
+    expect(degraded.admin).toBeUndefined();
+    expect(degraded.loadWarnings).toContain("admin_keys_unusable:ADMIN_KEY_FILE");
+  });
+
   test("documents the shared /2 estimate and carries no stale / 4 estimate comment", () => {
     expect(exampleConfig).toContain("ceil(inbound JSON bytes / 2)");
     expect(exampleConfig).not.toContain("/ 4");

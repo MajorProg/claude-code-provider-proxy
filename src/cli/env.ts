@@ -199,10 +199,13 @@ export function isInboundKeyUnset(value: string | undefined): boolean {
 /** Where a resolved key came from: a `*_FILE` path (preferred) or inline env. */
 export type KeySource = "file" | "env";
 
+/** Machine-readable failure class for key resolution. */
+export type ResolvedKeyError = "unset" | "missing-file" | "bad-mode" | "read-error" | "placeholder";
+
 /** Outcome of resolving a key from `.env` (never carries the path on failure). */
 export type ResolvedKey =
   | { readonly ok: true; readonly value: string; readonly source: KeySource }
-  | { readonly ok: false; readonly reason: string };
+  | { readonly ok: false; readonly reason: string; readonly error: ResolvedKeyError };
 
 /** Resolve a `.env` file path relative to the directory holding `.env`. */
 function envFilePath(envPath: string, raw: string): string {
@@ -220,11 +223,22 @@ function describeReadError(error: string | undefined): string {
 function readEnvKeyFile(envPath: string, raw: string, varName: string): ResolvedKey {
   const result = readSecret({ kind: "file", path: envFilePath(envPath, raw) });
   if (result.value === null) {
-    return { ok: false, reason: `${varName} is unreadable: ${describeReadError(result.error)}.` };
+    const error: ResolvedKeyError =
+      result.error === "bad-mode"
+        ? "bad-mode"
+        : result.error === "missing-file"
+          ? "missing-file"
+          : "read-error";
+    return {
+      ok: false,
+      reason: `${varName} is unreadable: ${describeReadError(result.error)}.`,
+      error,
+    };
   }
   if (result.value === "" || isPlaceholderInboundKey(result.value)) {
     return {
       ok: false,
+      error: "placeholder",
       reason: `${varName} holds an empty or placeholder key. Run setup to generate a real key.`,
     };
   }
@@ -245,6 +259,7 @@ export function resolveInboundKey(envPath: string): ResolvedKey {
   if (legacy === undefined || legacy.trim() === "") {
     return {
       ok: false,
+      error: "unset",
       reason:
         "No inbound key in .env: set PROXY_INBOUND_KEY_FILE (preferred) or PROXY_INBOUND_KEY. Run setup first (it generates one).",
     };
@@ -253,6 +268,7 @@ export function resolveInboundKey(envPath: string): ResolvedKey {
   if (isPlaceholderInboundKey(value)) {
     return {
       ok: false,
+      error: "placeholder",
       reason:
         "PROXY_INBOUND_KEY is still the shipped placeholder in .env. Run setup (or up) to generate a real token.",
     };
@@ -269,6 +285,7 @@ export function resolveAdminKey(envPath: string): ResolvedKey {
   if (fileRaw === undefined || fileRaw.trim() === "") {
     return {
       ok: false,
+      error: "unset",
       reason:
         "ADMIN_KEY_FILE is not set in .env. Run setup to generate the admin key file (secrets/admin_key).",
     };
@@ -314,9 +331,18 @@ function loadCaFile(
  *   - `https://127.0.0.1:<ADMIN_PORT>` when a CA bundle is configured,
  *     `http://127.0.0.1:<ADMIN_PORT>` otherwise (ADMIN_PORT default 8788).
  */
-export function resolveAdminEndpoint(envPath: string): AdminEndpointResult {
+export interface AdminEndpointOptions {
+  /** True when the server config has TLS configured (selects https://). */
+  readonly tls?: boolean;
+}
+
+export function resolveAdminEndpoint(
+  envPath: string,
+  opts: AdminEndpointOptions = {},
+): AdminEndpointResult {
   const ca = loadCaFile(envPath);
   if (ca !== undefined && !ca.ok) return ca;
+  const tls = ca !== undefined || opts.tls === true;
   const withCa = (baseUrl: string): AdminEndpointResult =>
     ca !== undefined ? { ok: true, baseUrl, ca: ca.ca, caFile: ca.caFile } : { ok: true, baseUrl };
 
@@ -359,5 +385,5 @@ export function resolveAdminEndpoint(envPath: string): AdminEndpointResult {
     }
     port = n;
   }
-  return withCa(`${ca !== undefined ? "https" : "http"}://127.0.0.1:${port}`);
+  return withCa(`${tls ? "https" : "http"}://127.0.0.1:${port}`);
 }

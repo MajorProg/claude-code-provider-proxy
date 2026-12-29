@@ -61,7 +61,11 @@ describe("loadConfigResilient bootstrap tiers", () => {
     expect(config.inboundAuth.keys[0]?.label).toBe("ephemeral");
     const secret = config.inboundAuth.keys[0]?.secret;
     expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
-    expect(config.loadWarnings).toEqual(["secret_env_missing:PROXY_INBOUND_KEY_FILE"]);
+    expect(config.loadWarnings).toEqual([
+      "secret_env_missing:PROXY_INBOUND_KEY_FILE",
+      "secret_env_missing:ADMIN_KEY_FILE",
+      "admin_keys_unusable:ADMIN_KEY_FILE",
+    ]);
   });
 
   test("DIRECTORY at the config path (Docker bind-mount artifact): in-memory example, never written", async () => {

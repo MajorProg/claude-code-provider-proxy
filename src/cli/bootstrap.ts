@@ -18,7 +18,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join } from "node:path";
 import {
   generateAuthToken,
   getEnvValue,
@@ -26,7 +26,7 @@ import {
   resolveInboundKey,
   setEnvValue,
 } from "./env.ts";
-import { ok, warn } from "./util.ts";
+import { die, ok, warn } from "./util.ts";
 
 /** Repo-relative key file paths written by `setup`. */
 export const INBOUND_KEY_FILE_REL = "secrets/proxy_inbound_key";
@@ -116,14 +116,36 @@ function writeSecretFile(path: string, value: string): void {
   chmodSync(path, 0o600);
 }
 
+/** Die with an actionable message instead of silently rotating a bad-mode key file. */
+function dieUnusableKey(varName: string, reason: string): never {
+  die(
+    `${varName} is configured but unusable: ${reason} Fix the file permissions (chmod 0600) or run \`bun run cli setup --rotate\` to generate a new key.`,
+  );
+}
+
+/** Resolve the configured key-file target path (absolute, or relative to root). */
+function keyFileTarget(
+  paths: BootstrapPaths,
+  envVar: string,
+  defaultRel: string,
+): { readonly path: string; readonly configured: boolean } {
+  const raw = getEnvValue(paths.env, envVar)?.trim();
+  if (raw === undefined || raw === "") {
+    return { path: join(paths.root, defaultRel), configured: false };
+  }
+  return { path: isAbsolute(raw) ? raw : join(paths.root, raw), configured: true };
+}
+
 /**
  * Ensure a strong inference (inbound) key exists, stored in
- * secrets/proxy_inbound_key and referenced from .env by
- * PROXY_INBOUND_KEY_FILE. Generates one when missing, empty, or still the
- * shipped placeholder; migrates a legacy inline PROXY_INBOUND_KEY into the
- * file (keeping the inline value in sync when present) so old configs keep
- * working; `rotate` always replaces it (rotating breaks already-configured
- * clients).
+ * secrets/proxy_inbound_key (or the configured PROXY_INBOUND_KEY_FILE path) and
+ * referenced from .env by PROXY_INBOUND_KEY_FILE. Generates one when unset,
+ * missing, empty, or still the shipped placeholder; migrates a legacy inline
+ * PROXY_INBOUND_KEY into the file (keeping the inline value in sync when
+ * present) so old configs keep working; `rotate` always replaces it (rotating
+ * breaks already-configured clients). An EXISTING file that is unreadable or
+ * has loose permissions is NOT silently replaced — it dies with an actionable
+ * message (unless `rotate` was explicitly requested).
  *
  * Returns the effective token so the caller can propagate it to Claude Code.
  */
@@ -142,9 +164,19 @@ export function ensureAuthToken(paths: BootstrapPaths, rotate: boolean): string 
     chmodSync(paths.env, 0o600);
     return resolved.value;
   }
+  if (
+    !rotate &&
+    !resolved.ok &&
+    (resolved.error === "bad-mode" || resolved.error === "read-error")
+  ) {
+    dieUnusableKey("PROXY_INBOUND_KEY_FILE", resolved.reason);
+  }
   const token = generateAuthToken();
-  writeSecretFile(join(paths.root, INBOUND_KEY_FILE_REL), token);
-  setEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE", INBOUND_KEY_FILE_REL);
+  const target = keyFileTarget(paths, "PROXY_INBOUND_KEY_FILE", INBOUND_KEY_FILE_REL);
+  writeSecretFile(target.path, token);
+  if (!target.configured) {
+    setEnvValue(paths.env, "PROXY_INBOUND_KEY_FILE", INBOUND_KEY_FILE_REL);
+  }
   // If the operator's .env (or config) still carries the legacy inline key,
   // rotate it together with the file so both stay the same credential.
   if (getEnvValue(paths.env, "PROXY_INBOUND_KEY") !== undefined) {
@@ -161,19 +193,31 @@ export function ensureAuthToken(paths: BootstrapPaths, rotate: boolean): string 
 
 /**
  * Ensure an admin listener key exists: generates secrets/admin_key (0600) and
- * writes ADMIN_KEY_FILE to .env when the configured key is missing/unusable.
- * An existing readable key is preserved (and .env re-tightened).
+ * writes ADMIN_KEY_FILE to .env when the configured key is unset/missing.
+ * An existing readable key is preserved (and .env re-tightened); an existing
+ * bad-mode/unreadable key file dies with an actionable message unless
+ * `rotate` is set.
  */
-export function ensureAdminKey(paths: BootstrapPaths): string {
+export function ensureAdminKey(paths: BootstrapPaths, rotate = false): string {
   const resolved = resolveAdminKey(paths.env);
-  if (resolved.ok) {
+  if (!rotate && resolved.ok) {
     chmodSync(paths.env, 0o600);
     return resolved.value;
   }
+  if (
+    !rotate &&
+    !resolved.ok &&
+    (resolved.error === "bad-mode" || resolved.error === "read-error")
+  ) {
+    dieUnusableKey("ADMIN_KEY_FILE", resolved.reason);
+  }
   const token = generateAuthToken();
-  writeSecretFile(join(paths.root, ADMIN_KEY_FILE_REL), token);
-  setEnvValue(paths.env, "ADMIN_KEY_FILE", ADMIN_KEY_FILE_REL);
+  const target = keyFileTarget(paths, "ADMIN_KEY_FILE", ADMIN_KEY_FILE_REL);
+  writeSecretFile(target.path, token);
+  if (!target.configured) {
+    setEnvValue(paths.env, "ADMIN_KEY_FILE", ADMIN_KEY_FILE_REL);
+  }
   chmodSync(paths.env, 0o600);
-  ok("Generated admin key (ADMIN_KEY_FILE).");
+  ok(rotate ? "Rotated admin key (ADMIN_KEY_FILE)." : "Generated admin key (ADMIN_KEY_FILE).");
   return token;
 }

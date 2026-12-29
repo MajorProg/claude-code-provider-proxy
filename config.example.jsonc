@@ -14,14 +14,18 @@
     "keys": ["${PROXY_INBOUND_KEY_FILE}"]
   },
 
-  // Optional admin listener (management UI/API, metrics, /status.json) on its
-  // own port with its own key pool (`config.admin.keys`, never the inference
-  // key). Omit the block to keep the entire management surface 404. `setup`
-  // writes secrets/admin_key and ADMIN_KEY_FILE in .env. Example:
-  //   "admin": {
-  //     "port": 8788,
-  //     "keys": [{ "label": "owner", "keyFile": "${ADMIN_KEY_FILE}" }]
-  //   },
+  // Admin listener (management UI/API, metrics, /status.json) on its own port
+  // with its own key pool (`config.admin.keys`, never the inference key);
+  // `setup` writes secrets/admin_key and ADMIN_KEY_FILE in .env. Without TLS it
+  // binds loopback only; a non-loopback admin listener requires TLS. If every
+  // admin key reference is missing info (e.g. ADMIN_KEY_FILE unset) the block
+  // degrades to NO admin listener with an `admin_keys_unusable:<VAR>` load
+  // warning — boot never fails on missing info. Omit the block to keep the
+  // entire management surface 404.
+  "admin": {
+    "port": 8788,
+    "keys": [{ "label": "admin", "keyFile": "${ADMIN_KEY_FILE}" }]
+  },
 
   // "global.*" canonical ids resolve to this region; also the region with latest models
   "primaryRegion": "us",

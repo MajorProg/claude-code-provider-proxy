@@ -151,6 +151,8 @@ export interface CredentialPoolEntry {
 interface ValidationContext {
   readonly table: readonly MarkerEntry[];
   readonly legacyEnvSecrets: Set<string>;
+  /** `admin_keys_unusable:<VAR>` warnings from a degraded admin block. */
+  readonly adminKeyWarnings: string[];
 }
 
 /** Parse a secret field, recording plain `${VAR}` refs as legacy warnings. */
@@ -1539,16 +1541,46 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
 }
 
 /**
+ * Env-var names behind tracked interpolation markers inside a raw string field
+ * (used to name a degraded admin keyFile reference in load warnings).
+ */
+function markerVarNames(raw: string, table: readonly MarkerEntry[]): string[] {
+  const names: string[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    const start = raw.indexOf(MARKER_TOKEN_PREFIX, i);
+    if (start === -1) break;
+    const end = raw.indexOf("\u0000", start + 1);
+    if (end === -1) break;
+    const token = raw.slice(start + 1, end);
+    if (token.startsWith("ccpp-env:")) {
+      const name = table[Number(token.slice("ccpp-env:".length))]?.name;
+      if (name !== undefined) names.push(name);
+    } else if (token.startsWith("ccpp-file:")) {
+      names.push(token.slice("ccpp-file:".length));
+    } else if (token.startsWith("ccpp-files:")) {
+      const name = table[Number(token.slice("ccpp-files:".length))]?.name;
+      if (name !== undefined) names.push(name);
+    }
+    i = end + 1;
+  }
+  return names;
+}
+
+/**
  * Validate the optional `admin` listener block (spec §1.5, R23): port 1..65535
  * (default {@link DEFAULT_ADMIN_PORT}), optional decoded host, optional `tls`,
- * and a list of keyed admin entries `{label, key|keyFile}`. Unlike inboundAuth
- * there is NO ephemeral fallback: at least one USABLE key entry is required
- * (empty/placeholder/stale-ephemeral literals, unresolvable env refs, and an
- * empty keyFile path are filtered; zero survivors is a structural error).
- * Duplicate labels are rejected; literal-path keyFile entries stay for
- * runtime fail-closed / rotation.
+ * and a list of keyed admin entries `{label, key|keyFile}`.
+ *
+ * Missing-info degradation: when every entry is filtered solely because its
+ * referenced env var/path is unset (e.g. the example's `keyFile:
+ * "${ADMIN_KEY_FILE}"` with ADMIN_KEY_FILE unset), the admin block degrades to
+ * `undefined` (no admin listener) plus an `admin_keys_unusable:<VAR>` load
+ * warning — boot never fails on missing info. Malformed entries, unusable
+ * literal keys (empty/placeholder/ephemeral), duplicate labels, and an explicit
+ * `keys: []` remain structural errors.
  */
-function validateAdmin(raw: unknown, ctx: ValidationContext): AdminConfig {
+function validateAdmin(raw: unknown, ctx: ValidationContext): AdminConfig | undefined {
   assert(isRecord(raw), "config.admin must be an object");
   let port = DEFAULT_ADMIN_PORT;
   if (raw.port !== undefined) {
@@ -1570,6 +1602,8 @@ function validateAdmin(raw: unknown, ctx: ValidationContext): AdminConfig {
   assert(Array.isArray(raw.keys), "config.admin.keys must be an array");
   const kept: AdminKeyEntry[] = [];
   const seenLabels = new Set<string>();
+  const missingVars: string[] = [];
+  let invalidEntries = 0;
   for (let i = 0; i < raw.keys.length; i++) {
     const item: unknown = raw.keys[i];
     const where = `config.admin.keys[${i}]`;
@@ -1583,23 +1617,49 @@ function validateAdmin(raw: unknown, ctx: ValidationContext): AdminConfig {
     const hasKeyFile = item.keyFile !== undefined;
     assert(hasKey !== hasKeyFile, `${where} must set exactly one of key or keyFile`);
     let secret: SecretRef;
+    let rawKeyFile: string | undefined;
     if (hasKey) {
       const parsed = parseSecretFieldWithContext(assertString(item.key, `${where}.key`), ctx);
       secret = toSecretRef(parsed);
     } else {
-      const rawPath = assertString(item.keyFile, `${where}.keyFile`);
-      secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
+      rawKeyFile = assertString(item.keyFile, `${where}.keyFile`);
+      secret = { kind: "file", path: decodeMarkers(rawKeyFile, ctx.table) };
     }
-    if (
-      isEmptyFilePathSecret(secret) ||
-      isFilteredLiteralSecret(secret) ||
-      isUnusableEnvSecret(secret, ctx.table)
-    ) {
+    if (isFilteredLiteralSecret(secret)) {
+      invalidEntries++;
       continue;
+    }
+    if (isEmptyFilePathSecret(secret)) {
+      const fromMarker = rawKeyFile === undefined ? [] : markerVarNames(rawKeyFile, ctx.table);
+      if (fromMarker.length > 0) missingVars.push(...fromMarker);
+      else invalidEntries++;
+      continue;
+    }
+    if ("envVar" in secret) {
+      const entry = ctx.table.find((e) => e.name === secret.envVar);
+      if (entry === undefined || entry.resolved === "") {
+        missingVars.push(secret.envVar);
+        continue;
+      }
+      if (
+        secret.kind === "env" &&
+        (isPlaceholderInboundKey(entry.resolved) || isEphemeralInboundKey(entry.resolved))
+      ) {
+        invalidEntries++;
+        continue;
+      }
     }
     kept.push({ label, secret });
   }
-  assert(kept.length > 0, "config.admin.keys must contain at least one usable key entry");
+  if (kept.length === 0) {
+    if (raw.keys.length === 0 || invalidEntries > 0 || missingVars.length === 0) {
+      assert(false, "config.admin.keys must contain at least one usable key entry");
+    }
+    for (const name of [...new Set(missingVars)].sort()) {
+      ctx.adminKeyWarnings.push(`admin_keys_unusable:${name}`);
+    }
+    return undefined;
+  }
   return {
     port,
     ...(host !== undefined ? { host } : {}),
@@ -2287,7 +2347,11 @@ function tokenOptimizationWarnings(config: ProxyConfig): string[] {
 
 /** Validate a parsed object into a typed, frozen ProxyConfig. */
 export function validateConfig(raw: unknown): ProxyConfig {
-  return validateConfigWithContext(raw, { table: [], legacyEnvSecrets: new Set() });
+  return validateConfigWithContext(raw, {
+    table: [],
+    legacyEnvSecrets: new Set(),
+    adminKeyWarnings: [],
+  });
 }
 
 /** Tracked-interpolation validation (configFromText passes the marker table). */
@@ -2454,7 +2518,7 @@ async function configFromText(
   } catch (err) {
     throw new ConfigError(`${sourceLabel} is not valid JSON after processing`, { cause: err });
   }
-  const ctx: ValidationContext = { table, legacyEnvSecrets: new Set() };
+  const ctx: ValidationContext = { table, legacyEnvSecrets: new Set(), adminKeyWarnings: [] };
   const validated = validateConfigWithContext(parsed, ctx);
   const legacySecretWarnings = [...ctx.legacyEnvSecrets]
     .sort()
@@ -2480,6 +2544,7 @@ async function configFromText(
   for (const w of optimizerWarnings) console.warn(`config: ${w}`);
   const blockedWarnings = blockedModelWarnings(validated);
   for (const w of blockedWarnings) console.warn(`config: ${w}`);
+  for (const w of ctx.adminKeyWarnings) console.warn(`config: ${w}`);
   // The 0.0.0.0 bind warning was already logged by validateServer; it is
   // surfaced here too so /status.json, /api/config/status, and doctor see it.
   const hostWarnings = serverHostWarnings(validated);
@@ -2487,6 +2552,7 @@ async function configFromText(
     ...(missing.size > 0 ? [...missing].sort() : []),
     ...legacySecretWarnings,
     ...secretEnvMissingWarnings,
+    ...ctx.adminKeyWarnings,
     ...hostWarnings,
     ...misplaced,
     ...expWarnings,

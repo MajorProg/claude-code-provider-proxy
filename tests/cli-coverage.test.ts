@@ -890,6 +890,7 @@ describe("claude: writeClaudeSettings", () => {
 const VALID_CONFIG = {
   server: { host: "127.0.0.1", port: 8787 },
   inboundAuth: { keys: ["${PROXY_INBOUND_KEY}"] },
+  admin: { port: 8788, keys: [{ label: "admin", key: "test-admin-key" }] },
   primaryRegion: "us",
   profilePreference: "global",
   refreshIntervalMinutes: 60,
@@ -945,8 +946,9 @@ describe("index: command bodies (injected boundary)", () => {
     );
     expect(readFileSync(join(dir, "logs", "proxy.pid"), "utf8")).toBe("4242\n");
     expect(stdout).toContain("Proxy running locally (pid 4242, bound to 10.0.0.5:8787).");
-    expect(stdout).toContain("Registry (local): http://127.0.0.1:8787/");
-    expect(stdout).toContain("Registry (LAN):   http://10.0.0.5:8787/");
+    expect(stdout).toContain("Admin UI (local): http://127.0.0.1:8788/");
+    // The inference listener's `/` 404s; no stale registry-at-8787 URL.
+    expect(stdout).not.toContain("Registry (local)");
   });
 
   test("cmdUp --local refuses to double-start when a live pid is recorded", async () => {
@@ -999,7 +1001,7 @@ describe("index: command bodies (injected boundary)", () => {
     expect(stdout).toContain(
       "Running in Docker (bound to 10.0.0.5 + 127.0.0.1 only — not 0.0.0.0).",
     );
-    expect(stdout).toContain("Registry (LAN):   http://10.0.0.5:8787/");
+    expect(stdout).toContain("Admin UI (local): http://127.0.0.1:8788/");
   });
 
   test("cmdUp --docker falls back to legacy docker-compose when the plugin is absent", async () => {
@@ -1093,8 +1095,10 @@ describe("index: command bodies (injected boundary)", () => {
     expect(stdout).toContain("Claude Code is installed.");
     expect(stdout).toContain("[4/4] Local mode — no image build needed.");
     expect(stdout).toContain("Setup complete.");
-    // createdEnv is true (no .env yet) -> the provider-activation hints print.
+    // createdEnv is true (no .env yet) -> the provider-activation hints print
+    // with the admin UI URL (not the inference listener's `/`).
     expect(stdout).toContain("Activate at least one provider in .env");
+    expect(stdout).toContain("fix credentials later at http://127.0.0.1:8788/config");
 
     // The real token generated into .env is the one handed to Claude Code.
     const token = getEnvValue(join(dir, ".env"), "PROXY_INBOUND_KEY");
@@ -2268,6 +2272,91 @@ describe("index: CLI hardening (validation, propagation, lifecycle)", () => {
     expect(stdout).toContain("did not exit after signal; keeping pid file.");
     expect(existsSync(pidFile)).toBe(true);
     expect(sleeps).toBe(99); // EXIT_POLL_ATTEMPTS - 1
+  });
+
+  test("cmdUp --local probes https /api/hello and prints admin URLs when TLS is configured", async () => {
+    const cfg = structuredClone(VALID_CONFIG) as Record<string, unknown>;
+    (cfg.server as Record<string, unknown>).tls = {
+      certFile: "/tls/cert.pem",
+      keyFile: "/tls/key.pem",
+    };
+    (cfg.admin as Record<string, unknown>).host = "192.168.1.50";
+    writeFileSync(join(dir, "config.example.jsonc"), `${JSON.stringify(cfg, null, 2)}\n`);
+    const seen: Array<{ url: string; init: unknown }> = [];
+    const io = makeIo({
+      pollStatus: (url, _signal, init) => {
+        seen.push({ url, init: init ?? null });
+        return Promise.resolve({ servingAccount: null });
+      },
+    });
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(seen[0]?.url).toBe("https://10.0.0.5:8787/api/hello");
+    expect(seen[0]?.init).toEqual({ tls: { rejectUnauthorized: false } });
+    expect(stdout).toContain("Admin UI (local): https://127.0.0.1:8788/");
+    expect(stdout).toContain("Admin UI (LAN):   https://192.168.1.50:8788/");
+  });
+
+  test("cmdUp --local honors ADMIN_HOST from .env for the TLS admin LAN URL", async () => {
+    const cfg = structuredClone(VALID_CONFIG) as Record<string, unknown>;
+    (cfg.server as Record<string, unknown>).tls = {
+      certFile: "/tls/cert.pem",
+      keyFile: "/tls/key.pem",
+    };
+    writeFileSync(join(dir, "config.example.jsonc"), `${JSON.stringify(cfg, null, 2)}\n`);
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_existing",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "PORT=8787",
+        "ADMIN_HOST=192.168.1.60",
+        "",
+      ].join("\n"),
+    );
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", makeIo()));
+    expect(stdout).toContain("Admin UI (local): https://127.0.0.1:8788/");
+    expect(stdout).toContain("Admin UI (LAN):   https://192.168.1.60:8788/");
+  });
+
+  test("cmdUp --local warns when the config has no admin block", async () => {
+    const cfg = structuredClone(VALID_CONFIG) as Record<string, unknown>;
+    delete cfg.admin;
+    writeFileSync(join(dir, "config.example.jsonc"), `${JSON.stringify(cfg, null, 2)}\n`);
+    const io = makeIo();
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(stdout).toContain("Admin listener not configured");
+    expect(stdout).not.toContain("Admin UI (local)");
+  });
+
+  test("cmdUp --local warns on an invalid admin endpoint", async () => {
+    writeFileSync(
+      join(dir, ".env"),
+      [
+        "PROXY_INBOUND_KEY=ccpp_existing",
+        "ANTHROPIC_MODEL=virtual.anthropic.global.sonnet-like",
+        "BIND_IP=10.0.0.5",
+        "PORT=8787",
+        "ADMIN_PORT=bad",
+        "",
+      ].join("\n"),
+    );
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", makeIo()));
+    expect(stdout).toContain("Admin endpoint: Invalid ADMIN_PORT");
+  });
+
+  test("cmdUp --local tolerates an unparseable config for endpoint/readiness defaults", async () => {
+    writeFileSync(join(dir, "config.local.jsonc"), "{ definitely not valid jsonc");
+    const seen: string[] = [];
+    const io = makeIo({
+      pollStatus: (url) => {
+        seen.push(url);
+        return Promise.resolve({ servingAccount: null });
+      },
+    });
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(seen[0]).toBe("http://10.0.0.5:8787/api/hello");
+    expect(stdout).toContain("Admin UI (local): http://127.0.0.1:8788/");
   });
 
   test("localUp dies when spawnDetached returns no pid", async () => {

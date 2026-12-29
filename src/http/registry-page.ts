@@ -26,7 +26,7 @@ export interface RegistrySnapshot {
   /** True when inbound auth runs on a process-minted ephemeral key. */
   inboundAuthEphemeral?: true;
   /**
-   * Virtual tier resolutions (ids only — public page; VIRTUAL_MODELS.md):
+   * Virtual tier resolutions (ids only — admin-authenticated page; VIRTUAL_MODELS.md):
    * tier name → the canonical id it currently resolves to (null = none).
    */
   virtualTiers?: {
@@ -35,7 +35,7 @@ export interface RegistrySnapshot {
     available: number;
     candidates: number;
   }[];
-  /** Credential-pool LABELS per provider (public page: labels, never values). */
+  /** Credential-pool LABELS per provider (admin page: labels, never values). */
   pools?: { provider: string; labels: string[] }[];
   /**
    * The account (provider/label) that served the last successful inference —
@@ -70,6 +70,25 @@ function canonicalFor(m: DiscoveredModel): string {
     profilePrefix: m.regionKey,
     nativeModelId: m.nativeModelId,
   });
+}
+
+/**
+ * An empty, well-formed snapshot used to seed the public `/` shell. The real
+ * snapshot is fetched by the admin-authenticated client (window.adminFetch), so
+ * an unauthenticated visitor never receives models, discovery details, pool
+ * labels, warnings, or the serving account.
+ */
+export function emptyRegistrySnapshot(): RegistrySnapshot {
+  return {
+    providers: [],
+    primaryRegion: "",
+    profilePreference: "",
+    regions: [],
+    sources: [],
+    servingAccount: null,
+    counts: { total: 0, byBackend: {}, byRegion: {}, anthropic: 0, nonAnthropic: 0 },
+    models: [],
+  };
 }
 
 export function buildRegistrySnapshot(config: ProxyConfig, catalog: Catalog): RegistrySnapshot {

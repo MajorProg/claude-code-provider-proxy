@@ -857,7 +857,11 @@ describe("loadConfig (JSONC + env interpolation)", () => {
     const secret = cfg.inboundAuth.keys[0]?.secret;
     expect(secret?.kind === "literal" ? secret.value : "").toMatch(/^ccpp-ephemeral-[0-9a-f]{32}$/);
     expect(cfg.providers.bedrock?.credential).toBe("");
-    expect(cfg.loadWarnings).toEqual(["secret_env_missing:PROXY_INBOUND_KEY_FILE"]);
+    expect(cfg.loadWarnings).toEqual([
+      "secret_env_missing:PROXY_INBOUND_KEY_FILE",
+      "secret_env_missing:ADMIN_KEY_FILE",
+      "admin_keys_unusable:ADMIN_KEY_FILE",
+    ]);
   });
 
   test("missing file throws ConfigError", async () => {
@@ -2146,7 +2150,9 @@ describe("validateConfig — server.tls + admin listener config (R23/R25)", () =
           admin: { keys: [{ label: "env", key: "${ADMIN_KEY}" }] },
         }),
       );
-      await expect(loadConfig(onlyEnvPath, {})).rejects.toThrow(/at least one usable key entry/);
+      const degraded = await loadConfig(onlyEnvPath, {});
+      expect(degraded.admin).toBeUndefined();
+      expect(degraded.loadWarnings).toContain("admin_keys_unusable:ADMIN_KEY");
 
       const mixedPath = join(dir, "mixed.json");
       writeFileSync(
@@ -2196,6 +2202,99 @@ describe("validateConfig — server.tls + admin listener config (R23/R25)", () =
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("loadConfig degrades an all-missing-info admin keyFile block to no admin listener", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-degrade-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: { port: 8788, keys: [{ label: "admin", keyFile: "${ADMIN_KEY_FILE}" }] },
+        }),
+      );
+      const cfg = await loadConfig(path, {});
+      expect(cfg.admin).toBeUndefined();
+      expect(cfg.loadWarnings).toContain("admin_keys_unusable:ADMIN_KEY_FILE");
+
+      // With the env var set the same block yields the admin listener.
+      const live = await loadConfig(path, { ADMIN_KEY_FILE: "secrets/admin_key" });
+      expect(live.admin?.keys).toEqual([
+        { label: "admin", secret: { kind: "file", path: "secrets/admin_key" } },
+      ]);
+      expect(live.loadWarnings).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("admin keyFile env-style and fallback markers degrade with the env var name", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-degrade2-"));
+    try {
+      const envStyle = join(dir, "env-style.json");
+      writeFileSync(
+        envStyle,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: { keys: [{ label: "path", keyFile: "${MY_KEY_PATH}" }] },
+        }),
+      );
+      const one = await loadConfig(envStyle, {});
+      expect(one.admin).toBeUndefined();
+      expect(one.loadWarnings).toContain("admin_keys_unusable:MY_KEY_PATH");
+
+      const fallbackStyle = join(dir, "fallback-style.json");
+      writeFileSync(
+        fallbackStyle,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: { keys: [{ label: "path", keyFile: "${ADMIN_KEY_FILE:-}" }] },
+        }),
+      );
+      const two = await loadConfig(fallbackStyle, {});
+      expect(two.admin).toBeUndefined();
+      expect(two.loadWarnings).toContain("admin_keys_unusable:ADMIN_KEY_FILE");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("admin env-ref key resolving to a placeholder fails fast", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ccpp-admin-placeholder-"));
+    try {
+      const path = join(dir, "config.local.jsonc");
+      writeFileSync(
+        path,
+        JSON.stringify({
+          ...structuredClone(VALID_RAW),
+          admin: { keys: [{ label: "env", key: "${ADMIN_KEY}" }] },
+        }),
+      );
+      await expect(
+        loadConfig(path, { ADMIN_KEY: "change-me-to-a-strong-random-string" }),
+      ).rejects.toThrow(/at least one usable key entry/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("admin block keeps fail-fast for malformed entries even beside a missing-info entry", () => {
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        admin: {
+          keys: [
+            { label: "missing", keyFile: "" },
+            { label: "bad", key: "" },
+          ],
+        },
+      }),
+    ).toThrow(/at least one usable key entry/);
+    expect(() => validateConfig({ ...structuredClone(VALID_RAW), admin: { keys: [] } })).toThrow(
+      /at least one usable key entry/,
+    );
   });
 });
 

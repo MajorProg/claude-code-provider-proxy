@@ -61,7 +61,11 @@ import { renderChatPageHtml } from "./http/chat-page.ts";
 import { renderConfigPageHtml } from "./http/config-page.ts";
 import { renderLogViewerHtml } from "./http/log-viewer-page.ts";
 import { renderProvidersPageHtml } from "./http/providers-page.ts";
-import { buildRegistrySnapshot, renderRegistryHtml } from "./http/registry-page.ts";
+import {
+  buildRegistrySnapshot,
+  emptyRegistrySnapshot,
+  renderRegistryHtml,
+} from "./http/registry-page.ts";
 import { preconnectOrigin, UpstreamRequestError } from "./http/upstream.ts";
 import { buildZip, ZipLimitError } from "./http/zip.ts";
 import {
@@ -1462,9 +1466,11 @@ const notFound = () =>
 
 // --- Per-group route handlers (extracted from the former mega-if) ----------
 
-function handleRegistryPage({ config, catalogManager }: RouteContext): Response {
-  const snapshot = buildRegistrySnapshot(config, catalogManager.current());
-  return new Response(renderRegistryHtml(snapshot, config.chatPage.enabled), {
+function handleRegistryPage({ config }: RouteContext): Response {
+  // The HTML shell is public markup with NO embedded snapshot: /status.json is
+  // admin-key gated, and the page refreshes it via window.adminFetch once the
+  // browser holds the admin key.
+  return new Response(renderRegistryHtml(emptyRegistrySnapshot(), config.chatPage.enabled), {
     headers: htmlHeaders,
   });
 }
@@ -2725,7 +2731,7 @@ async function main(): Promise<void> {
 
   const inferenceScheme = initialConfig.server.tls !== undefined ? "https" : "http";
   console.log(
-    `claude-code-provider-proxy listening on ${inferenceScheme}://${server.hostname}:${server.port} (registry at /)`,
+    `claude-code-provider-proxy listening on ${inferenceScheme}://${server.hostname}:${server.port}`,
   );
   if (adminServer !== undefined) {
     const adminTls = initialConfig.admin?.tls ?? initialConfig.server.tls;

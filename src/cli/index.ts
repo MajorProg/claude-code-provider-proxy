@@ -108,6 +108,12 @@ interface Args {
  * runs in-process against a temp root with no real process spawned and no file
  * written outside it. The default preserves today's behaviour exactly.
  */
+/** Options for a status/health poll: auth headers and optional TLS settings. */
+export interface PollInit {
+  readonly headers?: Record<string, string>;
+  readonly tls?: { readonly ca?: string; readonly rejectUnauthorized?: boolean };
+}
+
 export interface CliEnv extends DepsHost {
   spawnDetached(
     cmd: string,
@@ -134,7 +140,7 @@ export interface CliEnv extends DepsHost {
   pollStatus(
     url: string,
     signal?: AbortSignal,
-    init?: { readonly headers?: Record<string, string>; readonly tls?: { readonly ca?: string } },
+    init?: PollInit,
   ): Promise<{ servingAccount?: string | null } | undefined>;
   /**
    * Ping watcher's inter-poll delay. The real default waits `ms` (clearing the
@@ -596,26 +602,84 @@ const READY_POLL_ATTEMPTS = 50;
 
 /**
  * Wait until the freshly spawned local server is alive AND answering its
- * public /api/hello probe. Returns false (early) if the child exits, or after
- * the bounded poll budget if it never becomes reachable.
+ * public /api/hello probe (https when server.tls is configured; the readiness
+ * probe is loopback so it trusts the local cert without CA wiring). Returns
+ * false (early) if the child exits, or after the bounded poll budget if it
+ * never becomes reachable.
  */
 async function waitForLocalReady(
   pid: number,
   host: string,
   port: string,
   io: CliEnv,
+  tls = false,
 ): Promise<boolean> {
-  const url = `http://${host}:${port}/api/hello`;
+  const url = `${tls ? "https" : "http"}://${host}:${port}/api/hello`;
+  const init: PollInit | undefined = tls ? { tls: { rejectUnauthorized: false } } : undefined;
   for (let i = 0; i < READY_POLL_ATTEMPTS; i++) {
     if (!io.pidAlive(pid)) return false;
     try {
-      if ((await io.pollStatus(url)) !== undefined) return true;
+      const answer =
+        init !== undefined ? await io.pollStatus(url, undefined, init) : await io.pollStatus(url);
+      if (answer !== undefined) return true;
     } catch {
       // Server not accepting connections yet — keep polling until the deadline.
     }
     if (i < READY_POLL_ATTEMPTS - 1) await io.sleep(READY_POLL_MS);
   }
   return false;
+}
+
+/** Load the local config (if parseable) to derive listener topology for CLI output. */
+async function loadLocalConfig(root: string, envPath: string): Promise<ProxyConfig | undefined> {
+  const paths = bootstrapPaths(root);
+  const env = { ...process.env, ...readEnvFile(envPath) };
+  try {
+    return await loadConfig(paths.config, env);
+  } catch {
+    return undefined;
+  }
+}
+
+function isLoopbackBind(host: string): boolean {
+  return host === "127.0.0.1" || host === "::1" || host === "[::1]" || host === "localhost";
+}
+
+/**
+ * Print the admin UI URL(s) for the running proxy via resolveAdminEndpoint
+ * (https when TLS is configured; never the inference listener's `/`, which
+ * 404s). When no admin block is configured, say so instead of printing a dead
+ * URL; when the configured admin endpoint is invalid, warn with the reason.
+ */
+function printAdminUiUrls(
+  envPath: string,
+  config: ProxyConfig | undefined,
+  bind: string | null,
+): void {
+  if (config !== undefined && config.admin === undefined) {
+    warn("  Admin listener not configured (add an `admin` block to config.local.jsonc).");
+    return;
+  }
+  const tlsCfg = config?.admin?.tls ?? config?.server?.tls;
+  const endpoint = resolveAdminEndpoint(envPath, { tls: tlsCfg !== undefined });
+  if (!endpoint.ok) {
+    warn(`  Admin endpoint: ${endpoint.reason}`);
+    return;
+  }
+  info(`  Admin UI (local): ${endpoint.baseUrl}/`);
+  if (tlsCfg !== undefined && config?.admin !== undefined) {
+    const envAdminHost = getEnvValue(envPath, "ADMIN_HOST");
+    const configuredHost =
+      envAdminHost !== undefined && envAdminHost !== ""
+        ? envAdminHost
+        : (config.admin.host ?? config.server.host);
+    const lanHost = configuredHost === "0.0.0.0" ? bind : configuredHost;
+    if (lanHost !== null && !isLoopbackBind(lanHost)) {
+      const parsed = new URL(endpoint.baseUrl);
+      const port = parsed.port || String(config.admin.port);
+      info(`  Admin UI (LAN):   ${parsed.protocol}//${lanHost}:${port}/`);
+    }
+  }
 }
 
 async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): Promise<void> {
@@ -635,6 +699,8 @@ async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): 
   const bind = resolveBindIp(envPath, io);
   // Local mode binds the server directly to the LAN IP (or 127.0.0.1 fallback).
   const host = bind ?? "127.0.0.1";
+  const config = await loadLocalConfig(root, envPath);
+  const inferenceTls = config?.server.tls !== undefined;
 
   // Load .env values into the child environment (interpolated by config load).
   // Uses the same dotenv-compatible parser as the rest of the CLI.
@@ -659,7 +725,7 @@ async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): 
   if (!pid) die("Failed to start local proxy process.");
   writeFileSync(pidFile, `${pid}\n`, "utf8");
 
-  const ready = await waitForLocalReady(pid, host, port, io);
+  const ready = await waitForLocalReady(pid, host, port, io, inferenceTls);
   if (!ready) {
     // Don't report success for a process that died or never opened the port;
     // clean up the failed child + pid file so a retry starts cleanly.
@@ -675,8 +741,7 @@ async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): 
   }
 
   ok(`Proxy running locally (pid ${pid}, bound to ${host}:${port}).`);
-  info(`  Registry (local): http://127.0.0.1:${port}/`);
-  if (bind) info(`  Registry (LAN):   http://${bind}:${port}/`);
+  printAdminUiUrls(envPath, config, bind);
   info(`  Logs:             ${log}`);
 }
 
@@ -753,7 +818,7 @@ export function cmdSetup(
   info(`${bold("[2/4]")} Bootstrapping config…`);
   const { createdEnv } = ensureConfigFiles(paths);
   const token = ensureAuthToken(paths, rotate);
-  ensureAdminKey(paths);
+  ensureAdminKey(paths, rotate);
   resolveBindIp(paths.env, io);
 
   info(`${bold("[3/4]")} Installing + configuring Claude Code…`);
@@ -782,7 +847,11 @@ export function cmdSetup(
     info(
       "  Bedrock: set BEDROCK_API_KEY (long-term key), or leave empty to skip Bedrock entirely.",
     );
-    info("  The proxy also boots with no provider key at all; fix credentials later at /config.");
+    const adminEndpoint = resolveAdminEndpoint(paths.env);
+    const configUi = adminEndpoint.ok ? `${adminEndpoint.baseUrl}/config` : "/config (admin UI)";
+    info(
+      `  The proxy also boots with no provider key at all; fix credentials later at ${configUi}.`,
+    );
   }
   info(`Next: ${bold(`bun run cli up --${mode}`)}`);
 }
@@ -791,8 +860,10 @@ export async function cmdUp(root: string, mode: Mode, io: CliEnv = realCliEnv): 
   const paths = bootstrapPaths(root);
   ensureConfigFiles(paths);
   // Replace a missing/placeholder PROXY_INBOUND_KEY before starting, so the
-  // shipped placeholder can never be accepted as a live credential.
+  // shipped placeholder can never be accepted as a live credential, and make
+  // sure the admin key file exists for the example's admin block.
   ensureAuthToken(paths, false);
+  ensureAdminKey(paths);
   if (mode === "local") {
     await localUp(root, paths.env, io);
     return;
@@ -800,11 +871,10 @@ export async function cmdUp(root: string, mode: Mode, io: CliEnv = realCliEnv): 
   checkDocker(true, io);
   const bind = resolveBindIp(paths.env, io);
   if (!bind) die("BIND_IP is required for Docker mode. Set it in .env (LAN IPv4).");
-  const port = portValue(paths.env);
+  const config = await loadLocalConfig(root, paths.env);
   compose(root, ["up", "-d", "--build"], io);
   ok(`Running in Docker (bound to ${bind} + 127.0.0.1 only — not 0.0.0.0).`);
-  info(`  Registry (LAN):   http://${bind}:${port}/`);
-  info(`  Registry (local): http://127.0.0.1:${port}/`);
+  printAdminUiUrls(paths.env, config, bind);
   info(`  Configure Claude: ${bold("bun run cli config-claude")}`);
 }
 

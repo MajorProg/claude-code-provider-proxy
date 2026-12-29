@@ -25,7 +25,8 @@ Instructions).
 
 ```
 src/
-  server.ts            HTTP entrypoint (Bun.serve): route table, runtime, hot-reload
+  server.ts            HTTP entrypoint: inference + admin listeners (startListeners),
+                       INFERENCE_ROUTES/ADMIN_ROUTES, runtime, hot-reload
   config.ts            Config load + ${ENV} interpolation + validate + serialize
   errors.ts            ProxyError taxonomy (rendered as Anthropic error bodies)
   router.ts            Canonical id -> RouteTarget (selects translation path)
@@ -49,7 +50,7 @@ src/
     converse-events.ts Bedrock binary eventstream decoder -> Anthropic SSE
     openai-sse.ts      OpenAI SSE line parser -> Anthropic SSE
   auth/
-    inbound.ts         Validate Claude Code's inbound key (constant-time)
+    inbound.ts         Validate inference inbound keys + admin keys (constant-time)
     bedrock-mode.ts    Optional-Bedrock decision (absent/placeholder/dev-without-AWS)
     bedrock-token.ts   Mint short-lived dev Bedrock token (SigV4 via aws4fetch)
     token-provider.ts  Long-term (region-agnostic) vs dev (per-region, cached) token
@@ -82,10 +83,14 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
 
 ### Key entry points
 - **`src/server.ts` → `main()`** — loads config, builds the `Runtime`
-  (token provider + discovery + catalog + log store), starts `Bun.serve`, and
-  owns the declarative route table + `reloadRuntime` (serialized, atomic config
-  hot-reload). `createFetchHandler(getRuntime, reloadRuntime)` is the testable
-  request handler; routing/auth/CSRF is data-driven by the `ROUTES` table.
+  (token provider + discovery + catalog + log store), starts the INFERENCE
+  listener (`PORT`, default 8787) and optional ADMIN listener (`ADMIN_PORT`,
+  default 8788) through `startListeners`, and owns the config hot-reload
+  (`reloadRuntime`, serialized, atomic). `createFetchHandler(getRuntime,
+  reloadRuntime, surface)` builds one handler per surface (`"inference"` |
+  `"admin"`) backed by the declarative `INFERENCE_ROUTES` / `ADMIN_ROUTES`
+  tables; routing/auth/CSRF is data-driven. Listener topology changes on reload
+  save and log `restart required for listener changes`.
 - **`src/router.ts` → `route()`** — the single point that maps a canonical id to
   an outbound `RouteTarget` and picks the translation path.
 - **`src/cli/index.ts` → `main()`** — the operator CLI (`bun run cli <cmd>`).
@@ -106,8 +111,16 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `ping [sound]`/`doctor`, in `--local` (bare Bun process) or `--docker`
   (compose) mode.
   `bootstrap.sh` / `bootstrap.ps1` are tiny shims that only install Bun then hand
-  off to the CLI (there are no other shell scripts). `setup` auto-generates the
-  shared `PROXY_INBOUND_KEY` and auto-derives `BIND_IP`; the Claude Code model
+  off to the CLI (there are no other shell scripts). `setup` auto-generates
+  owner-only key files under `secrets/` (`secrets/proxy_inbound_key`,
+  `secrets/admin_key`; dir 0700, files 0600), writes
+  `PROXY_INBOUND_KEY_FILE` / `ADMIN_KEY_FILE` to `.env`, and auto-derives
+  `BIND_IP`; the legacy inline `PROXY_INBOUND_KEY` still works with a warning
+  (and `setup`/`up` migrate it to the file form). CLI `.env` knobs for the
+  split listeners: `PORT` (inference, 8787), `ADMIN_PORT` (admin, 8788) and
+  admin client overrides `CCPP_ADMIN_URL` / `CCPP_TLS_CA_FILE`; `status`,
+  `ping`, and `doctor` talk to the admin listener (`https://` when TLS / CA is
+  configured) using the key read at call time from `ADMIN_KEY_FILE`. The Claude Code model
   ids live in `.env` (the full `ANTHROPIC_*` family incl.
   `ANTHROPIC_DEFAULT_OPUS_MODEL` — on third-party providers that's also Claude
   Code's auto-fallback target — `ANTHROPIC_DEFAULT_FABLE_MODEL`,
@@ -132,15 +145,17 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   explicit `.ts` import extensions and `import type` for type-only imports.
   Strict flags include `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`.
   `include` covers `src`, `tests`, **and** `scripts`.
-- **Docker/compose**: the port is published only on `${BIND_IP}` (LAN) +
-  `127.0.0.1`, never `0.0.0.0`. Compose requires `BIND_IP` and
-  `PROXY_INBOUND_KEY` (both `:?`-gated); `BEDROCK_API_KEY` is optional
-  (`:-`-gated, empty disables Bedrock). In `--local` mode `BIND_IP` becomes the
-  server `HOST` bind. The base image is digest-pinned
-  (`oven/bun:1.4.5-alpine@sha256:…`), `config.example.jsonc` ships in the image
-  for the missing-config bootstrap, and both the Dockerfile `HEALTHCHECK` and
-  compose healthcheck assert a 2xx `HEAD /api/hello` (204) rather than merely
-  any HTTP response.
+- **Docker/compose**: the inference port is published only on `${BIND_IP}`
+  (LAN) + `127.0.0.1`, never `0.0.0.0`. Compose requires `BIND_IP` and
+  `PROXY_INBOUND_KEY_FILE` (both `:?`-gated; `setup`/`up` migrate a legacy-only
+  `.env`); the legacy inline `PROXY_INBOUND_KEY` is still mapped optionally
+  (`:-`), and `BEDROCK_API_KEY` is optional (`:-`-gated, empty disables
+  Bedrock). `./secrets` is mounted read-only for the key files. In `--local`
+  mode `BIND_IP` becomes the server `HOST` bind. The base image is
+  digest-pinned (`oven/bun:1.4.5-alpine@sha256:…`), `config.example.jsonc`
+  ships in the image for the missing-config bootstrap, and both the Dockerfile
+  `HEALTHCHECK` and compose healthcheck assert a 2xx `HEAD /api/hello`/HTTPS-
+  capable health probe (204/200) rather than merely any HTTP response.
 - **Config**: `config.local.jsonc` (JSONC) with `${ENV}` interpolation — bare
   `${VAR}` unset/empty resolves EMPTY with a load warning (missing info
   degrades: provider/region goes inactive, never a boot crash; warning names
@@ -162,11 +177,19 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `GET /api/config` returns display-resolved values while UI save preserves
   refs (resolved secrets are never persisted as literals). Optional top-level
   `blockedModels` is a glob list (`*`/`?`) on full canonical ids; blocked
-  models never route and are filtered from discovery/listings. **Boot never
-  fails for missing info**: a missing config file
+  models never route and are filtered from discovery/listings. `server.tls` /
+  `admin.tls` (`{certFile, keyFile}`, owner-only key file, read at boot) enable
+  native HTTPS; optional `admin: {port, host?, tls?, keys}` defines the admin
+  listener and its separate key pool (`keys` entries are
+  `{label, key|keyFile}` with unique labels; no ephemeral admin key). **Boot
+  never fails for missing info**: a missing config file
   bootstraps (real file → copy `config.example.jsonc` → example in memory →
-  built-in zero-provider default via `loadConfigResilient`), and an unset
-  `PROXY_INBOUND_KEY` mints an EPHEMERAL inbound key (printed once at boot,
+  built-in zero-provider default via `loadConfigResilient`), an admin block
+  whose every key entry is missing info (unset env ref / empty decoded path,
+  e.g. `keyFile: "${ADMIN_KEY_FILE}"` with ADMIN_KEY_FILE unset) degrades to
+  NO admin listener with an `admin_keys_unusable:<VAR>` load warning (malformed
+  entries / duplicate labels / explicit `keys: []` still fail fast), and an
+  unset inbound key mints an EPHEMERAL inbound key (printed once at boot,
   boolean marker in `/status.json`, rotates every restart AND every config
   save — the save response carries the new one — auth is never bypassed).
   STRUCTURAL errors (wrong types, non-https URLs, bad enums) still fail fast.
@@ -182,16 +205,23 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   on the immutable `Catalog`, surfaced in `/status.json` + `/api/config/status`
   + `doctor`. Requests for a disabled provider get a clean 404
   `ProviderDisabledError`; `Runtime.tokenProvider` is `| null` when disabled.
-- **Declarative route table**: `server.ts` matches requests against a `ROUTES`
-  array (`{method, match, requiresAuth, requiresCsrf?, handler}` with
-  `exact()`/`prefix()` matchers), so auth + CSRF policy is data-driven per route,
-  not scattered through the handler. `POST /api/config` and `POST /api/chat`
-  additionally require the `x-ccpp-csrf` header + same-origin `Origin`; HTML
-  pages carry a CSP + `nosniff` + `no-referrer`, and the Tailwind/Alpine CDN
-  scripts are pinned to exact versions with SHA-384 SRI (`crossorigin`,
-  `shell.ts`). The CSP still allows `'unsafe-inline'`/`'unsafe-eval'` for the
-  inline page scripts and Tailwind Play CDN (accepted residual, compensated by
-  audited escaping of untrusted values).
+- **Declarative route tables**: `server.ts` matches requests against two
+  arrays — `INFERENCE_ROUTES` (`/v1/messages`, `/v1/messages/count_tokens`,
+  inference-key-gated `/v1/models` + `/v1/tiers`, public `HEAD|GET /api/hello`;
+  everything else 404) and `ADMIN_ROUTES` (management HTML shells +
+  `/status.json`, `/api/config*`, `/api/providers/status`, `/api/logs/*`,
+  `/api/chat`, `/metrics`, plus `/api/hello`; admin-key gated) — each entry
+  `{method, match, requiresAuth, requiresCsrf?, handler}` with
+  `exact()`/`prefix()` matchers, so auth + CSRF policy is data-driven per route.
+  Without an `admin` block all admin routes 404. `POST /api/config` and
+  `POST /api/chat` additionally require the `x-ccpp-csrf` header + same-origin
+  `Origin`; HTML pages carry a CSP + `nosniff` + `no-referrer`, and the
+  Tailwind/Alpine CDN scripts are pinned to exact versions with SHA-384 SRI
+  (`crossorigin`, `shell.ts`). The CSP still allows
+  `'unsafe-inline'`/`'unsafe-eval'` for the inline page scripts and Tailwind
+  Play CDN (accepted residual, compensated by audited escaping of untrusted
+  values). Public HTML shells embed no live snapshot (the `/` page seeds an
+  empty snapshot and refreshes `/status.json` via `window.adminFetch`).
 - **Trust-boundary/relay helpers**: `paths/relay.ts` centralizes untrusted-JSON
   parsing (`parseJsonObject`/`parseUpstreamJson`), the upstream-error relay
   (`assertUpstreamOk`), header relaying, and the shared `irToAnthropicResponse`
@@ -539,12 +569,27 @@ Per-provider, verified live:
   embedded-restore for URLs) so a save never bakes a resolved secret into
   `config.local.jsonc`. `GET /api/config` still returns resolved values for
   display only.
-- **LAN-only bind.** The container listens on `0.0.0.0:8787` internally, but the
-  host publishes the port **only** on `${BIND_IP}` (LAN IPv4) + `127.0.0.1` —
-  never `0.0.0.0`. Compose requires `BIND_IP`; the Bun CLI auto-derives it
-  (RFC-1918, physical interface, excluding VPN/virtual NICs) and writes it to
-  `.env`. In `--local` mode it becomes the server `HOST` bind. This keeps the
-  service off VPN/public interfaces at the network layer.
+- **LAN-only bind.** The container listens on `0.0.0.0:8787` (inference)
+  internally, but the host publishes the port **only** on `${BIND_IP}` (LAN
+  IPv4) + `127.0.0.1` — never `0.0.0.0`. Compose requires `BIND_IP`; the Bun CLI
+  auto-derives it (RFC-1918, physical interface, excluding VPN/virtual NICs)
+  and writes it to `.env`. In `--local` mode it becomes the server `HOST`
+  bind. This keeps the service off VPN/public interfaces at the network layer.
+- **Split listeners, admin key, TLS.** Inference listener (`PORT` env,
+  default `server.port` 8787) serves ONLY `POST /v1/messages`,
+  `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /v1/tiers`
+  (inference keys), and public `HEAD|GET /api/hello`. Admin listener
+  (`ADMIN_PORT` env, default `admin.port` 8788; optional `host`) serves the
+  management surface (`/`, `/status`, `/config`, `/logs`, `/providers`,
+  `/chat`, `/status.json`, `/api/config*`, `/api/providers/status`,
+  `/api/logs/*`, `/api/chat`, `/metrics`, `/api/hello`) authenticated with
+  `config.admin.keys` ONLY (`authenticateAdmin`); inference keys never
+  authorize management and admin keys never authorize inference.
+  `/status.json` and `/v1/models` are no longer public on any listener. No
+  `admin` block → no admin listener and all admin routes 404. TLS
+  (`server.tls`, optionally overridden by `admin.tls`) is required for any
+  non-loopback admin bind; without TLS the admin listener is loopback-only
+  (non-loopback binds are downgraded to `127.0.0.1` with a warning).
 - **Prompt caching.** Provider-native prompt caching needs no code: the
   passthrough path forwards `cache_control` markers verbatim, and OpenAI-type
   providers cache automatically. Gateway-side semantic response caching is
@@ -552,27 +597,36 @@ Per-provider, verified live:
 
 ### Threat model (operator-trust boundary)
 
-The management surface (`/api/config*`, `/api/providers/status`, `/api/logs/*`,
-`/api/chat`, and the `/config`/`/providers`/`/logs`/`/chat` HTML shells' API
-calls) is gated behind the inbound
-key (`authenticateInbound`); `POST /api/config` and `POST /api/chat` additionally
-require the CSRF header + same-origin `Origin`. Within that gate, two exposures
-are **accepted by design** — the holder of a valid inbound key is treated as a
-trusted operator. Both are called out here so they are not mistaken for defects:
+The management surface on the ADMIN listener (`/status.json`, `/api/config*`,
+`/api/providers/status`, `/api/logs/*`, `/api/chat`, `/metrics`, and the
+`/config`/`/providers`/`/logs`/`/chat` HTML shells' API calls) is gated behind
+the ADMIN key (`authenticateAdmin` against `config.admin.keys`); `POST
+/api/config` and `POST /api/chat` additionally require the CSRF header +
+same-origin `Origin`. Inference keys only authorize the inference listener
+(`/v1/messages`, `/v1/messages/count_tokens`, `/v1/models`, `/v1/tiers`) and
+never authorize management; admin keys never authorize inference. HTML shells
+are public markup carrying no secret or live snapshot (the `/` page seeds an
+empty snapshot and refreshes via `window.adminFetch`). Within the admin gate,
+two exposures are **accepted by design** — the holder of a valid admin key is
+treated as a trusted operator. Both are called out here so they are not
+mistaken for defects:
 
-1. **`GET /api/config` returns fully-resolved secrets to any valid-key holder.**
-   The response includes the resolved Bedrock credential, external-provider API
-   keys, and the inbound keys themselves in cleartext — this is intentional so
-   the operator can view/edit the keys they manage (reveal-on-demand in the UI;
-   `${ENV}` form is restored on save so resolved values are never persisted to
-   `config.local.jsonc`). The short-lived minted SigV4 dev token is the one
-   exception: `describeAuth` returns metadata only (mode/region/expiry/awsPresent),
-   never the token, since it is regenerable. **Blast radius:** a single leaked
-   inbound key lets an attacker enumerate *every* other configured
-   key/provider secret. Treat the inbound key as a high-value credential; rotate
-   it (`bun run cli setup --rotate`) if exposure is suspected. If operators are
-   *not* trusted, mask secrets in the GET response (last-4) instead of returning
-   resolved values — this is deliberately not done today.
+1. **`GET /api/config` returns fully-resolved secrets to any valid ADMIN-key
+   holder.** The response includes the resolved Bedrock credential,
+   external-provider API keys, and the inbound/admin keys themselves in
+   cleartext — this is intentional so the operator can view/edit the keys they
+   manage (reveal-on-demand in the UI; `${ENV}` form is restored on save so
+   resolved values are never persisted to `config.local.jsonc`). The
+   short-lived minted SigV4 dev token is the one exception: `describeAuth`
+   returns metadata only (mode/region/expiry/awsPresent), never the token,
+   since it is regenerable. **Blast radius:** a single leaked admin key lets an
+   attacker enumerate *every* other configured key/provider secret; treat it
+   as the highest-value credential and rotate the keys (`bun run cli setup
+   --rotate`) if exposure is suspected. A leaked inference key does NOT grant
+   management access — it only authorizes inference within its configured
+   limits. If operators are *not* trusted, mask secrets in the GET response
+   (last-4) instead of returning resolved values — this is deliberately not
+   done today.
 
 2. **Authenticated config-write can send a provider credential to an
    operator-chosen PUBLIC HTTPS host.** An authenticated operator can

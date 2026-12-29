@@ -6,65 +6,66 @@ APIs, internal interfaces (DI seams), and external integration points.
 
 ## HTTP API (inbound)
 
-All routes are served by `Bun.serve` in `src/server.ts` through a single
-`createFetchHandler`, which matches each request against a declarative `ROUTES`
-table and applies that route's auth/CSRF gates before invoking its handler. The
-proxy is addressed by Claude Code as an Anthropic Messages endpoint.
+The proxy runs **two listeners** (`startListeners` in `src/server.ts`), each with
+its own `createFetchHandler(getRuntime, reloadRuntime, surface)` and declarative
+route table:
 
-The **Auth** column reflects each route's `requiresAuth` flag (the gate applied
-by the generic handler via `authenticateManagement`). Note the inference
-endpoints carry `requiresAuth: false` in the table but **self-authenticate**
-inside their dispatchers with the same inbound key.
+- **Inference listener** (`PORT`, default 8787; native HTTPS when `server.tls` is
+  configured): serves only `POST /v1/messages`, `POST /v1/messages/count_tokens`,
+  `GET /v1/models`, `GET /v1/tiers` (all inference-key gated) and the public
+  `HEAD|GET /api/hello`. Everything else → `404`.
+- **Admin listener** (`ADMIN_PORT`, default 8788; `admin.tls ?? server.tls`,
+  optional `admin` block): serves the management/observability surface. Without
+  an `admin` block no admin listener starts and every admin route returns `404`
+  (on every listener). Without TLS the admin listener is allowed only on
+  loopback; a non-loopback admin bind is downgraded to `127.0.0.1` with a
+  warning. All management **API** routes authenticate against `config.admin.keys`
+  ONLY (`authenticateAdmin`) — inference keys never authorize management.
+  `/status.json` and `/v1/models` are no longer public on any listener.
 
-### Inference & Anthropic-compatible endpoints
+The **Auth** column below names the key pool: *inference key*
+(`config.inboundAuth.keys`, `authenticateInbound`) vs *admin key*
+(`config.admin.keys`, `authenticateAdmin`). `POST /v1/messages` and
+`count_tokens` self-authenticate inside their dispatchers; the other inference
+routes are gated by the route table.
 
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| `POST` | `/v1/messages` | inbound key (self, in dispatcher) | Core inference. Body is an Anthropic Messages request; `model` is a canonical id. Returns Anthropic JSON or SSE stream. |
-| `POST` | `/v1/messages/count_tokens` | inbound key (self, in dispatcher) | Token counting. Supported only for Claude passthrough (Path P) with a `countTokensPath`; otherwise `400`. |
-| `GET` | `/v1/models` | none | Discovered canonical model ids as `{ data: [{ id }] }`, sorted. |
-| `HEAD` | `/api/hello` | none | Connection-warming probe → `204`. Never errors. |
-
-### Registry / status (human + machine)
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| `GET` | `/` or `/status` | none | Live registry HTML page. |
-| `GET` | `/status.json` | none | Registry snapshot JSON (includes `sources`, ephemeral-key marker, `servingAccount`). |
-| `GET` | `/providers` | none | Providers serving-state HTML page (discovery + per-key cooldown/quota view). |
-| `GET` | `/api/providers/status` | inbound key | Per-provider discovery + key-cooldown/quota state. |
-| `GET` | `/metrics` | inbound key | Prometheus text exposition of in-memory counters (`ccpp_requests_total`, tokens, latency, failover attempts, `ccpp_cooldown_keys`). |
-
-### Config management UI + API
+### Inference listener routes
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `GET` | `/config` | none | Config editor HTML page (public markup; browser attaches the key on each fetch). |
-| `GET` | `/api/config` | inbound key | Config as stored on disk (serialized). |
-| `GET` | `/api/config/status` | inbound key | Per-region and per-external-provider model counts + active flags. |
-| `GET` | `/api/config/auth` | inbound key | Effective outbound credential per provider (mints a dev SigV4 token when in dev mode). |
-| `POST` | `/api/config` | inbound key **+ CSRF** | Validate + persist + hot-reload a new config. Requires the `x-ccpp-csrf` header and same-origin `Origin`. |
+| `POST` | `/v1/messages` | inference key (self, in dispatcher) | Core inference. Body is an Anthropic Messages request; `model` is a canonical id. Returns Anthropic JSON or SSE stream. |
+| `POST` | `/v1/messages/count_tokens` | inference key (self, in dispatcher) | Token counting. Supported only for Claude passthrough (Path P) with a `countTokensPath`; otherwise `400`. |
+| `GET` | `/v1/models` | inference key | Canonical model ids (+ virtual tiers with `aliasOf`, `candidates`, `available`, `reasons` — blocked candidates excluded) as `{ data: [...] }`, sorted. |
+| `GET` | `/v1/tiers` | inference key | Configured virtual tiers in config order: `{ tiers: [{ name, candidates, available, resolution, reasons }] }` (blocked candidates excluded; R3 drift check). |
+| `HEAD` | `/api/hello` | none | Connection-warming probe → `204` (unlogged). Also on the admin listener. |
+| `GET` | `/api/hello` | none | Health/version JSON: `{ status: "ok", version, commit }` (unlogged). |
 
-### Built-in chat test page
-
-| Method | Path | Auth | Description |
-|---|---|---|---|
-| `GET` | `/chat` | none | Chat test page (only when `chatPage.enabled`). |
-| `POST` | `/api/chat` | inbound key **+ CSRF** | Server-side chat inference reusing the routing/translation machinery and the server-side credential — no credential in the browser. Requires the `x-ccpp-csrf` header and same-origin `Origin`; also enforces `chatPage.enabled`. |
-
-### Logging UI + API (meaningful only when logging enabled)
+### Admin listener — management surface
 
 | Method | Path | Auth | Description |
 |---|---|---|---|
-| `GET` | `/logs` | none | Log viewer HTML page (public markup). |
-| `GET` | `/api/logs/system` | inbound key | List stored (deduplicated) system prompts. |
-| `GET` | `/api/logs/system/{hash}` | inbound key | A single system prompt record. |
-| `GET` | `/api/logs/sessions` | inbound key | List captured sessions. |
-| `GET` | `/api/logs/sessions/{session}` | inbound key | List turns in a session. |
-| `GET` | `/api/logs/sessions/{session}/{turn}` | inbound key | A single turn record. |
-| `GET` | `/api/logs/analytics?days=7` | inbound key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90), plus an additive `optimizer` A/B readout (`{ arms: [...] }`, one row per token-optimizer arm present). |
-| `GET` | `/api/logs/export/system` | inbound key | ZIP of all system prompts. |
-| `GET` | `/api/logs/export/sessions?range=all\|today\|1h` | inbound key | ZIP of session turns for the range. |
+| `GET` | `/` or `/status` | none (HTML shell) | Registry HTML page (public markup; seeds an empty snapshot and refreshes `/status.json` via the admin-authenticated `window.adminFetch`). |
+| `GET` | `/status.json` | admin key | Registry snapshot JSON (includes `sources`, ephemeral-key marker, `servingAccount`, warnings). |
+| `GET` | `/config` | none (HTML shell) | Config editor HTML page (browser attaches the admin key on each fetch). |
+| `GET` | `/providers` | none (HTML shell) | Providers serving-state HTML page (discovery + per-key cooldown/quota view). |
+| `GET` | `/logs` | none (HTML shell) | Log viewer HTML page (public markup). |
+| `GET` | `/chat` | none (HTML shell) | Chat test page (only when `chatPage.enabled`); loads models from admin `/status.json`. |
+| `GET` | `/api/config` | admin key | Config as stored on disk (serialized). |
+| `GET` | `/api/config/status` | admin key | Per-region and per-external-provider model counts + active flags + warnings. |
+| `GET` | `/api/config/auth` | admin key | Effective outbound credential per provider (mints a dev SigV4 token when in dev mode). |
+| `POST` | `/api/config` | admin key **+ CSRF** | Validate + persist + hot-reload a new config. Requires the `x-ccpp-csrf` header and same-origin `Origin`. |
+| `GET` | `/api/providers/status` | admin key | Per-provider discovery + key-cooldown/quota state. |
+| `GET` | `/metrics` | admin key | Prometheus text exposition of in-memory counters (`ccpp_requests_total`, tokens, latency, failover attempts, `ccpp_cooldown_keys`). |
+| `POST` | `/api/chat` | admin key **+ CSRF** | Server-side chat inference reusing the routing/translation machinery and the server-side credential — no credential in the browser. Requires the `x-ccpp-csrf` header and same-origin `Origin`; also enforces `chatPage.enabled`. |
+| `GET` | `/api/logs/system` | admin key | List stored (deduplicated) system prompts. |
+| `GET` | `/api/logs/system/{hash}` | admin key | A single system prompt record. |
+| `GET` | `/api/logs/sessions` | admin key | List captured sessions. |
+| `GET` | `/api/logs/sessions/{session}` | admin key | List turns in a session. |
+| `GET` | `/api/logs/sessions/{session}/{turn}` | admin key | A single turn record. |
+| `GET` | `/api/logs/analytics?days=7` | admin key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90), plus an additive `optimizer` A/B readout (`{ arms: [...] }`, one row per token-optimizer arm present). |
+| `GET` | `/api/logs/export/system` | admin key | ZIP of all system prompts. |
+| `GET` | `/api/logs/export/sessions?range=all\|today\|1h` | admin key | ZIP of session turns for the range. |
+| `HEAD`/`GET` | `/api/hello` | none | Same public probe / health JSON as the inference listener. |
 
 Unknown routes return a `404` Anthropic-style error body.
 
@@ -84,9 +85,18 @@ Unknown routes return a `404` Anthropic-style error body.
 
 ## Inbound authentication contract
 
-Claude Code presents the proxy's inbound key as either
-`Authorization: Bearer <key>` or `x-api-key: <key>`. `authenticateInbound`
-extracts and validates it (constant-time) against `config.inboundAuth.keys`.
+Claude Code presents an inference key as either `Authorization: Bearer <key>`
+or `x-api-key: <key>`. `authenticateInbound` extracts and validates it
+(constant-time) against `config.inboundAuth.keys` (owner-only key files read at
+call time via `${PROXY_INBOUND_KEY_FILE}`/`keyFile`; legacy `${PROXY_INBOUND_KEY}`
+still works with a warning). The key entry returned carries labels/limits.
+
+The admin listener uses a separate credential pool: `authenticateAdmin(req,
+config)` validates the presented credential (same header forms, constant-time,
+call-time file reads) against `config.admin.keys` ONLY and returns the matched
+`AdminKeyEntry`. An inference key is rejected on admin routes; an admin key is
+rejected on inference routes. Without an admin block there are no admin keys,
+so admin routes 404 (no listener starts).
 
 > **Client gotcha:** `ANTHROPIC_API_KEY` must be empty on the client, or Claude
 > Code prefers it over `ANTHROPIC_AUTH_TOKEN` and bypasses the proxy.
@@ -95,8 +105,8 @@ extracts and validates it (constant-time) against `config.inboundAuth.keys`.
 
 ### CSRF contract (state-changing management POSTs)
 
-`POST /api/config` and `POST /api/chat` additionally require a CSRF check
-(`assertCsrf`) on top of the inbound key: the request must carry the
+`POST /api/config` and `POST /api/chat` (admin listener) additionally require a
+CSRF check (`assertCsrf`) on top of the admin key: the request must carry the
 `x-ccpp-csrf` header (a custom header only same-origin script can set without a
 CORS preflight the server never approves), and if the browser sends an `Origin`
 it must match the server's origin. Failure throws `UnauthorizedError` → `401`.
@@ -105,11 +115,16 @@ it must match the server's origin. Failure throws `UnauthorizedError` → `401`.
 
 ## Routing internals (`server.ts`)
 
-Requests are matched against a declarative `ROUTES` table and dispatched by a
-single handler built by `createFetchHandler(getRuntime, reloadRuntime)`
-(extracted from `main()` so routing + auth gates are unit-testable against plain
-`Request`s with a stubbed runtime; `getRuntime` reads the live runtime swapped on
-hot-reload).
+`createFetchHandler(getRuntime, reloadRuntime, surface)` builds a handler for one
+listener surface (`Surface = "inference" | "admin"`), matching requests against
+`INFERENCE_ROUTES` or `ADMIN_ROUTES`. Each listener has its own handler and
+credential gate (`authenticateInbound` on inference, `authenticateAdmin` on
+admin). `startListeners(opts)` binds the inference listener and (only when
+`config.admin` is set) the admin listener, returning `{ inference, admin? }`; it
+accepts an injectable `serve` seam for tests and loads TLS material from
+`server.tls` / `admin.tls`. `listenerTopologyKey(config, env)` detects listener
+changes on hot-reload (the reload saves + logs `restart required for listener
+changes` while existing listeners keep serving).
 
 ### `Route`
 ```ts
@@ -117,7 +132,7 @@ interface Route {
   method: string;
   name: string;                       // human-readable label (diagnostics)
   match: (pathname: string) => string[] | null; // captured params, or null to skip
-  requiresAuth: boolean;              // gate behind the inbound key before the handler
+  requiresAuth: boolean;              // gate behind the surface's key pool
   requiresCsrf?: boolean;             // POSTs: also require x-ccpp-csrf + Origin check
   handler: (ctx: RouteContext) => Response | Promise<Response>;
 }
@@ -126,7 +141,8 @@ Matchers: `exact(...paths)` matches one of several equivalent exact pathnames
 (returns `[]`); `prefix(base)` matches a prefix and captures the remaining path
 as `/`-split, non-empty, `decodeURIComponent`'d segments (used by the log
 system-hash / session routes). The chat page's shell route is registered only
-when `chatPage.enabled`.
+when `chatPage.enabled` (admin surface only). Without an admin block every admin
+route 404s (except the public `/api/hello` probe).
 
 ### `RouteContext`
 The per-request bundle passed to every handler: `req`, `method`, `params`
@@ -140,14 +156,32 @@ url: { searchParams: { get(name: string): string | null } }
 noted in `AGENTS.md`).
 
 ### Gates & helpers
-- `authenticateManagement(req, config)` — runs before a `requiresAuth` handler;
-  validates the inbound key via `authenticateInbound`.
+- Inference surface `requiresAuth` — validates the inference key via
+  `authenticateInbound(req.headers, config.inboundAuth.keys)`.
+- `authenticateManagement(req, config)` — admin surface `requiresAuth` gate; wraps
+  `authenticateAdmin(req, config)` (`config.admin.keys` only).
 - `assertCsrf(req, url)` — runs before a `requiresCsrf` handler (see the CSRF
   contract above).
-- `resolvePort()` — parses `PORT` with a NaN/range guard (integer in `(0, 65536)`),
-  defaulting to `8787`; throws on an invalid value (fail fast, not a silent NaN).
+- `resolvePort()` / `parsePortOverride()` — parse `PORT` (default 8787) and
+  `ADMIN_PORT` (default `admin.port` 8788) with integer `(0, 65536)` guards;
+  invalid values throw (fail fast).
 
 ---
+
+### Listener seams (`server.ts`)
+```ts
+type Surface = "inference" | "admin";
+interface ServeOptions { hostname: string; port: number; fetch: ListenerHandler;
+                         idleTimeout: number; tls?: TlsMaterial }
+interface StartListenersOptions { config: ProxyConfig; inferenceHandler: ListenerHandler;
+                                  adminHandler: ListenerHandler;
+                                  env?: Readonly<Record<string, string | undefined>>;
+                                  serve?: ServeFn | typeof Bun.serve }
+interface StartedListeners { inference: ListenerServer; admin?: ListenerServer }
+```
+`createFetchHandler(getRuntime, reloadRuntime, surface)` returns the per-surface
+handler; `startListeners` binds them (`env.HOST`/`PORT` for inference,
+`env.ADMIN_HOST`/`ADMIN_PORT` for admin, `admin.tls ?? server.tls`).
 
 ## Internal interfaces (dependency-injection seams)
 

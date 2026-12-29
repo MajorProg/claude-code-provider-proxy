@@ -157,6 +157,26 @@ describe("ROUTES table: shells, matchers and auth gates", () => {
     expect((await h()(get("/nope", ""))).status).toBe(404);
   });
 
+  test("GET / seeds an EMPTY snapshot (no models/warnings/admin data in public HTML)", async () => {
+    const config = validateConfig(
+      rawConfig({
+        loadWarnings: ["WARN_SECRET_NAME"],
+        servingChangePing: true,
+      }),
+    );
+    const h = handlerFor(runtimeFor(config, new Catalog([novaModel]), DISABLED_STORE));
+    const res = await h(get("/", ""));
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    // The shell itself is public markup, but the live snapshot is fetched by
+    // the admin-authenticated client (window.adminFetch('/status.json')).
+    expect(html).toContain("window.adminFetch('/status.json'");
+    expect(html).not.toContain("amazon.nova-lite");
+    expect(html).not.toContain("WARN_SECRET_NAME");
+    expect(html).toContain('"providers":[]');
+    expect(html).toContain('"models":[]');
+  });
+
   test("HEAD /api/hello is a 204 connection-warming probe", async () => {
     const res = await h()(new Request(`${BASE}/api/hello`, { method: "HEAD" }));
     expect(res.status).toBe(204);
@@ -962,7 +982,7 @@ describe("server bootstrap: main() + import.meta.main", () => {
       // Logging enabled -> the write-location line.
       expect(result.stdout).toMatch(/Logging enabled: writing to /);
       // Bun.serve came up and the ready line printed.
-      expect(result.stdout).toMatch(/listening on http:\/\/127\.0\.0\.1:\d+ \(registry at \/\)/);
+      expect(result.stdout).toMatch(/listening on http:\/\/127\.0\.0\.1:\d+/);
     } finally {
       rmSync(logDir, { recursive: true, force: true });
     }
