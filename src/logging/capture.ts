@@ -29,7 +29,6 @@ import type {
   TurnTelemetry,
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
-import { metricsRegistry } from "./metrics.ts";
 
 /**
  * Summarize a request's `tools` array into a ToolTrace: which tools were
@@ -160,16 +159,57 @@ export interface ToolTrace {
   readonly droppedServerTools: { name: string; type: string | undefined }[];
 }
 
-interface AnthropicMessageBody {
+/** Anthropic-wire `usage` object (superset of the fields we extract). */
+export interface AnthropicUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_input_tokens?: number;
+  cache_creation_input_tokens?: number;
+  output_tokens_details?: { thinking_tokens?: number; reasoning_tokens?: number };
+  reasoning_tokens?: number;
+  thinking_tokens?: number;
+}
+
+/** Anthropic-wire message body (non-streaming JSON response). */
+export interface AnthropicMessageBody {
   content?: unknown;
   stop_reason?: string | null;
-  usage?: {
-    input_tokens?: number;
-    output_tokens?: number;
-    cache_read_input_tokens?: number;
-    output_tokens_details?: { thinking_tokens?: number; reasoning_tokens?: number };
-    reasoning_tokens?: number;
-    thinking_tokens?: number;
+  usage?: AnthropicUsage;
+}
+
+/** Token fields extracted from one Anthropic-wire `usage` object. */
+export interface ExtractedUsage {
+  readonly inputTokens?: number;
+  readonly outputTokens?: number;
+  readonly cacheReadTokens?: number;
+  readonly cacheCreationTokens?: number;
+  readonly thinkingTokens?: number;
+}
+
+/** Finite, non-negative number coercion for usage counters; undefined otherwise. */
+function usageNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * Extract the token counters from an Anthropic-wire `usage` object. Shared by
+ * non-streaming turn capture and the always-on metadata observer so both read
+ * the exact same fields (incl. `cache_creation_input_tokens`, newly extracted).
+ */
+export function extractUsage(usage: unknown): ExtractedUsage {
+  if (typeof usage !== "object" || usage === null) return {};
+  const u = usage as Record<string, unknown>;
+  const inputTokens = usageNumber(u.input_tokens);
+  const outputTokens = usageNumber(u.output_tokens);
+  const cacheReadTokens = usageNumber(u.cache_read_input_tokens);
+  const cacheCreationTokens = usageNumber(u.cache_creation_input_tokens);
+  const thinkingTokens = extractThinkingTokens(usage);
+  return {
+    ...(inputTokens !== undefined ? { inputTokens } : {}),
+    ...(outputTokens !== undefined ? { outputTokens } : {}),
+    ...(cacheReadTokens !== undefined ? { cacheReadTokens } : {}),
+    ...(cacheCreationTokens !== undefined ? { cacheCreationTokens } : {}),
+    ...(thinkingTokens !== undefined ? { thinkingTokens } : {}),
   };
 }
 
@@ -255,35 +295,6 @@ function buildTelemetry(
     ...(thinkingType !== undefined ? { thinkingType } : {}),
     toolUseCount,
   };
-}
-
-/** Provider label for metrics: first canonical segment of the served model. */
-function metricsProvider(model: string): string {
-  const dot = model.indexOf(".");
-  return dot > 0 ? model.slice(0, dot) : "unknown";
-}
-
-/**
- * Record one captured turn's TOKEN counters into the Prometheus registry. Called
- * once per captured turn at capture completion (stream end included). The
- * request/failover/latency metrics are owned by the SERVER completion hook (the
- * single owner — see metrics.ts), so a captured success is counted exactly once
- * across the two seams without a mixed latency definition.
- */
-function observeCapturedTurn(ctx: CaptureContext, turn: TurnRecord): void {
-  try {
-    const model = turn.modelServed ?? ctx.canonicalModel;
-    metricsRegistry.observeTokens({
-      provider: metricsProvider(model),
-      model,
-      inputTokens: turn.usage.inputTokens,
-      outputTokens: turn.usage.outputTokens,
-      cacheReadTokens: turn.cacheReadTokens,
-      thinkingTokens: turn.telemetry?.thinkingTokens,
-    });
-  } catch {
-    // Metrics are best-effort telemetry; never disturb capture.
-  }
 }
 
 /**
@@ -446,7 +457,7 @@ export function resetCaptureBudget(): void {
  * budget's defaults (the same config defaults) apply. The budget is
  * process-wide so its in-flight accounting spans ALL concurrent captures.
  */
-function budgetFor(store: LogStore): CaptureBudget {
+export function captureBudgetFor(store: LogStore): CaptureBudget {
   const source = store as unknown as {
     maxTurnBytes?: unknown;
     inFlightBudgetBytes?: unknown;
@@ -683,7 +694,7 @@ export function planContentCapture(
  * thunk precisely so this (possibly expensive) canonicalization happens inside
  * the detached capture task, not on the response path.
  */
-function resolvePromptSurface(
+export function resolveCapturePromptSurface(
   surface: PromptSurface | (() => PromptSurface) | undefined,
 ): PromptSurface | undefined {
   if (surface === undefined) return undefined;
@@ -703,7 +714,8 @@ async function captureNonStreaming(
   // survives a shed/truncated body.
   const toolCalls = extractToolCallNames(content);
   const meter = new BodyCapture(budget);
-  const promptSurface = resolvePromptSurface(ctx.promptSurface);
+  const promptSurface = resolveCapturePromptSurface(ctx.promptSurface);
+  const extracted = extractUsage(body.usage);
   let stored: unknown[] = [];
   let messages: Pick<TurnRecord, "messages" | "messagesOmitted"> = {
     messages: ctx.messages,
@@ -740,13 +752,16 @@ async function captureNonStreaming(
       responseContent: stored,
       stopReason: body.stop_reason ?? null,
       usage: {
-        inputTokens: body.usage?.input_tokens ?? 0,
-        outputTokens: body.usage?.output_tokens ?? 0,
+        inputTokens: extracted.inputTokens ?? 0,
+        outputTokens: extracted.outputTokens ?? 0,
+        ...(extracted.cacheCreationTokens !== undefined
+          ? { cacheCreationTokens: extracted.cacheCreationTokens }
+          : {}),
       },
-      ...(typeof body.usage?.cache_read_input_tokens === "number"
-        ? { cacheReadTokens: body.usage.cache_read_input_tokens }
+      ...(extracted.cacheReadTokens !== undefined
+        ? { cacheReadTokens: extracted.cacheReadTokens }
         : {}),
-      telemetry: buildTelemetry(ctx, extractThinkingTokens(body.usage), toolCalls.length),
+      telemetry: buildTelemetry(ctx, extracted.thinkingTokens, toolCalls.length),
       ...(ctx.optimizer ? { optimizer: ctx.optimizer } : {}),
       toolCalls,
       bodyState: meter.bodyState,
@@ -755,10 +770,25 @@ async function captureNonStreaming(
       ...(latencyMs !== undefined ? { latencyMs } : {}),
     };
     await store.recordTurn(turn);
-    observeCapturedTurn(ctx, turn);
   } finally {
     meter.dispose();
   }
+}
+
+/**
+ * Record a non-streaming turn for a parsed Anthropic message body. Records the
+ * system prompt (deduped) then the turn; used by `captureTurn` and by the
+ * unified response observer (which parses the body once for both turn capture
+ * and request metadata — no second tee).
+ */
+export async function recordCapturedJsonTurn(
+  store: LogStore,
+  ctx: CaptureContext,
+  body: AnthropicMessageBody,
+  budget: CaptureBudget,
+): Promise<void> {
+  const systemHash = await store.recordSystemPrompt(ctx.system);
+  await captureNonStreaming(store, ctx, systemHash, body, budget);
 }
 
 /**
@@ -769,6 +799,116 @@ async function captureNonStreaming(
  * only caps a hung upstream that stops producing data while its client branch
  * never ends.
  */
+
+/**
+ * Lightweight Anthropic usage/stop-reason state fed by decoded SSE events.
+ * Every token field stays `null` until the upstream actually reports it (null
+ * is distinct from a reported zero). `applyEvent` is shared by the full turn
+ * accumulator and the metadata-only `StreamUsageAccumulator`, so the always-on
+ * observer and turn capture read usage identically.
+ */
+export class UsageAccumulator {
+  inputTokens: number | null = null;
+  outputTokens: number | null = null;
+  cacheReadTokens: number | null = null;
+  cacheCreationTokens: number | null = null;
+  thinkingTokens: number | null = null;
+  stopReason: string | null = null;
+
+  applyEvent(ev: Record<string, unknown>): void {
+    const type = ev.type as string | undefined;
+    if (type === "message_start") {
+      const msg = ev.message as { usage?: unknown } | undefined;
+      this.applyStartUsage(msg?.usage);
+    } else if (type === "message_delta") {
+      const delta = ev.delta as { stop_reason?: string | null } | undefined;
+      if (delta && "stop_reason" in delta) this.stopReason = delta.stop_reason ?? null;
+      this.applyDeltaUsage(ev.usage);
+    }
+  }
+
+  private applyStartUsage(usage: unknown): void {
+    if (typeof usage !== "object" || usage === null) return;
+    const u = usage as Record<string, unknown>;
+    if (typeof u.input_tokens === "number") this.inputTokens = u.input_tokens;
+    if (typeof u.cache_read_input_tokens === "number") {
+      this.cacheReadTokens = u.cache_read_input_tokens;
+    }
+    if (typeof u.cache_creation_input_tokens === "number") {
+      this.cacheCreationTokens = u.cache_creation_input_tokens;
+    }
+    const thinking = extractThinkingTokens(usage);
+    if (thinking !== undefined) this.thinkingTokens = thinking;
+  }
+
+  private applyDeltaUsage(usage: unknown): void {
+    if (typeof usage !== "object" || usage === null) return;
+    const u = usage as Record<string, unknown>;
+    if (typeof u.output_tokens === "number") this.outputTokens = u.output_tokens;
+    // Some upstreams only report input tokens at the end (OpenAI/Mantle streams).
+    if (typeof u.input_tokens === "number" && u.input_tokens > 0) {
+      this.inputTokens = u.input_tokens;
+    }
+    if (typeof u.cache_read_input_tokens === "number") {
+      this.cacheReadTokens = u.cache_read_input_tokens;
+    }
+    if (typeof u.cache_creation_input_tokens === "number") {
+      this.cacheCreationTokens = u.cache_creation_input_tokens;
+    }
+    const thinking = extractThinkingTokens(usage);
+    if (thinking !== undefined) this.thinkingTokens = thinking;
+  }
+}
+
+/** Cap on an un-terminated SSE line buffered by the metadata-only tracker. */
+export const MAX_USAGE_SSE_LINE_CHARS = 1_048_576;
+
+/**
+ * Metadata-only SSE usage tracker: parses Anthropic SSE `data:` lines and
+ * retains ONLY usage/stop-reason counters — never content. Used by the
+ * always-on request observer when chat-turn capture is off (no body buffering,
+ * bounded partial-line buffer).
+ */
+export class StreamUsageAccumulator {
+  readonly usage = new UsageAccumulator();
+  private buffer = "";
+  private droppingLine = false;
+
+  push(chunk: string): void {
+    this.buffer += chunk;
+    let start = 0;
+    for (;;) {
+      const nl = this.buffer.indexOf("\n", start);
+      if (nl === -1) break;
+      let end = nl;
+      if (end > start && this.buffer.charCodeAt(end - 1) === 13) end--;
+      const line = this.buffer.slice(start, end);
+      start = nl + 1;
+      if (!this.droppingLine) this.handleLine(line);
+    }
+    if (start > 0) {
+      this.buffer = this.buffer.slice(start);
+      if (this.droppingLine) this.droppingLine = false;
+    }
+    if (this.buffer.length > MAX_USAGE_SSE_LINE_CHARS) {
+      // An un-terminated oversized line carries nothing we parse (usage events
+      // are tiny); drop it and skip until its newline arrives.
+      this.buffer = "";
+      this.droppingLine = true;
+    }
+  }
+
+  private handleLine(line: string): void {
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trimStart();
+    if (payload.length === 0) return;
+    try {
+      this.usage.applyEvent(JSON.parse(payload) as Record<string, unknown>);
+    } catch {
+      // ignore non-JSON data lines
+    }
+  }
+}
 
 /**
  * Accumulates Anthropic SSE events to reconstruct content + usage + stop reason.
@@ -794,21 +934,43 @@ export class AnthropicStreamAccumulator {
   private overflowed = false;
   /** UTF-8 byte length of the unparsed {@link buffer} (the cap's unit). */
   private bufferBytes = 0;
-  inputTokens = 0;
-  outputTokens = 0;
+  /** Raw usage/stop-reason state (null = not reported by the upstream). */
+  readonly usage = new UsageAccumulator();
+
+  get inputTokens(): number {
+    return this.usage.inputTokens ?? 0;
+  }
+
+  get outputTokens(): number {
+    return this.usage.outputTokens ?? 0;
+  }
+
   /**
    * Cached-read input tokens; only the Anthropic wire reports them. Null means
    * the upstream did not report the field at all, which is distinct from a
    * reported zero.
    */
-  cacheReadTokens: number | null = null;
+  get cacheReadTokens(): number | null {
+    return this.usage.cacheReadTokens;
+  }
+
+  /** Cache-creation input tokens (`cache_creation_input_tokens`), or null. */
+  get cacheCreationTokens(): number | null {
+    return this.usage.cacheCreationTokens;
+  }
+
   /**
    * Thinking/reasoning tokens from `usage.output_tokens_details.thinking_tokens`
    * (message_start or message_delta). Null when the upstream reported none —
    * distinct from a reported zero.
    */
-  thinkingTokens: number | null = null;
-  stopReason: string | null = null;
+  get thinkingTokens(): number | null {
+    return this.usage.thinkingTokens;
+  }
+
+  get stopReason(): string | null {
+    return this.usage.stopReason;
+  }
 
   constructor(budget: CaptureBudget = sharedCaptureBudget) {
     this.meter = new BodyCapture(budget);
@@ -871,18 +1033,9 @@ export class AnthropicStreamAccumulator {
   }
 
   private handleEvent(ev: Record<string, unknown>): void {
+    this.usage.applyEvent(ev);
     const type = ev.type as string | undefined;
-    if (type === "message_start") {
-      const msg = ev.message as
-        | { usage?: { input_tokens?: number; cache_read_input_tokens?: number } }
-        | undefined;
-      if (typeof msg?.usage?.input_tokens === "number") this.inputTokens = msg.usage.input_tokens;
-      if (typeof msg?.usage?.cache_read_input_tokens === "number") {
-        this.cacheReadTokens = msg.usage.cache_read_input_tokens;
-      }
-      const thinking = extractThinkingTokens(msg?.usage);
-      if (thinking !== undefined) this.thinkingTokens = thinking;
-    } else if (type === "content_block_start") {
+    if (type === "content_block_start") {
       const index = ev.index as number;
       const block = ev.content_block as { type?: string; id?: string; name?: string } | undefined;
       if (block?.type === "text") {
@@ -917,22 +1070,6 @@ export class AnthropicStreamAccumulator {
           t.json.push(delta.partial_json);
         }
       }
-    } else if (type === "message_delta") {
-      const delta = ev.delta as { stop_reason?: string | null } | undefined;
-      const usage = ev.usage as
-        | { output_tokens?: number; input_tokens?: number; cache_read_input_tokens?: number }
-        | undefined;
-      if (delta && "stop_reason" in delta) this.stopReason = delta.stop_reason ?? null;
-      if (typeof usage?.output_tokens === "number") this.outputTokens = usage.output_tokens;
-      // Some upstreams only report input tokens at the end (OpenAI/Mantle streams).
-      if (typeof usage?.input_tokens === "number" && usage.input_tokens > 0) {
-        this.inputTokens = usage.input_tokens;
-      }
-      if (typeof usage?.cache_read_input_tokens === "number") {
-        this.cacheReadTokens = usage.cache_read_input_tokens;
-      }
-      const thinking = extractThinkingTokens(usage);
-      if (thinking !== undefined) this.thinkingTokens = thinking;
     }
   }
 
@@ -969,6 +1106,78 @@ export class AnthropicStreamAccumulator {
   }
 }
 
+/** Options for {@link recordCapturedStreamTurn}. */
+export interface RecordStreamTurnOptions {
+  readonly systemHash: string | null;
+  readonly promptSurface: PromptSurface | undefined;
+  readonly budget: CaptureBudget;
+  readonly earlyTerminated: boolean;
+  readonly clientCancelled: boolean;
+  readonly respondedAt?: string;
+}
+
+/**
+ * Build and record one streaming turn from a populated
+ * {@link AnthropicStreamAccumulator}. Shared by `captureTurn` and the unified
+ * request observer so a single tee feeds both turn capture and metadata.
+ */
+export async function recordCapturedStreamTurn(
+  store: LogStore,
+  ctx: CaptureContext,
+  acc: AnthropicStreamAccumulator,
+  opts: RecordStreamTurnOptions,
+): Promise<void> {
+  const respondedAt = opts.respondedAt ?? new Date().toISOString();
+  const latencyMs = latencyBetween(ctx.requestedAt, respondedAt);
+  // A genuine early cut (timeout / client disconnect) downgrades a body that
+  // the meter still called "full" to "truncated": the accumulation stopped
+  // mid-stream, so the payload is partial. A body the meter already shed or
+  // clipped keeps that more specific state.
+  const bodyState =
+    acc.bodyState === "full" && (opts.earlyTerminated || opts.clientCancelled)
+      ? "truncated"
+      : acc.bodyState;
+  const responseBlocks = acc.content();
+  const messages =
+    acc.bodyState === "shed"
+      ? { messages: ctx.messages }
+      : messagesFieldsFor(
+          ctx,
+          arrayBytes(contentBlockSizes(responseBlocks)),
+          opts.budget.maxTurnBytes,
+        );
+  const turn: TurnRecord = {
+    sessionId: ctx.sessionId,
+    canonicalModel: ctx.canonicalModel,
+    invocationModel: ctx.invocationModel,
+    backend: ctx.backend,
+    translationPath: ctx.translationPath,
+    streamed: true,
+    systemHash: opts.systemHash,
+    ...messages,
+    ...(opts.promptSurface ? { promptSurface: opts.promptSurface } : {}),
+    ...(ctx.tools ? { tools: ctx.tools } : {}),
+    ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
+    ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
+    responseContent: responseBlocks,
+    stopReason: acc.stopReason,
+    usage: {
+      inputTokens: acc.inputTokens,
+      outputTokens: acc.outputTokens,
+      ...(acc.cacheCreationTokens !== null ? { cacheCreationTokens: acc.cacheCreationTokens } : {}),
+    },
+    ...(acc.cacheReadTokens !== null ? { cacheReadTokens: acc.cacheReadTokens } : {}),
+    telemetry: buildTelemetry(ctx, acc.thinkingTokens ?? undefined, acc.toolCalls.length),
+    ...(ctx.optimizer ? { optimizer: ctx.optimizer } : {}),
+    toolCalls: acc.toolCalls,
+    bodyState,
+    requestedAt: ctx.requestedAt,
+    respondedAt,
+    ...(latencyMs !== undefined ? { latencyMs } : {}),
+  };
+  await store.recordTurn(turn);
+}
+
 /**
  * Capture a completed dispatch. Records the system prompt (deduped) and the
  * turn. Returns the Response to send to the client (unchanged for non-streaming;
@@ -992,12 +1201,12 @@ export function captureTurn(
   // WAS used for this request, so it still belongs in the prompt library (which
   // is never subject to body retention). Nothing per-turn reaches disk.
   if (!response.ok || !store.capturesTurns()) {
-    const promptSurface = resolvePromptSurface(ctx.promptSurface);
+    const promptSurface = resolveCapturePromptSurface(ctx.promptSurface);
     if (promptSurface) store.recordPromptSurface(promptSurface);
     return response;
   }
   const contentType = response.headers.get("content-type") ?? "";
-  const budget = budgetFor(store);
+  const budget = captureBudgetFor(store);
 
   if (contentType.includes("text/event-stream")) {
     return captureStreaming(store, ctx, response, signal, budget);
@@ -1008,9 +1217,8 @@ export function captureTurn(
   const clone = response.clone();
   runDetached(async () => {
     try {
-      const systemHash = await store.recordSystemPrompt(ctx.system);
       const body = (await clone.json()) as AnthropicMessageBody;
-      await captureNonStreaming(store, ctx, systemHash, body, budget);
+      await recordCapturedJsonTurn(store, ctx, body, budget);
     } catch (err) {
       logger.warn("log capture failed (non-streaming)", {
         session: ctx.sessionId,
@@ -1095,7 +1303,7 @@ function captureStreaming(
     const acc = new AnthropicStreamAccumulator(budget);
     // Resolve the (possibly deferred) prompt surface inside the detached task —
     // never on the response path.
-    const promptSurface = resolvePromptSurface(ctx.promptSurface);
+    const promptSurface = resolveCapturePromptSurface(ctx.promptSurface);
     // `earlyTerminated` marks a GENUINE cut: the capture timeout (hung upstream)
     // or the request-signal abort (client disconnect). It is NOT set by
     // `onClientDone`, which also fires on a normal end-of-stream. A turn cut this
@@ -1144,52 +1352,13 @@ function captureStreaming(
           armTimeout(); // data flowed: the idle window starts over
         }
       }
-      const respondedAt = new Date().toISOString();
-      const latencyMs = latencyBetween(ctx.requestedAt, respondedAt);
-      // A genuine early cut (timeout / client disconnect) downgrades a body that
-      // the meter still called "full" to "truncated": the accumulation stopped
-      // mid-stream, so the payload is partial. A body the meter already shed or
-      // clipped keeps that more specific state.
-      const bodyState =
-        acc.bodyState === "full" && (earlyTerminated || clientCancelled)
-          ? "truncated"
-          : acc.bodyState;
-      const responseBlocks = acc.content();
-      const messages =
-        acc.bodyState === "shed"
-          ? { messages: ctx.messages }
-          : messagesFieldsFor(
-              ctx,
-              arrayBytes(contentBlockSizes(responseBlocks)),
-              budget.maxTurnBytes,
-            );
-      const turn: TurnRecord = {
-        sessionId: ctx.sessionId,
-        canonicalModel: ctx.canonicalModel,
-        invocationModel: ctx.invocationModel,
-        backend: ctx.backend,
-        translationPath: ctx.translationPath,
-        streamed: true,
+      await recordCapturedStreamTurn(store, ctx, acc, {
         systemHash,
-        ...messages,
-        ...(promptSurface ? { promptSurface } : {}),
-        ...(ctx.tools ? { tools: ctx.tools } : {}),
-        ...(ctx.servingKeyLabel ? { servingKeyLabel: ctx.servingKeyLabel } : {}),
-        ...(ctx.modelServed ? { modelServed: ctx.modelServed } : {}),
-        responseContent: responseBlocks,
-        stopReason: acc.stopReason,
-        usage: { inputTokens: acc.inputTokens, outputTokens: acc.outputTokens },
-        ...(acc.cacheReadTokens !== null ? { cacheReadTokens: acc.cacheReadTokens } : {}),
-        telemetry: buildTelemetry(ctx, acc.thinkingTokens ?? undefined, acc.toolCalls.length),
-        ...(ctx.optimizer ? { optimizer: ctx.optimizer } : {}),
-        toolCalls: acc.toolCalls,
-        bodyState,
-        requestedAt: ctx.requestedAt,
-        respondedAt,
-        ...(latencyMs !== undefined ? { latencyMs } : {}),
-      };
-      await store.recordTurn(turn);
-      observeCapturedTurn(ctx, turn);
+        promptSurface,
+        budget,
+        earlyTerminated,
+        clientCancelled,
+      });
     } catch (err) {
       try {
         await reader.cancel(err);

@@ -40,6 +40,14 @@ export interface RequestServingInfo {
    * for `/api/chat`). Metadata only — never the key value.
    */
   callerKeyLabel?: string;
+  /** Claude Code session id (or `chat-ui` for `/api/chat`), when known. */
+  sessionId?: string;
+  /**
+   * Time to first response body chunk in ms, recorded by the response metadata
+   * observer once the first chunk is forwarded to the client; the completion
+   * log line includes it when already known.
+   */
+  ttfbMs?: number;
 }
 
 export const requestContext = new AsyncLocalStorage<RequestServingInfo>();

@@ -73,12 +73,7 @@ import {
 } from "./http/registry-page.ts";
 import { preconnectOrigin, toTransportError, UpstreamRequestError } from "./http/upstream.ts";
 import { buildZip, ZipLimitError } from "./http/zip.ts";
-import {
-  type CaptureContext,
-  captureTurn,
-  extractRequestTelemetry,
-  summarizeTools,
-} from "./logging/capture.ts";
+import { type CaptureContext, extractRequestTelemetry, summarizeTools } from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
 import type { ErrorClass, TurnOptimizerArm, TurnOptimizerStats } from "./logging/log-types.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
@@ -91,6 +86,11 @@ import {
   servingKeyToken,
   updateRequestContext,
 } from "./logging/request-context.ts";
+import {
+  observeInferenceResponse,
+  type RequestMetadataInput,
+  recordFailedMetadata,
+} from "./logging/request-metadata.ts";
 import { noteServing } from "./logging/serving-alert.ts";
 import { isBlockedCanonicalId } from "./model/blocklist.ts";
 import { formatCanonicalId, parseCanonicalId } from "./model/canonical-id.ts";
@@ -653,18 +653,27 @@ async function resolveOutboundAuth(
 }
 
 /**
- * Best-effort turn capture shared by the two capturing dispatchers
- * (/v1/messages and /api/chat). Returns the (possibly tee'd) response
- * unchanged when logging is disabled; otherwise wraps it so the turn is
- * recorded transparently without blocking the client.
+ * Build the metadata input for a failed inference dispatch from the request
+ * serving context (whatever the failover engine / dispatcher recorded before
+ * the error).
  */
-function maybeCaptureTurn(
-  store: LogStore,
-  response: Response,
-  ctx: CaptureContext,
-  signal?: AbortSignal,
-): Response {
-  return store.isEnabled() ? captureTurn(store, ctx, response, signal) : response;
+function failedMetadataInput(
+  serving: RequestServingInfo | undefined,
+  requestId: string,
+  requestedAt: string,
+): RequestMetadataInput {
+  return {
+    requestId: serving?.requestId ?? requestId,
+    requestedAt,
+    ...(serving?.sessionId !== undefined ? { sessionId: serving.sessionId } : {}),
+    callerKeyLabel: serving?.callerKeyLabel ?? "unknown",
+    modelRequested: serving?.requestedModel ?? "unknown",
+    ...(serving?.servedModel !== undefined ? { modelServed: serving.servedModel } : {}),
+    ...(serving?.provider !== undefined ? { provider: serving.provider } : {}),
+    ...(serving?.keyLabel !== undefined ? { servingKeyLabel: serving.keyLabel } : {}),
+    streamed: false,
+    failoverAttempts: Math.max(0, (serving?.attempts ?? 1) - 1),
+  };
 }
 
 /**
@@ -673,11 +682,8 @@ function maybeCaptureTurn(
  * see failover results without inspecting the body. Copies status/headers
  * (content-type and any existing headers preserved) and passes the body
  * stream through untouched — never buffered, so SSE streaming is unaffected.
- * Applied AFTER {@link maybeCaptureTurn}: the capture tee rebuilds the
- * response carrying only content-type/cache-control, so a header set before
- * capture would be dropped on the captured path. Errors never reach this
- * helper (dispatch throws through the error renderer), so they carry no
- * header.
+ * Applied AFTER the response observer: the observer preserves all headers,
+ * and this helper adds the served-model header on top.
  */
 export function withServedModel(response: Response, servedModel: string): Response {
   const headers = new Headers(response.headers);
@@ -1096,26 +1102,40 @@ async function dispatchMessages(
   // header — only when present (absent/blank ⇒ configured order, as before).
   const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
   const sessionId = sessionHeader ? sessionHeader : undefined;
-  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts, optimizer } =
-    await runInference(
-      config,
-      catalog,
-      tokenProvider,
-      parsed,
-      req.headers,
-      req.signal,
-      cooldownStore,
-      sessionAffinityStore,
-      sessionId,
-      bytes,
-      compactionFrontierStore,
-      caller,
-    );
+  if (sessionId !== undefined) updateRequestContext({ sessionId });
+  const {
+    response,
+    canonicalId,
+    target,
+    keyLabel,
+    servedModel,
+    failoverAttempts,
+    optimizer,
+    effectiveEffort,
+    estimatedInputTokens,
+    exactInputTokens,
+  } = await runInference(
+    config,
+    catalog,
+    tokenProvider,
+    parsed,
+    req.headers,
+    req.signal,
+    cooldownStore,
+    sessionAffinityStore,
+    sessionId,
+    bytes,
+    compactionFrontierStore,
+    caller,
+  );
 
-  // Best-effort capture (no-op when logging disabled). Never blocks/alters
-  // the client response beyond a transparent stream tee. Reuses the parsed body.
+  // Always-on observational capture (metadata + metrics + optional turn
+  // capture) through ONE pull-driven tee; never blocks/alters the client
+  // response. Reuses the parsed body.
   const toolTrace = summarizeTools(parsed.tools);
   const requestTelemetry = extractRequestTelemetry(parsed);
+  const canonicalModel = formatCanonicalId(canonicalId);
+  const tier = canonicalId.provider === VIRTUAL_PROVIDER ? canonicalId.nativeModelId : undefined;
   // Fingerprint the FULL instruction surface — the system prompt, the tool
   // definitions WITH their schemas, and injected instruction envelopes lifted out
   // of the conversation — so the prompt library distinguishes a tool-schema or
@@ -1129,34 +1149,57 @@ async function dispatchMessages(
         messages: parsed.messages,
       })
     : undefined;
+  const captureCtx: CaptureContext = {
+    sessionId: sessionId ?? `anon-${crypto.randomUUID()}`,
+    canonicalModel,
+    invocationModel: target.invocationId,
+    backend: target.backend,
+    translationPath: target.translationPath,
+    system: parsed.system,
+    messages: Array.isArray(parsed.messages) ? parsed.messages : [],
+    // Whole inbound body size: the capture layer omits an oversized
+    // conversation (storing `messagesOmitted`) rather than blowing the body
+    // budget on one giant request.
+    inboundBytes: bytes,
+    ...(promptSurface ? { promptSurface } : {}),
+    ...(toolTrace ? { tools: toolTrace } : {}),
+    ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+    modelServed: servedModel,
+    ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
+    ...(requestTelemetry.thinkingType !== undefined
+      ? { thinkingType: requestTelemetry.thinkingType }
+      : {}),
+    // Per-turn token-optimizer row (absent while the optimizer is disabled).
+    ...(optimizer ? { optimizer } : {}),
+    failoverAttempts,
+    requestedAt,
+  };
+  const streamed = (response.headers.get("content-type") ?? "").includes("text/event-stream");
   return withServedModel(
-    maybeCaptureTurn(
+    observeInferenceResponse(
       store,
       response,
       {
-        sessionId: sessionId ?? `anon-${crypto.randomUUID()}`,
-        canonicalModel: formatCanonicalId(canonicalId),
-        invocationModel: target.invocationId,
+        requestId: currentRequestContext()?.requestId ?? newRequestId(),
+        requestedAt,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+        callerKeyLabel: caller.label,
+        modelRequested: canonicalModel,
+        modelServed: servedModel,
+        provider: target.provider,
         backend: target.backend,
         translationPath: target.translationPath,
-        system: parsed.system,
-        messages: Array.isArray(parsed.messages) ? parsed.messages : [],
-        // Whole inbound body size: the capture layer omits an oversized
-        // conversation (storing `messagesOmitted`) rather than blowing the body
-        // budget on one giant request.
-        inboundBytes: bytes,
-        ...(promptSurface ? { promptSurface } : {}),
-        ...(toolTrace ? { tools: toolTrace } : {}),
-        ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
-        modelServed: servedModel,
-        ...(requestTelemetry.effort !== undefined ? { effort: requestTelemetry.effort } : {}),
-        ...(requestTelemetry.thinkingType !== undefined
-          ? { thinkingType: requestTelemetry.thinkingType }
+        ...(tier !== undefined ? { tier } : {}),
+        streamed,
+        ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
+        ...(exactInputTokens !== undefined ? { exactInputTokens } : {}),
+        ...(requestTelemetry.effort !== undefined
+          ? { requestedEffort: requestTelemetry.effort }
           : {}),
-        // Per-turn token-optimizer row (absent while the optimizer is disabled).
-        ...(optimizer ? { optimizer } : {}),
+        ...(effectiveEffort !== undefined ? { effectiveEffort } : {}),
+        ...(keyLabel !== undefined ? { servingKeyLabel: keyLabel } : {}),
         failoverAttempts,
-        requestedAt,
+        capture: captureCtx,
       },
       req.signal,
     ),
@@ -1187,6 +1230,7 @@ async function dispatchChat(
     return Response.json({ error: "chat page disabled" }, { status: 404 });
   }
   const requestedAt = new Date().toISOString();
+  updateRequestContext({ sessionId: "chat-ui" });
   // Parse at the trust boundary (uniform with dispatchMessages/CountTokens):
   // rejects non-object bodies with a clean 400 rather than a downstream cast.
   const raw = parseJsonObject((await readBodyWithLimit(req)).text, "Chat body") as {
@@ -1212,57 +1256,89 @@ async function dispatchChat(
   // No session header on the chat page ⇒ no sticky/arm ordering (the optimizer
   // arm falls back to active); the context-window guard still applies,
   // estimated from the (possibly pruned) body inside runInference.
-  const { response, canonicalId, target, keyLabel, servedModel, failoverAttempts, optimizer } =
-    await runInference(
-      config,
-      catalog,
-      tokenProvider,
-      body,
-      noHeaders,
-      req.signal,
-      cooldownStore,
-      sessionAffinityStore,
-      undefined,
-      bodyBytes,
-      compactionFrontierStore,
-      // Admin chat runs on the server credential with no inbound-key default effort.
-      undefined,
-    );
+  const {
+    response,
+    canonicalId,
+    target,
+    keyLabel,
+    servedModel,
+    failoverAttempts,
+    optimizer,
+    effectiveEffort,
+    estimatedInputTokens,
+    exactInputTokens,
+  } = await runInference(
+    config,
+    catalog,
+    tokenProvider,
+    body,
+    noHeaders,
+    req.signal,
+    cooldownStore,
+    sessionAffinityStore,
+    undefined,
+    bodyBytes,
+    compactionFrontierStore,
+    // Admin chat runs on the server credential with no inbound-key default effort.
+    undefined,
+  );
 
+  const canonicalModel = formatCanonicalId(canonicalId);
+  const tier = canonicalId.provider === VIRTUAL_PROVIDER ? canonicalId.nativeModelId : undefined;
+  const captureCtx: CaptureContext = {
+    sessionId: "chat-ui",
+    canonicalModel,
+    invocationModel: target.invocationId,
+    backend: target.backend,
+    translationPath: target.translationPath,
+    system: raw.system ?? "You are a helpful assistant.",
+    messages: Array.isArray(raw.messages) ? raw.messages : [],
+    // Whole inbound body size for the messagesOmitted decision (E4).
+    inboundBytes: bodyBytes,
+    // The chat page offers no tools, so the tool part of the surface is
+    // genuinely empty; injected instruction envelopes are still extracted.
+    // Deferred (a thunk) so the canonicalization stays off the response path.
+    // The chat body never carries effort/thinking fields (the builder above
+    // drops them), so no telemetry enums are forwarded here.
+    ...(store.captureActive()
+      ? {
+          promptSurface: deferredPromptSurface({
+            system: body.system,
+            tools: undefined,
+            messages: body.messages,
+          }),
+        }
+      : {}),
+    ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
+    modelServed: servedModel,
+    // Per-turn token-optimizer row (absent while the optimizer is disabled).
+    ...(optimizer ? { optimizer } : {}),
+    failoverAttempts,
+    requestedAt,
+  };
+  const streamed = (response.headers.get("content-type") ?? "").includes("text/event-stream");
   return withServedModel(
-    maybeCaptureTurn(
+    observeInferenceResponse(
       store,
       response,
       {
+        requestId: currentRequestContext()?.requestId ?? newRequestId(),
+        requestedAt,
         sessionId: "chat-ui",
-        canonicalModel: formatCanonicalId(canonicalId),
-        invocationModel: target.invocationId,
+        callerKeyLabel: currentRequestContext()?.callerKeyLabel ?? "unknown",
+        modelRequested: canonicalModel,
+        modelServed: servedModel,
+        provider: target.provider,
         backend: target.backend,
         translationPath: target.translationPath,
-        system: raw.system ?? "You are a helpful assistant.",
-        messages: Array.isArray(raw.messages) ? raw.messages : [],
-        // Whole inbound body size for the messagesOmitted decision (E4).
-        inboundBytes: bodyBytes,
-        // The chat page offers no tools, so the tool part of the surface is
-        // genuinely empty; injected instruction envelopes are still extracted.
-        // Deferred (a thunk) so the canonicalization stays off the response path.
-        // The chat body never carries effort/thinking fields (the builder above
-        // drops them), so no telemetry enums are forwarded here.
-        ...(store.captureActive()
-          ? {
-              promptSurface: deferredPromptSurface({
-                system: body.system,
-                tools: undefined,
-                messages: body.messages,
-              }),
-            }
-          : {}),
-        ...(keyLabel ? { servingKeyLabel: keyLabel } : {}),
-        modelServed: servedModel,
-        // Per-turn token-optimizer row (absent while the optimizer is disabled).
-        ...(optimizer ? { optimizer } : {}),
+        ...(tier !== undefined ? { tier } : {}),
+        streamed,
+        ...(estimatedInputTokens !== undefined ? { estimatedInputTokens } : {}),
+        ...(exactInputTokens !== undefined ? { exactInputTokens } : {}),
+        ...(effectiveEffort !== undefined ? { effectiveEffort } : {}),
+        ...(keyLabel !== undefined ? { servingKeyLabel: keyLabel } : {}),
         failoverAttempts,
-        requestedAt,
+        capture: captureCtx,
       },
       req.signal,
     ),
@@ -2537,19 +2613,38 @@ export function createFetchHandler(
       // around handler execution; the engine records the REAL model + serving
       // key into it and the completion log below reads them back.
       let serving: RequestServingInfo | undefined;
+      let failureRecorded = false;
       if (!matched) {
         res = notFound();
       } else {
         let callerKeyLabel: string | undefined;
-        if (matched.route.requiresAuth) {
-          // The two listeners never share credentials: admin routes accept
-          // config.admin.keys only, inference routes config.inboundAuth.keys.
-          callerKeyLabel = isAdmin
-            ? authenticateManagement(req, runtime.config).label
-            : authenticateInbound(req.headers, runtime.config.inboundAuth.keys).label;
-        }
-        if (matched.route.requiresCsrf) {
-          assertCsrf(req, url);
+        try {
+          if (matched.route.requiresAuth) {
+            // The two listeners never share credentials: admin routes accept
+            // config.admin.keys only, inference routes config.inboundAuth.keys.
+            callerKeyLabel = isAdmin
+              ? authenticateManagement(req, runtime.config).label
+              : authenticateInbound(req.headers, runtime.config.inboundAuth.keys).label;
+          }
+          if (matched.route.requiresCsrf) {
+            assertCsrf(req, url);
+          }
+        } catch (err) {
+          // Pre-dispatch auth/CSRF rejection on an inference route: count the
+          // request in metrics exactly once (single metrics owner) WITHOUT
+          // persisting a metadata row (no authenticated caller label exists).
+          if (matched.route.name === "messages" || matched.route.name === "chat") {
+            const rendered = errorResponse(err, { requestId, method, path: pathname });
+            recordFailedMetadata(
+              undefined,
+              failedMetadataInput(undefined, requestId, new Date(startedAt).toISOString()),
+              rendered.status,
+              null,
+              Date.now() - startedAt,
+            );
+            return rendered;
+          }
+          throw err;
         }
         const ctx: RouteContext = {
           req,
@@ -2566,16 +2661,22 @@ export function createFetchHandler(
           params: matched.params,
         };
         const handle = matched.route.handler;
-        serving = callerKeyLabel !== undefined ? { requestId, callerKeyLabel } : { requestId };
+        const sessionHeader = req.headers.get("x-claude-code-session-id")?.trim();
+        serving = {
+          requestId,
+          ...(callerKeyLabel !== undefined ? { callerKeyLabel } : {}),
+          ...(sessionHeader ? { sessionId: sessionHeader } : {}),
+        };
         // Errors are rendered INSIDE the request-context scope so errorResponse
         // can attribute them (requested model + attempted key), same as the
         // completion line. Failed inference turns are recorded as minimal
         // failure rows (with a mapped error_class) so /api/logs/analytics
-        // `errors` is non-zero in production — never double-counted in metrics
-        // (the metrics hook below owns request/latency/failover).
+        // `errors` is non-zero in production; the dispatch-error path is the
+        // single metrics owner for failure requests.
         res = await requestContext.run(serving, () =>
           Promise.resolve(handle(ctx)).catch((err: unknown) => {
-            if (matched.route.name === "messages" || matched.route.name === "chat") {
+            const isInference = matched.route.name === "messages" || matched.route.name === "chat";
+            if (isInference) {
               recordFailedTurn(
                 runtime.logStore,
                 req,
@@ -2585,35 +2686,39 @@ export function createFetchHandler(
               );
             }
             noteUpstreamError(runtime.logStore, err, serving, requestId, pathname);
-            return errorResponse(err, { requestId, method, path: pathname });
+            const rendered = errorResponse(err, { requestId, method, path: pathname });
+            if (isInference) {
+              // Auth failures happen inside the messages dispatcher (the
+              // route itself is unauthenticated so the dispatcher owns it):
+              // count the request in metrics once but do NOT persist a
+              // metadata row — no authenticated caller label exists.
+              const persistStore = err instanceof UnauthorizedError ? undefined : runtime.logStore;
+              recordFailedMetadata(
+                persistStore,
+                failedMetadataInput(serving, requestId, new Date(startedAt).toISOString()),
+                rendered.status,
+                mapErrorClass(err),
+                Date.now() - startedAt,
+              );
+              failureRecorded = true;
+            }
+            return rendered;
           }),
         );
       }
 
       const isApi = pathname.startsWith("/v1/") || pathname.startsWith("/api/");
-      // Prometheus counters (src/logging/metrics.ts): the SERVER hook is the
-      // SINGLE owner of request/latency/failover metrics for every inference
-      // completion (success AND failure). Capture records TOKENS only (at stream
-      // end). Latency is therefore one consistent definition — time-to-response
-      // — instead of a TTFB/end-to-end mix, and a request is counted exactly
-      // once.
       const routeName = matched?.route.name;
-      if (routeName === "messages" || routeName === "chat") {
-        // Model/provider from the routed/served id where known, `unknown` for
-        // pre-routing failures (the registry also hard-caps label cardinality).
-        const model = serving?.servedModel ?? serving?.requestedModel ?? "unknown";
-        const provider =
-          serving?.provider ??
-          (model !== "unknown" && model.includes(".")
-            ? model.slice(0, model.indexOf("."))
-            : "unknown");
-        metricsRegistry.observeRequest({
-          provider,
-          model,
-          status: res.status,
-          latencyMs: Date.now() - startedAt,
-          failoverAttempts: serving?.attempts !== undefined ? Math.max(0, serving.attempts - 1) : 0,
-        });
+      if ((routeName === "messages" || routeName === "chat") && !res.ok && !failureRecorded) {
+        // A non-thrown error Response (e.g. chat disabled 404) is still one
+        // failed inference request: record it once.
+        recordFailedMetadata(
+          runtime.logStore,
+          failedMetadataInput(serving, requestId, new Date(startedAt).toISOString()),
+          res.status,
+          null,
+          Date.now() - startedAt,
+        );
       }
       // The connection-warming probe fires before every session — one completion
       // line per probe is pure noise, so it is never logged.
@@ -2629,6 +2734,7 @@ export function createFetchHandler(
         // the REAL canonical model that answered + which pool key served it.
         ...(serving?.requestedModel !== undefined ? { requested: serving.requestedModel } : {}),
         ...(serving?.servedModel !== undefined ? { served: serving.servedModel } : {}),
+        ...(serving?.ttfbMs !== undefined ? { ttfbMs: serving.ttfbMs } : {}),
         ...(serving?.provider !== undefined && serving.keyLabel !== undefined
           ? { key: servingKeyToken(serving.provider, serving.keyLabel) }
           : {}),

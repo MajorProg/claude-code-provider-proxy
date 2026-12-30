@@ -890,7 +890,7 @@ describe("MetricsRegistry", () => {
     expect(text).toContain('ccpp_requests_total{provider="unknown",model="unknown",status="0"} 1');
   });
 
-  test("captured turns feed TOKEN counters only (capture seam; server owns requests)", async () => {
+  test("captureTurn writes no metrics itself (single owner is the response observer)", async () => {
     resetMetricsRegistryForTests();
     const rec: Recorded = { turns: [] };
     const resp = new Response(readFixtureText("meta-messages.json"), {
@@ -899,17 +899,28 @@ describe("MetricsRegistry", () => {
     const out = captureTurn(stubStore(rec), ctx({ failoverAttempts: 1 }), resp);
     await out.json();
     await flush();
-    // Imported lazily via the module singleton the capture seam writes to.
+    // The response observer (request-metadata.ts) is the single metrics owner:
+    // a standalone captureTurn call records neither requests nor tokens.
     const { metricsRegistry } = await import("../src/logging/metrics.ts");
     const text = metricsRegistry.render();
-    expect(text).toContain(
-      'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-ember-1.1"} 50',
-    );
-    // Single owner: the SERVER hook records requests/latency/failover, capture
-    // records only tokens — so a captured turn must NOT appear in request or
-    // failover series.
+    expect(text).not.toContain("ccpp_tokens_thinking_total{");
     expect(text).not.toContain('status="200"} 1');
-    expect(text).not.toContain('ccpp_failover_attempts_total{provider="meta"');
     resetMetricsRegistryForTests();
+  });
+
+  test("captured turn body carries cacheCreationTokens (schema-free usage field)", async () => {
+    const rec: Recorded = { turns: [] };
+    const body = JSON.stringify({
+      type: "message",
+      role: "assistant",
+      content: [{ type: "text", text: "ok" }],
+      stop_reason: "end_turn",
+      usage: { input_tokens: 10, output_tokens: 2, cache_creation_input_tokens: 7 },
+    });
+    const resp = new Response(body, { headers: { "content-type": "application/json" } });
+    const out = captureTurn(stubStore(rec), ctx(), resp);
+    await out.json();
+    await flush();
+    expect(rec.turns[0]?.usage.cacheCreationTokens).toBe(7);
   });
 });

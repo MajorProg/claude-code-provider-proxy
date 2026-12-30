@@ -5,12 +5,13 @@
  *   - ONE process-wide registry ({@link metricsRegistry}); counters live for
  *     the process lifetime and reset on restart (no persistence — Prometheus
  *     scrapes derive rates from the monotonic counters).
- *   - Recording seams: successful captured turns are recorded at capture
- *     completion (stream end included — `capture.ts` calls
- *     {@link MetricsRegistry.observeTurn}); inference requests that never reach
- *     capture (errors, logging disabled) are recorded by the server completion
- *     hook via {@link MetricsRegistry.observeRequest}. A captured success is
- *     therefore counted exactly once (the server hook skips it).
+ *   - SINGLE OWNER: the always-on request observer
+ *     (`src/logging/request-metadata.ts`) records request + latency + failover
+ *     + TTFB + token counters once per successful inference request (capture on
+ *     or off, logging enabled or not); the dispatch-error path records the
+ *     same request/latency/failover observation once per failure. The server
+ *     completion hook no longer observes metrics for messages/chat and turn
+ *     capture no longer records tokens, so nothing is double-counted.
  *   - Label sets derive ONLY from observed traffic (provider × served model
  *     × HTTP status), sanitized + length-bounded, AND hard-capped: at most
  *     {@link MAX_MODEL_LABELS} distinct (provider, model) pairs are admitted
@@ -18,13 +19,12 @@
  *     arbitrary requested model ids on the error path cannot grow the series
  *     set without bound. No prompt content, keys, or session ids ever become
  *     labels.
- *   - Latency is exported as global `_sum`/`_count` pairs (no labels) —
- *     per-label histograms would multiply series by every model. `_count` only
- *     counts observations that actually carried a finite, non-negative
- *     `latencyMs` (unknown latency is skipped, not coerced to 0). Note the
- *     semantic caveat documented on {@link MetricsObservation.latencyMs}: the
- *     server's non-captured hook reports time-to-response while captured turns
- *     report end-to-end latency until a single owner records both.
+ *   - Latency and TTFB are exported as global `_sum`/`_count` pairs (no
+ *     labels) — per-label histograms would multiply series by every model.
+ *     `_count` only counts observations that actually carried a finite,
+ *     non-negative value (unknown values are skipped, not coerced to 0).
+ *     With the single owner, latency is one definition (request receipt to
+ *     response completion) for every inference request.
  *   - Recording is synchronous and lock-free: JavaScript is single-threaded
  *     and no method yields, so a turn's counters and label admission are
  *     atomic with respect to concurrent requests in the same process.
@@ -95,14 +95,15 @@ export interface MetricsObservation {
   readonly cacheReadTokens?: number | undefined;
   readonly thinkingTokens?: number | undefined;
   /**
-   * Latency in ms, when known. SEMANTIC CAVEAT: captured turns report
-   * end-to-end latency, while the server completion hook (non-captured
-   * completions) reports time-to-response. The two feed the same global
-   * `ccpp_request_latency_ms_*` pair; until a single owner records request +
-   * latency with one definition, scrape consumers should treat the pair as
-   * mixed. Undefined/non-finite/negative values are NOT counted at all.
+   * End-to-end latency in ms (request receipt -> response completion), when
+   * known. Undefined/non-finite/negative values are NOT counted at all.
    */
   readonly latencyMs?: number | undefined;
+  /**
+   * Time to first response body chunk in ms, when known. Undefined/non-finite/
+   * negative values are NOT counted at all.
+   */
+  readonly ttfbMs?: number | undefined;
   /** Failover attempts beyond the first for this request (0 = primary). */
   readonly failoverAttempts?: number | undefined;
 }
@@ -122,6 +123,8 @@ export class MetricsRegistry {
   readonly #labelKeys = new Set<string>();
   #latencySum = 0;
   #latencyCount = 0;
+  #ttfbSum = 0;
+  #ttfbCount = 0;
   /** Cumulative bytes elided from old context by the token optimizer. */
   #contextPrunedBytes = 0;
   /** Number of requests where the token optimizer pruned old context. */
@@ -137,6 +140,8 @@ export class MetricsRegistry {
     this.#labelKeys.clear();
     this.#latencySum = 0;
     this.#latencyCount = 0;
+    this.#ttfbSum = 0;
+    this.#ttfbCount = 0;
     this.#contextPrunedBytes = 0;
     this.#contextPrunedTurns = 0;
   }
@@ -173,6 +178,10 @@ export class MetricsRegistry {
     if (obs.latencyMs !== undefined && Number.isFinite(obs.latencyMs) && obs.latencyMs >= 0) {
       this.#latencySum += obs.latencyMs;
       this.#latencyCount += 1;
+    }
+    if (obs.ttfbMs !== undefined && Number.isFinite(obs.ttfbMs) && obs.ttfbMs >= 0) {
+      this.#ttfbSum += obs.ttfbMs;
+      this.#ttfbCount += 1;
     }
     const extra = Math.floor(nonNegative(obs.failoverAttempts));
     if (extra > 0) {
@@ -283,7 +292,7 @@ export class MetricsRegistry {
     }
 
     lines.push(
-      "# HELP ccpp_request_latency_ms_sum Inference latency in milliseconds (captured turns: end-to-end; non-captured completions: time-to-response; sum over observations with known latency).",
+      "# HELP ccpp_request_latency_ms_sum Inference latency in milliseconds (request receipt to response completion; sum over observations with known latency).",
     );
     lines.push("# TYPE ccpp_request_latency_ms_sum counter");
     lines.push(`ccpp_request_latency_ms_sum ${this.#latencySum}`);
@@ -292,6 +301,15 @@ export class MetricsRegistry {
     );
     lines.push("# TYPE ccpp_request_latency_ms_count counter");
     lines.push(`ccpp_request_latency_ms_count ${this.#latencyCount}`);
+
+    lines.push(
+      "# HELP ccpp_ttfb_ms_sum Time to first response body chunk in milliseconds (sum over observations with known TTFB).",
+    );
+    lines.push("# TYPE ccpp_ttfb_ms_sum counter");
+    lines.push(`ccpp_ttfb_ms_sum ${this.#ttfbSum}`);
+    lines.push("# HELP ccpp_ttfb_ms_count TTFB observations with known TTFB.");
+    lines.push("# TYPE ccpp_ttfb_ms_count counter");
+    lines.push(`ccpp_ttfb_ms_count ${this.#ttfbCount}`);
 
     lines.push(
       "# HELP ccpp_failover_attempts_total Failover attempts beyond the first attempt, by provider and served model.",

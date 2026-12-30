@@ -20,6 +20,12 @@
 export interface TurnUsage {
   readonly inputTokens: number;
   readonly outputTokens: number;
+  /**
+   * Cache-creation input tokens (`usage.cache_creation_input_tokens`) when the
+   * upstream reported them. Stored ONLY inside the schema-free turn body JSON
+   * (the `turns` table has no column for it; `request_metadata` does).
+   */
+  readonly cacheCreationTokens?: number;
 }
 
 /**
