@@ -918,3 +918,18 @@ the artifacts, the swarm/Owner configures the role sessions:
   published ports, and in-container doctor exit 0 with the dual-mode warning.
 - **H4 unchanged:** rollout stays Owner-manual; the agent never touches `.90`
   (the agent prepares this add-on + updated declaration/runbook only).
+
+- **Amendment 2026-12-30b (supersedes the zai `reasoning: {wire:"none"}` ruling above):**
+  during the Owner-manual image test, Claude Code sent `output_config.effort`
+  and the `wire:"none"` zai mapping rejected it with `400 Provider "zai":
+  reasoning effort is not supported` (same class of 400 observed for DeepSeek
+  before its `anthropic_reasoning_effort` block was present on `.90`). The
+  z.ai native Anthropic wire was live-probed 2026-12-30: baseline,
+  `reasoning_effort:"high"`, `output_config:{effort:"high"}` and
+  `thinking:{type:"disabled"}` all returned 200. The declaration and example
+  therefore use `reasoning: { wire: "anthropic_reasoning_effort" }` for zai
+  (top-level `reasoning_effort` via the documented DeepSeek map; `output_config`
+  removed). Consequence: explicit client effort and role-key `defaultEffort`
+  are now mapped on the zai candidate too (no 400); `zaiWire` remains the
+  opt-in OpenAI-wire alternative. `.90`'s live config was patched with the
+  same `reasoning` blocks (deepseek + zai) before the new image was re-applied.

@@ -206,7 +206,10 @@
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
       "modelsUrl": "https://api.z.ai/api/paas/v4/models",
-      "reasoning": { "wire": "none" },
+      // z.ai anthropic wire accepts top-level reasoning_effort (live-probed
+      // 2026-12-30 -> 200); Claude Code sends output_config.effort, so map it
+      // rather than reject with 400.
+      "reasoning": { "wire": "anthropic_reasoning_effort" },
       // z.ai docs: GLM-5.2 / 5.3 / 5.4 have a 1M-token (1,000,000) input window
       // and 128K output — https://docs.z.ai/guides/llm/glm-5.4
       // (also /glm-5.3, /glm-5.3-flash, /glm-5.2).

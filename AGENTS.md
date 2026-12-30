@@ -270,8 +270,10 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   native Anthropic wire as the current production config (`type: "anthropic"`,
   bearer, `https://api.z.ai/api/anthropic`, `countTokens: true`,
   `https://api.z.ai/api/paas/v4/models`, `accountScoped: true`,
-  `reasoning: {wire:"none"}` — no effort translation verified on this wire;
-  no `zaiWire`; 2-entry live pool `ZAI_API_KEY_FILE`/`ZAI_API_KEY_SECONDARY_FILE`
+  `reasoning: {wire:"anthropic_reasoning_effort"}` — z.ai anthropic wire
+  accepts top-level `reasoning_effort` (live-probed 2026-12-30 -> 200) and
+  Claude Code sends `output_config.effort`, so client effort is mapped instead
+  of rejected 400; no `zaiWire`; 2-entry live pool `ZAI_API_KEY_FILE`/`ZAI_API_KEY_SECONDARY_FILE`
   labels primary/secondary, tertiary..quinary documented optional future
   entries), `eurouter`, `gemini`, `mistral` (each `reasoning: {wire:"none"}` +
   verified `contextWindows`); `zaiWire` + `openai_reasoning_effort` stays an
@@ -744,7 +746,7 @@ Per-provider, verified live:
 | Provider | `type` | Auth | Endpoint | `count_tokens` | Discovery | Notes |
 |---|---|---|---|---|---|---|
 | DeepSeek | anthropic | x-api-key | `api.deepseek.com/anthropic` | ✅ | `api.deepseek.com/v1/models` | Single global endpoint. Native id `deepseek-flash` verified 2026-12-29 (`/v1/models` + live effort probes); anthropic wire accepts top-level `reasoning_effort` mapped via `reasoning: { wire: "anthropic_reasoning_effort" }` (minimal→low, low→low, medium→high, high→high, xhigh→max, max→max), `thinking` enabled/disabled passed through, `output_config` removed. A raw client-supplied `reasoning_effort` on this wire is stripped from the body and never forwarded as-is; `reasoning_effort` is re-emitted only from validated effort controls (precedence client `output_config.effort` > `ccpp_reasoning_effort` > thinking-disabled rewrite > key/provider defaults), and dropped entirely when no control supplies one. Live effort fixtures in `tests/fixtures/deepseek-effort-*.json`. |
-| z.ai / GLM | anthropic | bearer | `api.z.ai/api/anthropic` | ✅ | `api.z.ai/api/paas/v4/models` | Documented Claude-Code endpoint (docs.z.ai devpack). Coding plan: glm-5.3 + glm-5.3-flash only; quota = 5h window + weekly; 429 error codes 1302/1305/1308/1310/1311/1313/1113 (reset stamps parsed; 1313 Fair-Usage is account-scoped); 1261 = context-length 400; public rate-limits page removed (console-only). Set `accountScoped: true` for single-account pools. OpenAI wire: see the `zaiWire` bullet above (Preserved Thinking, effort, request_id, stream-error finish_reasons, inclusive prompt_tokens). |
+| z.ai / GLM | anthropic | bearer | `api.z.ai/api/anthropic` | ✅ | `api.z.ai/api/paas/v4/models` | Documented Claude-Code endpoint (docs.z.ai devpack). The native Anthropic wire accepts top-level `reasoning_effort` (live-probed 2026-12-30 -> 200; use `reasoning: { wire: "anthropic_reasoning_effort" }` so Claude Code's `output_config.effort` is mapped, not rejected 400). Coding plan: glm-5.3 + glm-5.3-flash only; quota = 5h window + weekly; 429 error codes 1302/1305/1308/1310/1311/1313/1113 (reset stamps parsed; 1313 Fair-Usage is account-scoped); 1261 = context-length 400; public rate-limits page removed (console-only). Set `accountScoped: true` for single-account pools. OpenAI wire: see the `zaiWire` bullet above (Preserved Thinking, effort, request_id, stream-error finish_reasons, inclusive prompt_tokens). |
 | Gemini | openai | bearer | `generativelanguage.googleapis.com/v1beta/openai` | ❌ | `.../v1beta/openai/models` | Discovery returns `models/gemini-…`; the `models/` prefix is stripped. |
 | Alibaba / Qwen | anthropic | x-api-key | `dashscope-intl.aliyuncs.com/apps/anthropic` | ✅ | `.../compatible-mode/v1/models` | Host-templated; EU (Frankfurt) by default. |
 | EUrouter | openai | bearer | `api.eurouter.ai/v1` | ❌ | `.../v1/models` | EU data-residency router (not openrouter.ai). |

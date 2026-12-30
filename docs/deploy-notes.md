@@ -551,3 +551,42 @@ and the Owner's explicit go while the Owner is present.
   → 2328 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %),
   including the new dual-listener tests. Coverage allowlist updated only for
   line shifts (server.ts main/guards + cli/index.ts boot guard); no new masks.
+
+## 2026-12-30 — .90 image swap (pre-rollout test) + zai/deepseek effort-mapping hotfix
+
+- **Context:** Owner instructed build-on-`.90` + registry push + image replace
+  without full config/secret/TLS rollout yet. Image built on `.90` from
+  `main` @ `27fed9bfbfcdac13e7a521959bf322f7f6734e71` (`CCPP_VERSION=0.2.0`,
+  arm64) and pushed to `192.168.1.190:5000/chimera/claude-code-provider-proxy`
+  tags `sha-27fed9b…` / `latest` (digest `sha256:0482d569…cabf`). Registry CA
+  installed on `.90` at `/etc/docker/certs.d/192.168.1.190:5000/ca.crt`.
+- **Failure found on first image swap:** the new image with the OLD `.90`
+  config rejected Claude Code's `output_config.effort` with `400 Provider
+  "deepseek": reasoning effort is not supported` (old config has no `reasoning`
+  blocks → wire `none`). Container was rolled back to the old image
+  (`f4b5bb77…`) immediately.
+- **Hotfix:** `.90` `config.local.jsonc` backed up to
+  `config.local.jsonc.bak-newimage-20261230T062921Z`, then `reasoning: { "wire":
+  "anthropic_reasoning_effort" }` added to `deepseek` and `zai`. z.ai native
+  Anthropic wire live-probed 2026-12-30: baseline, `reasoning_effort:"high"`,
+  `output_config:{effort:"high"}`, `thinking:{type:"disabled"}` → all 200.
+  Repo declaration/example/tests/docs updated to the same zai mapping
+  (spec amendment 2026-12-30b).
+- **Validation before re-applying:** canary container on `127.0.0.1:18787`
+  (same new image, old config + hotfix, temp logs): `sonnet-like` baseline /
+  `output_config.effort:"high"` / `ccpp_reasoning_effort:"xhigh"`,
+  `opus-like` `output_config.effort:"high"`, `haiku-like` `output_config.effort:"high"`
+  → all 200 with `x-ccpp-served-model`. Canary + temp env/logs removed.
+- **Applied:** `claude-code-provider-proxy:local` retagged to the new image and
+  container recreated via compose. Verified from `.90` (docker exec) and from
+  the Mac through `http://192.168.1.90:8787/v1/messages` with
+  `output_config.effort:"high"` → 200; `/api/hello` →
+  `{status:"ok",version:"0.2.0",commit:"27fed9b…"}`; container healthy.
+- **State after swap:** new image still runs the OLD `.90` compose/config
+  (only 8787 HTTP, old tiers incl. Meta, old capture flags, no admin/TLS/
+  blockedModels/role keys). Full production shape remains the Owner-manual
+  runbook rollout (`docs/rollout-runbook.md`). Rollback tag:
+  `claude-code-provider-proxy:rollback-20261230T062416Z` (`f4b5bb77…`).
+- **Verification (DoD):** run on the repo state with this note; recorded on
+  merge/push (expected: full `bun run format && bun run typecheck && bun run
+  lint && bun run test:coverage` green, 100 % coverage gate).

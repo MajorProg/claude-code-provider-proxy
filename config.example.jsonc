@@ -157,9 +157,10 @@
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
       "modelsUrl": "https://api.z.ai/api/paas/v4/models",
-      // No effort translation is verified on this anthropic wire (explicit
-      // effort controls are rejected 400); OpenAI-wire effort is opt-in below.
-      "reasoning": { "wire": "none" },
+      // The anthropic wire accepts top-level reasoning_effort (live-probed
+      // 2026-12-30 -> 200); map client effort controls instead of rejecting
+      // them 400. OpenAI-wire effort is the opt-in alternative below.
+      "reasoning": { "wire": "anthropic_reasoning_effort" },
       // Verified z.ai docs: GLM-5.2 / 5.3 / 5.4 = 1M-token input window
       // (https://docs.z.ai/guides/llm/glm-5.4).
       "contextWindows": [{ "pattern": "^glm-5\\.(2|3|4)", "tokens": 1000000 }]

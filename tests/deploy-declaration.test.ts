@@ -253,7 +253,7 @@ describe("deploy/config.jsonc — providers, clones, reasoning, context windows"
     }
   });
 
-  test("zai: native anthropic wire (same as production), 2-file pool, no zaiWire, reasoning none", () => {
+  test("zai: native anthropic wire (same as production), 2-file pool, no zaiWire, reasoning anthropic_reasoning_effort", () => {
     const zai = cfg.providers.external.zai;
     expect(zai?.type).toBe("anthropic");
     expect(zai?.auth).toBe("bearer");
@@ -268,13 +268,13 @@ describe("deploy/config.jsonc — providers, clones, reasoning, context windows"
       { credential: { kind: "file", envVar: "ZAI_API_KEY_SECONDARY_FILE" }, label: "secondary" },
     ]);
     expect(zai?.zaiWire).toBeUndefined();
-    expect(zai?.reasoning?.wire).toBe("none");
+    expect(zai?.reasoning?.wire).toBe("anthropic_reasoning_effort");
     expect(zai?.contextWindows).toEqual([{ pattern: "^glm-5\\.(2|3|4)", tokens: 1000000 }]);
 
     const target = route(cfg, new Catalog([]), parseCanonicalId("zai.anthropic.global.glm-5.4"));
     expect(target.provider).toBe("zai");
     expect(target.translationPath).toBe("passthrough");
-    expect(target.reasoning?.wire).toBe("none");
+    expect(target.reasoning?.wire).toBe("anthropic_reasoning_effort");
     expect(target.zaiWire).toBeUndefined();
     expect(target.contextWindowTokens).toBe(1000000);
   });
