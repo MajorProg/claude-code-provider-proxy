@@ -2636,7 +2636,7 @@ export function createFetchHandler(
           ? { attempts: serving.attempts }
           : {}),
         // Caller key attribution (label only, never the key value).
-        ...(serving?.callerKeyLabel !== undefined ? { caller: serving.callerKeyLabel } : {}),
+        ...(serving?.callerKeyLabel !== undefined ? { keyLabel: serving.callerKeyLabel } : {}),
       });
       return res;
     } catch (err) {

@@ -926,9 +926,11 @@ describe("clone provider serving labels + status views", () => {
       }
       expect(stdout).toBe("");
       expect(currentServingKey()).toBe("deepseek/default");
-      const completed = logs.find((l) => l.includes("request completed"));
-      expect(completed).toContain("served=deepseek-max.anthropic.global.deepseek-flash");
-      expect(completed).toContain("key=deepseek-max/default");
+      const completedLine = logs.find((l) => l.includes("request completed"));
+      expect(completedLine).toBeDefined();
+      const completed = JSON.parse(completedLine as string) as Record<string, unknown>;
+      expect(completed.served).toBe("deepseek-max.anthropic.global.deepseek-flash");
+      expect(completed.key).toBe("deepseek-max/default");
 
       // Switching to another clone sharing the same credential pool/account
       // does not count as a serving-account change.

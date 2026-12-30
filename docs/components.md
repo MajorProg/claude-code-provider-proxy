@@ -390,17 +390,21 @@ builder for log exports).
 ## Logging
 
 ### `logging/logger.ts`
-A dependency-free leveled, structured logger. Reads the active level once from
+A small leveled, structured JSON logger. Reads the active level once from
 the `LOG_LEVEL` env (`debug`|`info`|`warn`|`error`, default `info`) via
-`parseLevel`, gates emission against that level in `emit`, and appends
-identifier-only ` key=value` fields with `formatFields` (values with whitespace
-are quoted so a line stays parseable). Exports the `logger` object
-(`debug`/`info`/`warn`/`error`), `errorMessage(err)` (safe message extraction
-that never throws on non-`Error` values), and `newRequestId()` (an 8-hex-char
-correlation id). Used by `server.ts` for request logging + `errorResponse`,
-`http/upstream.ts` for retry logs, and `logging/capture.ts`/`logging/log-store.ts`
-for best-effort diagnostics. Never logs secrets — callers pass identifiers only
-(requestId, provider, model, status, latencyMs).
+`parseLevel`, gates emission against that level in `emit`, and writes one JSON
+object per line — `{"ts":"<ISO>","level","msg", ...fields}` — to stdout for
+debug/info and stderr for warn/error, keeping field value types (undefined
+fields are dropped). Inside `requestContext.run()` it merges the request's
+`requestId` and caller key label (as `keyLabel`, from `requestContextLogFields`)
+under any explicitly passed fields (explicit fields win). Exports the `logger`
+object (`debug`/`info`/`warn`/`error`), `errorMessage(err)` (safe message
+extraction that never throws on non-`Error` values), and `newRequestId()` (an
+8-hex-char correlation id). Used by `server.ts` for request logging +
+`errorResponse`, `http/upstream.ts` for retry logs, and
+`logging/capture.ts`/`logging/log-store.ts` for best-effort diagnostics. Never
+logs secrets — callers pass identifiers only (requestId, provider, model,
+status, latencyMs) and enrichment contributes labels only.
 
 ### `logging/log-store.ts`
 `LogStore` is the request-path seam for the turn log. Capture is MODULAR,

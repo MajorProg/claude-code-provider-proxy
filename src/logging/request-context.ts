@@ -58,6 +58,24 @@ export function currentRequestContext(): RequestServingInfo | undefined {
   return requestContext.getStore();
 }
 
+/**
+ * Default log fields contributed by the current request scope: the request id
+ * and the caller key label (as `keyLabel`, only when defined/non-empty). The
+ * logger merges these under explicitly passed fields, so lines outside a
+ * request scope have neither and explicit fields always win. Labels only —
+ * never a credential value.
+ */
+export function requestContextLogFields(): { requestId?: string; keyLabel?: string } {
+  const ctx = requestContext.getStore();
+  if (ctx === undefined) return {};
+  const fields: { requestId?: string; keyLabel?: string } = {};
+  if (ctx.requestId !== undefined) fields.requestId = ctx.requestId;
+  if (ctx.callerKeyLabel !== undefined && ctx.callerKeyLabel !== "") {
+    fields.keyLabel = ctx.callerKeyLabel;
+  }
+  return fields;
+}
+
 /** Compact serving token for log lines: "provider/label" or "provider". */
 export function servingKeyToken(provider: string, keyLabel?: string): string {
   return keyLabel !== undefined && keyLabel !== "" ? `${provider}/${keyLabel}` : provider;

@@ -294,7 +294,7 @@ graph TB
 | **Passthrough / relay** | `paths/passthrough.ts` + `relayHeadersFrom` | Preserves upstream bodies and SSE byte-for-byte (Claude Code retry logic matches upstream wording). |
 | **Transparent tee** | `logging/capture.ts` + `stream/keepalive-tee.ts` | Observability without altering or blocking the client response; SSE pings only at event boundaries. |
 | **Pre-stream failover / cooldown** | `failover.ts` + `session-affinity.ts` | Sticky-session candidate affinity, keyed-HMAC experiment arms, cross-request 429 cooldown/quota state, bounded attempt plan over tier candidates × credential pools. |
-| **Leveled structured logging** | `logging/logger.ts` | Correlation id + route + status + latency as `key=value` fields; identifiers only, never secrets or bodies. |
+| **Leveled structured logging** | `logging/logger.ts` + `logging/request-context.ts` | One JSON object per line (`ts`, `level`, `msg`, typed fields) to stdout/stderr by level; request-scoped `requestId` + caller `keyLabel` enrichment; identifiers only, never secrets or bodies. |
 | **Fail fast on structural config, degrade gracefully on missing info/runtime** | strict `validateConfig`/`loadConfig` vs non-fatal discovery | Structural config errors (wrong types, bad enums, non-https URLs) fail loudly; missing env refs degrade with a `loadWarning` (provider/region skipped), and any discovery failure degrades to that source's absence with a surfaced `SourceStatus` instead of crashing the proxy. |
 
 ---

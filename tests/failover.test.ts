@@ -29,6 +29,12 @@ import { type FetchMock, installFetchMock, readFixtureText } from "./helpers/fet
 
 const KEY = "ccpp-failover-key";
 
+/** Parse one JSON log line captured from console output. */
+function parseLogLine(line: string | undefined): Record<string, unknown> {
+  expect(line).toBeDefined();
+  return JSON.parse(line as string) as Record<string, unknown>;
+}
+
 const ZAI_POOL = [
   { credential: "primary-key", label: "primary" },
   { credential: "secondary-key", label: "secondary" },
@@ -874,13 +880,13 @@ describe("request-completed log enrichment (serving info)", () => {
         );
         expect(res.status).toBe(200);
       });
-      const completed = lines.find((l) => l.includes("request completed"));
-      expect(completed).toBeDefined();
-      expect(completed).toContain("requested=virtual.anthropic.global.sonnet-like");
-      expect(completed).toContain("served=zai.anthropic.global.glm-5.3");
-      expect(completed).toContain("key=zai/primary");
+      const completed = parseLogLine(lines.find((l) => l.includes("request completed")));
+      expect(completed.msg).toBe("request completed");
+      expect(completed.requested).toBe("virtual.anthropic.global.sonnet-like");
+      expect(completed.served).toBe("zai.anthropic.global.glm-5.3");
+      expect(completed.key).toBe("zai/primary");
       // No failover: no attempts field.
-      expect(completed?.includes("attempts=")).toBe(false);
+      expect("attempts" in completed).toBe(false);
     } finally {
       mock.restore();
     }
@@ -907,14 +913,14 @@ describe("request-completed log enrichment (serving info)", () => {
         );
         expect(res.status).toBe(200);
       });
-      const completed = lines.find((l) => l.includes("request completed"));
-      expect(completed).toContain("served=zai.anthropic.global.glm-5.3");
-      expect(completed).toContain("key=zai/secondary");
-      expect(completed).toContain("attempts=2");
+      const completed = parseLogLine(lines.find((l) => l.includes("request completed")));
+      expect(completed.served).toBe("zai.anthropic.global.glm-5.3");
+      expect(completed.key).toBe("zai/secondary");
+      expect(completed.attempts).toBe(2);
       // The advancing warn line carries the requestId for correlation.
-      const advancing = lines.find((l) => l.includes("failover attempt failed"));
-      expect(advancing).toContain("requestId=");
-      expect(advancing).toContain("key=zai/primary");
+      const advancing = parseLogLine(lines.find((l) => l.includes("failover attempt failed")));
+      expect(advancing.requestId).toBeString();
+      expect(advancing.key).toBe("zai/primary");
     } finally {
       mock.restore();
       store.clear();
@@ -1024,9 +1030,9 @@ describe("z.ai 1210 conversion-bug failover", () => {
       console.error = origErr;
       mock.restore();
     }
-    const errLine = lines.find((l) => l.includes("request error"));
-    expect(errLine).toContain("requested=virtual.anthropic.global.sonnet-like");
-    expect(errLine).toContain("key=alibaba/default"); // the LAST failing attempt's key
+    const errLine = parseLogLine(lines.find((l) => l.includes("request error")));
+    expect(errLine.requested).toBe("virtual.anthropic.global.sonnet-like");
+    expect(errLine.key).toBe("alibaba/default"); // the LAST failing attempt's key
   });
 });
 

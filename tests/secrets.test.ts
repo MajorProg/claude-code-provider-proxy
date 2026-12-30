@@ -233,11 +233,14 @@ describe("resolveSecret", () => {
         resolveSecret({ kind: "file", envVar: "WARN_ONCE_VAR" }, { WARN_ONCE_VAR: loosePath }),
       ).toBe("");
     });
-    const failures = lines.filter((l) => l.includes("secret_read_failed"));
+    const failures = lines
+      .filter((l) => l.includes("secret_read_failed"))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(failures).toHaveLength(2);
-    expect(failures[0]).toContain("envVar=WARN_ONCE_VAR");
-    expect(failures[0]).toContain("error=missing-env");
-    expect(failures[1]).toContain("error=bad-mode");
+    expect(failures[0]?.msg).toBe("secret_read_failed");
+    expect(failures[0]?.envVar).toBe("WARN_ONCE_VAR");
+    expect(failures[0]?.error).toBe("missing-env");
+    expect(failures[1]?.error).toBe("bad-mode");
     // The warning must never carry a secret value or file path.
     expect(lines.join("\n")).not.toContain("loose");
   });
@@ -279,9 +282,12 @@ describe("literal-path file refs (keyFile/credentialFile)", () => {
       expect(resolveSecret({ kind: "file", path }, {})).toBe("");
       expect(resolveSecret({ kind: "file", path }, {})).toBe("");
     });
-    const failures = lines.filter((l) => l.includes("secret_read_failed"));
+    const failures = lines
+      .filter((l) => l.includes("secret_read_failed"))
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
     expect(failures).toHaveLength(1);
-    expect(failures[0]).toContain("error=missing-file");
+    expect(failures[0]?.msg).toBe("secret_read_failed");
+    expect(failures[0]?.error).toBe("missing-file");
     expect(lines.join("\n")).not.toContain(path);
   });
 });

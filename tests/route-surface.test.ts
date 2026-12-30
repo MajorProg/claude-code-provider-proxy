@@ -245,9 +245,11 @@ describe("inference surface", () => {
     } finally {
       console.log = origLog;
     }
-    const completed = lines.find((l) => l.includes("request completed"));
-    expect(completed).toBeDefined();
-    expect(completed).toContain("caller=client-a");
+    const completedLine = lines.find((l) => l.includes("request completed"));
+    expect(completedLine).toBeDefined();
+    const completed = JSON.parse(completedLine as string) as Record<string, unknown>;
+    expect(completed.msg).toBe("request completed");
+    expect(completed.keyLabel).toBe("client-a");
   });
 });
 
@@ -360,8 +362,11 @@ describe("admin surface", () => {
         content?: Array<{ type: string; text?: string }>;
       };
       expect(body.content?.[0]?.text).toBe("ok-from-chat");
-      const completed = lines.find((l) => l.includes("request completed"));
-      expect(completed).toContain("caller=owner");
+      const completedLine = lines.find((l) => l.includes("request completed"));
+      expect(completedLine).toBeDefined();
+      const completed = JSON.parse(completedLine as string) as Record<string, unknown>;
+      expect(completed.msg).toBe("request completed");
+      expect(completed.keyLabel).toBe("owner");
     } finally {
       console.log = origLog;
       mock.restore();

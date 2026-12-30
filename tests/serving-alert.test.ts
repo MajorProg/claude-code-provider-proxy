@@ -71,8 +71,11 @@ describe("noteServing (account-change alert)", () => {
     );
     expect(stdout).toBe(String.fromCharCode(7));
     const line = logs.find((l) => l.includes("SERVING ACCOUNT CHANGED"));
-    expect(line).toContain("from=zai/primary");
-    expect(line).toContain("to=zai/secondary");
+    expect(line).toBeDefined();
+    const record = JSON.parse(line as string) as Record<string, unknown>;
+    expect(record.msg).toBe("SERVING ACCOUNT CHANGED");
+    expect(record.from).toBe("zai/primary");
+    expect(record.to).toBe("zai/secondary");
   });
 
   test("provider shift (no label) also pings, keyed by provider alone", async () => {
@@ -82,7 +85,9 @@ describe("noteServing (account-change alert)", () => {
       noteServing(ON, "bedrock", undefined, "bedrock.mantle.us.zai.glm-5"),
     );
     expect(stdout).toBe(String.fromCharCode(7));
-    expect(logs.find((l) => l.includes("SERVING ACCOUNT CHANGED"))).toContain("to=bedrock");
+    const line = logs.find((l) => l.includes("SERVING ACCOUNT CHANGED"));
+    expect(line).toBeDefined();
+    expect((JSON.parse(line as string) as Record<string, unknown>).to).toBe("bedrock");
   });
 
   test("disabled via config: no ping, and no tracking", async () => {

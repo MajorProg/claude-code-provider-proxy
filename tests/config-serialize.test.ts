@@ -1331,8 +1331,10 @@ describe("preserveSecretRefsFrom — display→save secret ref preservation", ()
       line.includes("secret ref did not match live value; saving literal"),
     );
     expect(warnLine).toBeDefined();
-    expect(warnLine).toContain("provider=zai");
-    expect(warnLine).toContain("label=default");
+    const record = JSON.parse(warnLine as string) as Record<string, unknown>;
+    expect(record.msg).toBe("secret ref did not match live value; saving literal");
+    expect(record.provider).toBe("zai");
+    expect(record.label).toBe("default");
     const output = lines.join("\n");
     expect(output).not.toContain("sk-before-rotation");
     expect(output).not.toContain("sk-after-rotation");

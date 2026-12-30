@@ -830,8 +830,10 @@ describe("Path M — openai_reasoning_effort wire", () => {
         .map((c) => String(c[0]))
         .filter((line) => line.includes("zai_reasoning_effort_dropped"));
       expect(dropped).toHaveLength(1);
-      expect(dropped[0]).toContain("model=glm-5-drop-explicit");
-      expect(dropped[0]).toContain("reasoning_effort=low");
+      const droppedRecord = JSON.parse(dropped[0] as string) as Record<string, unknown>;
+      expect(droppedRecord.msg).toBe("zai_reasoning_effort_dropped");
+      expect(droppedRecord.model).toBe("glm-5-drop-explicit");
+      expect(droppedRecord.reasoning_effort).toBe("low");
 
       // A key default dropped by the same gate stays silent.
       const defaultRes = await handleMantleMessages(
