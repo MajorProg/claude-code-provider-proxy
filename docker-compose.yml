@@ -1,4 +1,13 @@
-# docker-compose for local Docker Desktop.
+# docker-compose for local Docker Desktop — PRODUCTION SHAPE.
+# This file is the production template mirrored to .90 (the secret-free
+# declaration deploy/config.jsonc is copied to config.local.jsonc there by
+# the owner runbook; compose only mounts it). It carries NO secret values:
+# `environment` holds only *_PATH/*_FILE path indirections (files mounted
+# read-only under /app/secrets + /app/tls) plus non-secret settings.
+# Legacy inline-key configs (config.example.jsonc `${*_API_KEY}` refs) are
+# for local dev on the host: run `bun run cli up --local`, which reads .env
+# directly — inside this container those refs would resolve empty (warning,
+# provider inactive), never a boot crash.
 # Launch/stop via the Bun CLI: `bun run cli up --docker` / `bun run cli down --docker`
 # (or `./bootstrap.sh up --docker` if Bun isn't installed yet).
 
@@ -7,6 +16,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        CCPP_VERSION: "${CCPP_VERSION:-}"
+        CCPP_COMMIT: "${CCPP_COMMIT:-}"
     image: claude-code-provider-proxy:local
     container_name: claude-code-provider-proxy
     restart: unless-stopped
@@ -20,65 +32,94 @@ services:
     # interface only — the proxy is reachable on the LAN (and localhost, added
     # below) but NOT on any other interface (VPN, public), so it cannot be
     # accidentally internet-exposed. Set BIND_IP to your LAN IPv4 in .env.
-    # Two mappings: the LAN IP for other devices, and 127.0.0.1 for local use.
+    # Four mappings: LAN IP + 127.0.0.1 for BOTH listeners — inference
+    # (PORT host-side -> 8787) and admin (ADMIN_PORT -> ADMIN_PORT).
     ports:
       - "${BIND_IP:?set BIND_IP to your host LAN IP in .env}:${PORT:-8787}:8787"
       - "127.0.0.1:${PORT:-8787}:8787"
+      - "${BIND_IP:?set BIND_IP to your host LAN IP in .env}:${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}"
+      - "127.0.0.1:${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}"
     environment:
-      # Server binding inside the container (0.0.0.0 so the port maps out).
+      # Server binding inside the container (0.0.0.0 so the port maps out;
+      # the host-side publish above is what restricts exposure).
       HOST: "0.0.0.0"
       PORT: "8787"
-      CONFIG_PATH: "/app/config.local.jsonc"
-      # Interpolated into config.local.jsonc at load time (DESIGN §10).
-      # Required: the *_FILE path var (file mounted read-only under /app/secrets).
-      # `setup`/`up` migrate a legacy-only .env to PROXY_INBOUND_KEY_FILE.
-      PROXY_INBOUND_KEY_FILE: "${PROXY_INBOUND_KEY_FILE:?set PROXY_INBOUND_KEY_FILE in .env (run setup)}"
-      # Legacy inline key (optional; still mapped while old configs reference it).
-      PROXY_INBOUND_KEY: "${PROXY_INBOUND_KEY:-}"
-      # Admin listener config (see config.example.jsonc; mapped here so the
-      # example's references stay in sync with the container env).
+      # Admin binding inside the container. ADMIN_HOST must be 0.0.0.0 here
+      # for Docker port publishing to reach the admin listener, and an
+      # explicit env host wins over startListeners' all-interfaces
+      # downgrade. The production declaration sets server.tls (inherited by
+      # admin), so the non-loopback admin bind is legal. NOTE the dev edge:
+      # with a no-TLS dev config, startListeners downgrades a non-loopback
+      # admin bind to container loopback anyway — the published admin port
+      # then stays unreachable until TLS is configured. That is the
+      # security rule working as intended, not a compose bug.
+      ADMIN_HOST: "${ADMIN_HOST:-0.0.0.0}"
       ADMIN_PORT: "${ADMIN_PORT:-8788}"
+      CONFIG_PATH: "/app/config.local.jsonc"
+      # Build/commit identity reported by /api/hello (non-secret). The build
+      # args above bake it into the image; this env mapping lets .env win at
+      # runtime (empty falls through to the baked/git value in version.ts).
+      CCPP_COMMIT: "${CCPP_COMMIT:-}"
+      # --- Key-file path refs (values are HOST paths to owner-only files) ---
+      # Required: the *_FILE path var (file mounted read-only under
+      # /app/secrets). `setup`/`up` migrate a legacy-only .env to it.
+      PROXY_INBOUND_KEY_FILE: "${PROXY_INBOUND_KEY_FILE:?set PROXY_INBOUND_KEY_FILE in .env (run setup)}"
+      # The production declaration names the inbound owner key
+      # PROXY_INBOUND_KEY_PATH; default it to the same file setup writes.
+      PROXY_INBOUND_KEY_PATH: "${PROXY_INBOUND_KEY_PATH:-/app/secrets/proxy_inbound_key}"
+      # Admin key: setup's ADMIN_KEY_FILE name (example configs) and the
+      # declaration's CCPP_ADMIN_KEY_PATH name, both -> secrets/admin_key.
       ADMIN_KEY_FILE: "${ADMIN_KEY_FILE:-}"
-      # Bedrock is OPTIONAL: empty/absent disables Bedrock and the proxy runs
-      # on external providers only (see config.example.jsonc).
-      BEDROCK_API_KEY: "${BEDROCK_API_KEY:-}"
-      # External provider credentials (interpolated into config.local.jsonc).
-      # Optional — only needed when the corresponding provider is configured.
-      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
-      ZAI_API_KEY: "${ZAI_API_KEY:-}"
-      # z.ai credential-pool failover keys (VIRTUAL_MODELS.md) — optional.
-      ZAI_API_KEY_SECONDARY: "${ZAI_API_KEY_SECONDARY:-}"
-      ZAI_API_KEY_TERTIARY: "${ZAI_API_KEY_TERTIARY:-}"
-      ZAI_API_KEY_QUATERNARY: "${ZAI_API_KEY_QUATERNARY:-}"
-      ZAI_API_KEY_QUINARY: "${ZAI_API_KEY_QUINARY:-}"
-      GEMINI_API_KEY: "${GEMINI_API_KEY:-}"
-      DASHSCOPE_API_KEY_INTL: "${DASHSCOPE_API_KEY_INTL:-}"
-      DASHSCOPE_API_KEY_EU: "${DASHSCOPE_API_KEY_EU:-}"
-      DASHSCOPE_WORKSPACE_ID_EU: "${DASHSCOPE_WORKSPACE_ID_EU:-}"
-      DASHSCOPE_WORKSPACE_ID_INTL: "${DASHSCOPE_WORKSPACE_ID_INTL:-}"
-      EUROUTER_API_KEY: "${EUROUTER_API_KEY:-}"
-      META_API_KEY: "${META_API_KEY:-}"
-      MISTRAL_API_KEY: "${MISTRAL_API_KEY:-}"
-      MOONSHOT_API_KEY: "${MOONSHOT_API_KEY:-}"
-      # Optional: local-dev only. When the config credential is "dev", the proxy
-      # mints short-lived per-region tokens from these AWS creds. Leave unset in
-      # production (a long-term BEDROCK_API_KEY needs none of these).
-      AWS_ACCESS_KEY_ID: "${AWS_ACCESS_KEY_ID:-}"
-      AWS_SECRET_ACCESS_KEY: "${AWS_SECRET_ACCESS_KEY:-}"
-      AWS_SESSION_TOKEN: "${AWS_SESSION_TOKEN:-}"
+      CCPP_ADMIN_KEY_PATH: "${CCPP_ADMIN_KEY_PATH:-/app/secrets/admin_key}"
+      # Server TLS (admin inherits server.tls in the declaration). Missing
+      # files degrade with a warning; production ships real cert/key in ./tls.
+      TLS_CERT_PATH: "${TLS_CERT_PATH:-/app/tls/server.crt}"
+      TLS_KEY_PATH: "${TLS_KEY_PATH:-/app/tls/server.key}"
+      # 13 swarm role key files (one distinct owner-only key per role).
+      CCPP_KEY_ORCHESTRATOR_PATH: "${CCPP_KEY_ORCHESTRATOR_PATH:-/app/secrets/keys/orchestrator}"
+      CCPP_KEY_WORKER_1_PATH: "${CCPP_KEY_WORKER_1_PATH:-/app/secrets/keys/worker-1}"
+      CCPP_KEY_WORKER_2_PATH: "${CCPP_KEY_WORKER_2_PATH:-/app/secrets/keys/worker-2}"
+      CCPP_KEY_WORKER_3_PATH: "${CCPP_KEY_WORKER_3_PATH:-/app/secrets/keys/worker-3}"
+      CCPP_KEY_SECURITY_REVIEW_PATH: "${CCPP_KEY_SECURITY_REVIEW_PATH:-/app/secrets/keys/security-review}"
+      CCPP_KEY_CODE_REVIEW_PATH: "${CCPP_KEY_CODE_REVIEW_PATH:-/app/secrets/keys/code-review}"
+      CCPP_KEY_RELIABILITY_PATH: "${CCPP_KEY_RELIABILITY_PATH:-/app/secrets/keys/reliability}"
+      CCPP_KEY_AI_REVIEW_PATH: "${CCPP_KEY_AI_REVIEW_PATH:-/app/secrets/keys/ai-review}"
+      CCPP_KEY_DESIGN_PATH: "${CCPP_KEY_DESIGN_PATH:-/app/secrets/keys/design}"
+      CCPP_KEY_IMPROVER_PATH: "${CCPP_KEY_IMPROVER_PATH:-/app/secrets/keys/improver}"
+      CCPP_KEY_COMPLIANCE_PATH: "${CCPP_KEY_COMPLIANCE_PATH:-/app/secrets/keys/compliance}"
+      CCPP_KEY_PERFORMANCE_PATH: "${CCPP_KEY_PERFORMANCE_PATH:-/app/secrets/keys/performance}"
+      CCPP_KEY_COORDINATOR_PATH: "${CCPP_KEY_COORDINATOR_PATH:-/app/secrets/keys/coordinator}"
+      # Provider credential secret files (each file holds one API key, read
+      # at call time). Empty/missing file = provider inactive with a
+      # warning, never a boot crash (Bedrock is optional).
+      BEDROCK_API_KEY_FILE: "${BEDROCK_API_KEY_FILE:-/app/secrets/bedrock_api_key}"
+      DEEPSEEK_API_KEY_FILE: "${DEEPSEEK_API_KEY_FILE:-/app/secrets/deepseek_api_key}"
+      ZAI_API_KEY_FILE: "${ZAI_API_KEY_FILE:-/app/secrets/zai_api_key_primary}"
+      ZAI_API_KEY_SECONDARY_FILE: "${ZAI_API_KEY_SECONDARY_FILE:-/app/secrets/zai_api_key_secondary}"
+      # Optional future z.ai pool entries (only referenced when configured).
+      ZAI_API_KEY_TERTIARY_FILE: "${ZAI_API_KEY_TERTIARY_FILE:-}"
+      ZAI_API_KEY_QUATERNARY_FILE: "${ZAI_API_KEY_QUATERNARY_FILE:-}"
+      ZAI_API_KEY_QUINARY_FILE: "${ZAI_API_KEY_QUINARY_FILE:-}"
+      EUROUTER_API_KEY_FILE: "${EUROUTER_API_KEY_FILE:-/app/secrets/eurouter_api_key}"
+      GEMINI_API_KEY_FILE: "${GEMINI_API_KEY_FILE:-/app/secrets/gemini_api_key}"
+      MISTRAL_API_KEY_FILE: "${MISTRAL_API_KEY_FILE:-/app/secrets/mistral_api_key}"
     volumes:
       # Mounted read-write so the built-in Config UI can save + hot-reload.
+      # On .90 this is the copied production declaration (deploy/config.jsonc).
       - ./config.local.jsonc:/app/config.local.jsonc:rw
       # Persist captured prompts/sessions (viewer at /logs, exports at /api/logs/export/*)
       # and the cooldown/quota state file (survives restarts).
       - ./logs:/app/logs
-      # Key files generated by `setup` (0600 on the host -> read at call time).
+      # Key files generated by `setup` (0600/0400 on the host -> read at call time).
       - ./secrets:/app/secrets:ro
+      # TLS cert/key for server.tls (admin inherits it); private key 0600 on host.
+      - ./tls:/app/tls:ro
     healthcheck:
       # Healthy only when the probe returns 2xx (HEAD /api/hello -> 204) — a
       # 500/503/404 listener must not be considered healthy. HTTPS-capable:
       # probes HTTPS first (self-signed certs accepted on loopback), falling
-      # back to HTTP for local dev configs without server.tls.
+      # back to HTTP for local dev configs without server.tls. Kept in sync
+      # with the Dockerfile HEALTHCHECK.
       test:
         - "CMD"
         - "bun"

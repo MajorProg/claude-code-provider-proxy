@@ -38,7 +38,7 @@ RUN chmod -R a+rX /app
 # config.example.jsonc IS shipped as the bootstrap fallback for a missing config
 # (loadConfigResilient: real file -> copy example -> example in memory).
 
-EXPOSE 8787
+EXPOSE 8787 8788
 USER bun
 
 # Fail health when the proxy is not serving a 2xx probe (HEAD /api/hello -> 204).

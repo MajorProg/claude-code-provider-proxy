@@ -159,17 +159,32 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   explicit `.ts` import extensions and `import type` for type-only imports.
   Strict flags include `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`.
   `include` covers `src`, `tests`, **and** `scripts`.
-- **Docker/compose**: the inference port is published only on `${BIND_IP}`
-  (LAN) + `127.0.0.1`, never `0.0.0.0`. Compose requires `BIND_IP` and
-  `PROXY_INBOUND_KEY_FILE` (both `:?`-gated; `setup`/`up` migrate a legacy-only
-  `.env`); the legacy inline `PROXY_INBOUND_KEY` is still mapped optionally
-  (`:-`), and `BEDROCK_API_KEY` is optional (`:-`-gated, empty disables
-  Bedrock). `./secrets` is mounted read-only for the key files. In `--local`
-  mode `BIND_IP` becomes the server `HOST` bind. The base image is
-  digest-pinned (`oven/bun:1.4.5-alpine@sha256:…`), `config.example.jsonc`
-  ships in the image for the missing-config bootstrap, and both the Dockerfile
-  `HEALTHCHECK` and compose healthcheck assert a 2xx `HEAD /api/hello`/HTTPS-
-  capable health probe (204/200) rather than merely any HTTP response.
+- **Docker/compose (production shape, mirrored to .90)**: both listener
+  ports are published only on `${BIND_IP}` (LAN) + `127.0.0.1`, never
+  `0.0.0.0` host-side. Compose requires `BIND_IP` and
+  `PROXY_INBOUND_KEY_FILE` (both `:?`-gated; `setup`/`up` migrate a
+  legacy-only `.env`). The `environment` block carries ONLY `*_PATH`/`*_FILE`
+  path indirections — every `deploy/config.jsonc` ref defaults to its
+  container-absolute file (`/app/secrets/...`, `/app/tls/server.crt|key`;
+  setup's `PROXY_INBOUND_KEY_FILE`/`ADMIN_KEY_FILE` names and the
+  declaration's `PROXY_INBOUND_KEY_PATH`/`CCPP_ADMIN_KEY_PATH` names point at
+  the same files) — plus non-secret settings (`HOST`/`PORT` fixed
+  container-side; `ADMIN_HOST` defaults to `0.0.0.0` **in-container** so port
+  publishing reaches the admin listener: an explicit env host wins
+  `resolveBindHost`'s downgrade, and the production declaration's
+  `server.tls` (inherited by admin) keeps the non-loopback admin bind legal —
+  a no-TLS dev config is still downgraded to loopback inside `startListeners`
+  regardless). Secret VALUES are never mapped: no legacy inline
+  `PROXY_INBOUND_KEY`, no `*_API_KEY`, no `AWS_*` dev creds in compose —
+  legacy inline keys are `--local` host-mode only (guarded by
+  `tests/compose-env.test.ts`). `./secrets` and `./tls` mount `:ro`,
+  `config.local.jsonc` mounts `rw` (on .90 it is the copied declaration),
+  `./logs` persists. In `--local` mode `BIND_IP` becomes the server `HOST`
+  bind. The base image is digest-pinned (`oven/bun:1.4.5-alpine@sha256:…`),
+  `config.example.jsonc` ships in the image for the missing-config bootstrap,
+  and both the Dockerfile `HEALTHCHECK` and compose healthcheck assert a 2xx
+  `HEAD /api/hello`/HTTPS-capable health probe (204/200) rather than merely
+  any HTTP response.
 - **Config**: `config.local.jsonc` (JSONC) with `${ENV}` interpolation — bare
   `${VAR}` unset/empty resolves EMPTY with a load warning (missing info
   degrades: provider/region goes inactive, never a boot crash; warning names
