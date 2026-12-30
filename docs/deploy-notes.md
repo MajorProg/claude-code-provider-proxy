@@ -203,6 +203,12 @@ and the Owner's explicit go while the Owner is present.
 - **Rollback:** _TBD at deploy time (revert branch; clients switch from 500 to
   typed 504/502 for transport failures and from final 400 to 413 for
   context-too-long — both intended R14/R15 behavior)._
-- **Verification:** _TBD at deploy time (green DoD on deployed head; live 413
-  over 600000 and per-key bands; 413/504/502/Retry-After contract probes;
-  `x-ccpp-served-model` header)._
+- **Verification:** DoD green at branch head `fe4569f` / docs commit on top:
+  `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
+  → 2114 pass / 51 skip / 0 fail, coverage gate OK (57 src files 100 %/100 %).
+  One first coverage run had a single unreproduced test failure; two subsequent
+  full runs plus two isolated runs of the M4-touched suites (117 pass each)
+  were clean (likely a load-timing test under instrumentation — watch for
+  recurrence). Live checks on the deployed head remain for the owner's manual
+  rollout (413 over 600000 and per-key bands; 413/504/502/Retry-After contract
+  probes; `x-ccpp-served-model` header).
