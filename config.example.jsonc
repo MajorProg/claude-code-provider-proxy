@@ -1,17 +1,31 @@
 {
   // claude-code-provider-proxy configuration (DESIGN §10)
   // Copy to config.local.jsonc and fill in secrets, or use ${ENV} interpolation.
+  // The secret-free production declaration lives at deploy/config.jsonc
+  // (all provider credentials as *_FILE refs, key/TLS files as *_PATH refs).
+  //
+  // Native TLS (design §1.5): add "tls": { "certFile": "tls/cert.pem",
+  // "keyFile": "tls/key.pem" } to server (paths may be path env refs such as
+  // TLS_CERT_PATH / TLS_KEY_PATH). The key file must be owner-only (0400/0600).
   "server": { "host": "127.0.0.1", "port": 8787 },
 
   // Inbound auth: keys Claude Code presents via ANTHROPIC_AUTH_TOKEN (DESIGN §8.1).
+  // Each entry is either a legacy string or an object
+  // { "label", "key" | "keyFile", "contextWindowTokens"?, "maxOutputTokens"?,
+  //   "defaultEffort"? }: `label` is the caller identity (metadata/metrics/logs),
+  // `defaultEffort` is one of minimal|low|medium|high|xhigh|max (R6), and the
+  // positive-int limits cap this key's input estimate / max_tokens (R11).
   // Preferred: a path ref to an owner-only (0600) key file — `setup` writes
   // secrets/proxy_inbound_key and PROXY_INBOUND_KEY_FILE in .env. The legacy
   // inline `${PROXY_INBOUND_KEY}` form still works (with a load warning).
+  // Role-key example (one key file per caller; production declaration has 13):
+  //   { "label": "role", "keyFile": "secrets/role_key",
+  //     "contextWindowTokens": 400000, "defaultEffort": "high" }
   // If no usable key resolves the server still boots: it mints an EPHEMERAL
   // key, prints it once at boot (and shows a marker in /status.json) — the key
   // changes on every restart until you set a persistent one.
   "inboundAuth": {
-    "keys": ["${PROXY_INBOUND_KEY_FILE}"]
+    "keys": [{ "label": "owner", "keyFile": "${PROXY_INBOUND_KEY_FILE}" }]
   },
 
   // Admin listener (management UI/API, metrics, /status.json) on its own port
@@ -41,8 +55,9 @@
   // 256 characters. A blocked id never routes (clean 404 "blocked by
   // configuration"), is skipped as a virtual tier candidate ("blocked by
   // policy"), and is filtered from discovery results and model listings.
-  // Example (commented out):
-  // "blockedModels": ["example-provider.*", "*example-model*"],
+  // The shipped policy blocks the Meta/Ember lane (R2/H2): there is no meta
+  // provider below and these patterns guard every other surface.
+  "blockedModels": ["meta.*", "*muse-ember*"],
 
   // Catalog refresh cadence (DESIGN §7.4)
   "refreshIntervalMinutes": 60,
@@ -129,7 +144,10 @@
       "auth": "bearer",
       "baseUrl": "https://api.z.ai/api/anthropic",
       "countTokens": true,
-      "modelsUrl": "https://api.z.ai/api/paas/v4/models"
+      "modelsUrl": "https://api.z.ai/api/paas/v4/models",
+      // Verified z.ai docs: GLM-5.2 / 5.3 / 5.4 = 1M-token input window
+      // (https://docs.z.ai/guides/llm/glm-5.4).
+      "contextWindows": [{ "pattern": "^glm-5\\.(2|3|4)", "tokens": 1000000 }]
     },
     // ALTERNATIVE: z.ai over its OpenAI-compatible wire (chat/completions).
     // Swap the block above to type "openai" + this origin and add "zaiWire"
@@ -140,7 +158,8 @@
     // required max_tokens (z.ai would default a missing field to a very
     // large output budget). The regex lists are OPERATOR-side z.ai research
     // (2026-10): which model families are forced-thinking / effort-capable —
-    // they are config, not code. ,"zai-openai": {
+    // they are config, not code. The production declaration uses this wire
+    // with an explicit reasoning block. ,"zai-openai": {
     //   "type": "openai",
     //   "credential": "${ZAI_API_KEY:-}",
     //   "auth": "bearer",
@@ -150,7 +169,9 @@
     //   "zaiWire": {
     //     "forcedThinkingModels": ["^glm-4\\.7(?![\\d])", "^glm-5\\.3(?![\\d])"],
     //     "reasoningEffortModels": ["^glm-5\\.[2-9]", "^glm-[6-9]"]
-    //   }
+    //   },
+    //   "reasoning": { "wire": "openai_reasoning_effort" },
+    //   "contextWindows": [{ "pattern": "^glm-5\\.(2|3|4)", "tokens": 1000000 }]
     // }
     "deepseek": {
       "type": "anthropic",
@@ -158,7 +179,29 @@
       "auth": "x-api-key",
       "baseUrl": "https://api.deepseek.com/anthropic",
       "countTokens": true,
-      "modelsUrl": "https://api.deepseek.com/v1/models"
+      "modelsUrl": "https://api.deepseek.com/v1/models",
+      // DeepSeek anthropic wire: top-level reasoning_effort (verified live
+      // 2026-12-29 on deepseek-flash).
+      "reasoning": { "wire": "anthropic_reasoning_effort" },
+      // DeepSeek context window: 600000 tokens (declared operator limit).
+      "contextWindows": [{ "pattern": "^deepseek-", "tokens": 600000 }]
+    },
+    // Clone providers (`cloneOf`): inherit transport, credential pool,
+    // contextWindows and capability fields from the base; only `reasoning`
+    // (and an optional display `name`) may be overridden. A clone's canonical
+    // ids use the clone id and share the base's credential/cooldown scope.
+    // These back the ds-max / ds-high / ds-low effort-clone tiers.
+    "deepseek-max": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "max" }
+    },
+    "deepseek-high": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "high" }
+    },
+    "deepseek-low": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "low" }
     },
     // Alibaba / Qwen — Singapore workspace (ap-southeast-1), the account
     // carrying the Token Plan. Inert until DASHSCOPE_API_KEY_INTL /
@@ -185,7 +228,15 @@
       "auth": "bearer",
       "baseUrl": "https://api.eurouter.ai/v1",
       "countTokens": false,
-      "modelsUrl": "https://api.eurouter.ai/v1/models"
+      "modelsUrl": "https://api.eurouter.ai/v1/models",
+      // Explicit capability: this provider cannot honor reasoning effort (an
+      // explicit effort control is rejected 400 rather than silently dropped).
+      "reasoning": { "wire": "none" },
+      // EUrouter /v1/models metadata: kimi-k3/k3.1-pro 1048576, kimi-k2* 262144.
+      "contextWindows": [
+        { "pattern": "^kimi-k3", "tokens": 1048576 },
+        { "pattern": "^kimi-k2", "tokens": 262144 }
+      ]
     },
     //
     // Google Gemini — Google's OpenAI-compatible surface (v1beta/openai). No
@@ -197,35 +248,21 @@
       "auth": "bearer",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
       "countTokens": false,
-      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models"
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+      "reasoning": { "wire": "none" },
+      // Official Gemini API models docs
+      // (https://aistudio.google.com/docs/models): Gemini 4 carbon/neon,
+      // gemini-helium and gemini-2.0-flash = 1M; gemini-live-1 = 128K;
+      // gemini-4-live-translate = 16K. Unlisted families carry no rule.
+      "contextWindows": [
+        { "pattern": "^gemini-(4-(carbon|neon)|helium|2\\.0-flash)", "tokens": 1000000 },
+        { "pattern": "^gemini-live-1", "tokens": 128000 },
+        { "pattern": "^gemini-4-live-translate", "tokens": 16000 }
+      ]
     },
     //
-    // Meta Model API (dev.meta.ai; keys start `LLM_…`) — exposes an
-    // Anthropic-Messages-compatible endpoint, so it rides the passthrough path
-    // (type "anthropic") incl. count_tokens. It is the one passthrough target
-    // verified to accept `output_config` (effort low..max, default max):
-    // passthroughOutputConfig forwards it instead of stripping; the reasoning
-    // models cannot disable reasoning, so mapThinkingDisabledToLow rewrites
-    // a client `thinking:{type:"disabled"}` to `output_config.effort:"low"`.
-    // sanitizeUnsupportedServerTools strips the web_search fields Meta rejects
-    // (max_uses/allowed_domains/blocked_domains — live-verified 400s) so Claude
-    // Code's WebSearch keeps working, and drops web_fetch_* server tools Meta
-    // rejects in every shape.
-    // Optional "defaultOutputConfigEffort" ("low"|"medium"|"high"|"xhigh"|"max")
-    // sets the effort used when the client sends neither output_config.effort
-    // nor the ccpp_reasoning_effort extension (left unset here; upstream default
-    // then applies). Inert until META_API_KEY is set.
-    "meta": {
-      "type": "anthropic",
-      "credential": "${META_API_KEY:-}",
-      "auth": "x-api-key",
-      "baseUrl": "https://api.meta.ai",
-      "countTokens": true,
-      "passthroughOutputConfig": true,
-      "mapThinkingDisabledToLow": true,
-      "sanitizeUnsupportedServerTools": true,
-      "modelsUrl": "https://api.meta.ai/v1/models"
-    },
+    // Meta/Ember are blocked by policy (see `blockedModels` above): no meta
+    // provider ships in this example or in deploy/config.jsonc.
     //
     // Mistral (OpenAI-compatible):
     "mistral": {
@@ -234,7 +271,18 @@
       "auth": "bearer",
       "baseUrl": "https://api.mistral.ai/v1",
       "countTokens": false,
-      "modelsUrl": "https://api.mistral.ai/v1/models"
+      "modelsUrl": "https://api.mistral.ai/v1/models",
+      "reasoning": { "wire": "none" },
+      // Official model pages (https://docs.mistral.ai/models/<id>):
+      // mistral-large-4-0 / mistral-5-flash = 1M, mistral-large-3-25-12 = 256K
+      // (alias mistral-large-2512), mistral-medium-3-1-25-08 = 128K
+      // (mistral-medium-2508).
+      "contextWindows": [
+        { "pattern": "^mistral-5-(0-)?flash$", "tokens": 1000000 },
+        { "pattern": "^mistral-large-4", "tokens": 1000000 },
+        { "pattern": "^mistral-large-(3|2512)", "tokens": 256000 },
+        { "pattern": "^mistral-medium-(3\\.1|2508)", "tokens": 128000 }
+      ]
     }
     //
     // Moonshot / Kimi (native Anthropic endpoint, bearer; no count_tokens):
@@ -356,16 +404,13 @@
   // streaming starts, the proxy advances: next pool key → next candidate.
   // Candidates on providers whose keys are unset are skipped, so this block is
   // SAFE with an empty .env — tiers simply degrade to whatever is active.
-  // Reorder the arrays to change provider/model priority.
+  // Reorder the arrays to change provider/model priority. Blocked models
+  // (`blockedModels`) are never valid candidates; the four R1 tiers plus the
+  // DeepSeek effort-clone tiers ds-max / ds-high / ds-low ship here (no
+  // Meta/Ember candidates).
   "virtualModels": {
-    "sonnet-like": [
-      "deepseek.anthropic.global.deepseek-flash",
-      "meta.anthropic.global.muse-ember-1.1"
-    ],
-    "haiku-like": [
-      "meta.anthropic.global.muse-ember-1.1",
-      "deepseek.anthropic.global.deepseek-flash"
-    ],
+    "sonnet-like": ["deepseek.anthropic.global.deepseek-flash"],
+    "haiku-like": ["deepseek.anthropic.global.deepseek-flash"],
     "opus-like": [
       "zai.anthropic.global.glm-5.4",
       "deepseek.anthropic.global.deepseek-flash",
@@ -375,7 +420,10 @@
       "zai.anthropic.global.glm-5.4",
       "deepseek.anthropic.global.deepseek-flash",
       "eurouter.openai.global.kimi-k3.1-pro"
-    ]
+    ],
+    "ds-max": ["deepseek-max.anthropic.global.deepseek-flash"],
+    "ds-high": ["deepseek-high.anthropic.global.deepseek-flash"],
+    "ds-low": ["deepseek-low.anthropic.global.deepseek-flash"]
   },
 
   // Total upstream attempts (candidates x pool keys) per request before the
@@ -401,9 +449,9 @@
   // Unknown tiers/candidates and invalid weights are dropped at load with a
   // warning. Example (currently commented out):
   // "experiments": {
-  //   "sonnet-like": {
-  //     "deepseek.anthropic.global.deepseek-flash": 1,
-  //     "meta.anthropic.global.muse-ember-1.1": 1
+  //   "opus-like": {
+  //     "zai.anthropic.global.glm-5.4": 1,
+  //     "deepseek.anthropic.global.deepseek-flash": 1
   //   }
   // },
 

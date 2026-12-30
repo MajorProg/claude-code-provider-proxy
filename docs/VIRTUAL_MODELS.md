@@ -1,6 +1,9 @@
 # Virtual Model Tiers & Provider Key Pools — Design
 
-Status: **implemented** (2026-09-06; hermetic suites `tests/virtual-tiers.test.ts`,
+Status: **implemented** (2026-09-06; M6 added `ds-max`/`ds-high`/`ds-low`
+DeepSeek clone tiers, `cloneOf` providers and `blockedModels` — see
+`deploy/config.jsonc` and `tests/tiers-contract.test.ts`; hermetic suites
+`tests/virtual-tiers.test.ts`,
 `tests/failover.test.ts`, pool coverage in `config*`/`catalog-graceful`/
 `server-dispatch`/`capture-wiring`/`cli-*`). The engine lives in `src/failover.ts`;
 tier expansion in `src/router.ts` (`routeCandidates`/`virtualTierStatuses`);
@@ -32,27 +35,90 @@ pools validate/serialize in `src/config.ts`. This file is hand-maintained
 
 ## Config surface (all in `config.local.jsonc`)
 
+The secret-free production declaration ships the full tier map at
+`deploy/config.jsonc` (Owner copies it to `.90`'s `config.local.jsonc`; see
+AGENTS.md "Production declaration"):
+
 ```jsonc
 "virtualModels": {
-  "sonnet-like": [
-    "deepseek.anthropic.global.deepseek-flash",
-    "zai.anthropic.global.glm-5.4"
-  ],
-  "haiku-like": [
-    "deepseek.anthropic.global.deepseek-flash",
-    "zai.anthropic.global.glm-5.3-flash",
-    "mistral.openai.global.mistral-5-flash"
-  ],
+  // Four R1 tiers stay addressable/listed. No Meta/Ember candidates (R2/H2).
+  "sonnet-like": ["deepseek.anthropic.global.deepseek-flash"],
+  "haiku-like": ["deepseek.anthropic.global.deepseek-flash"],
   "opus-like": [
     "zai.anthropic.global.glm-5.4",
-    "deepseek.anthropic.global.deepseek-flash"
+    "deepseek.anthropic.global.deepseek-flash",
+    "eurouter.openai.global.kimi-k3.1-pro"
   ],
   "fable-like": [
     "zai.anthropic.global.glm-5.4",
-    "deepseek.anthropic.global.deepseek-flash"
-  ]
+    "deepseek.anthropic.global.deepseek-flash",
+    "eurouter.openai.global.kimi-k3.1-pro"
+  ],
+  // DeepSeek effort-clone tiers (H1): each resolves to the clone provider's
+  // canonical id (shared credential pool/cooldown scope with `deepseek`).
+  "ds-max": ["deepseek-max.anthropic.global.deepseek-flash"],
+  "ds-high": ["deepseek-high.anthropic.global.deepseek-flash"],
+  "ds-low": ["deepseek-low.anthropic.global.deepseek-flash"]
 }
 ```
+
+The `eurouter` third candidate in `opus-like`/`fable-like` is the dated Owner
+decision 2026-12-29 (H1); compliance confirms its legal basis under H2 before
+rollout.
+
+### DeepSeek clones + reasoning capability
+
+A clone provider is a minimal config entry that inherits transport, credential
+pool, discovery and capability fields from a base external provider and
+overrides only `reasoning` (provider-default effort) and an optional display
+`name`:
+
+```jsonc
+"deepseek": {
+  "type": "anthropic",
+  "credential": "${DEEPSEEK_API_KEY_FILE}",
+  "auth": "x-api-key",
+  "baseUrl": "https://api.deepseek.com/anthropic",
+  "countTokens": true,
+  "modelsUrl": "https://api.deepseek.com/v1/models",
+  "reasoning": { "wire": "anthropic_reasoning_effort" },
+  "contextWindows": [{ "pattern": "^deepseek-", "tokens": 600000 }]
+},
+"deepseek-max": {
+  "cloneOf": "deepseek",
+  "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "max" }
+},
+"deepseek-high": {
+  "cloneOf": "deepseek",
+  "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "high" }
+},
+"deepseek-low": {
+  "cloneOf": "deepseek",
+  "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "low" }
+}
+```
+
+- Canonical ids use the clone id (`deepseek-max.anthropic.global.deepseek-flash`);
+  discovery runs once per base and maps models under the base + every clone id.
+- Cooldown/quota/account-scoped/serving-account state keys by `credentialScope =
+  cloneOf ?? provider`, so a 429 on one clone benches the shared pool.
+- Serialization emits only `{cloneOf, name?, reasoning?}`; a clone may not
+  declare credentials/baseUrl/auth/type or any other inherited field.
+- `blockedModels` (top-level canonical-id glob list) is enforced everywhere: a
+  blocked candidate never resolves, is skipped in tier expansion (reason
+  `blocked by policy`), and is omitted from `/v1/models` + `/v1/tiers` public
+  views. Candidate lists still keep config order; shared `/v1/tiers` reports
+  `candidates`, `available`, `resolution` and `reasons` for drift checks.
+
+### Inbound keys (R6/R11)
+
+`inboundAuth.keys` accepts legacy strings or objects
+`{label, key|keyFile, contextWindowTokens?, maxOutputTokens?, defaultEffort?}`.
+The production declaration defines the owner key (`PROXY_INBOUND_KEY_PATH`, no
+limits) plus 13 role keys (`CCPP_KEY_<ROLE>_PATH`) with per-key
+`contextWindowTokens` (413 over-band) and `defaultEffort` (fallback effort when
+the client sends none; precedence client `output_config.effort` >
+`ccpp_reasoning_effort` > key `defaultEffort` > provider `defaultEffort`).
 
 Key pools on a provider (and identically inside each `regions` entry):
 
@@ -199,6 +265,13 @@ token-optimizer threshold, so "fits the window" and "over the compaction
 threshold" are one measurement. When NO candidate fits, the request answers
 **413 `request_too_large`** naming the estimate instead of burning a billed
 generation the upstream would reject.
+
+The production declaration sets `contextWindows` on every external provider:
+DeepSeek/clones `^deepseek-` 600000, z.ai GLM-5.x 1M, EUrouter kimi-k3
+1,048,576 / kimi-k2 262,144, Gemini verified families (1M / 128K / 16K) and
+Mistral verified families (1M / 256K / 128K). Verified values and official
+source URLs are recorded in `AGENTS.md` ("Verified context-window values");
+families without a documented figure carry no rule (never invented).
 
 ## Request-time failover (decided)
 

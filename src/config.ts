@@ -1561,7 +1561,13 @@ function validateInboundAuth(raw: unknown, ctx: ValidationContext): InboundAuthC
       const rawPath = assertString(item.keyFile, `${where}.keyFile`);
       secret = { kind: "file", path: decodeMarkers(rawPath, ctx.table) };
     }
-    if (isFilteredLiteralSecret(secret) || isUnusableEnvSecret(secret, ctx.table)) continue;
+    if (
+      isFilteredLiteralSecret(secret) ||
+      isEmptyFilePathSecret(secret) ||
+      isUnusableEnvSecret(secret, ctx.table)
+    ) {
+      continue;
+    }
     const contextWindowTokens = optionalPositiveInt(
       item.contextWindowTokens,
       `${where}.contextWindowTokens`,

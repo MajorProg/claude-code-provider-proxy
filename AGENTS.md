@@ -196,7 +196,40 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   Provider/region `regions` maps are validated, preserved through validation
   AND UI saves, and degrade per-region (an unset env ref marks that region
   `skipped` with its reason while siblings keep working). `.env`,
-  `config.local.jsonc`, and AWS creds are git-ignored.
+  `config.local.jsonc`, and AWS creds are git-ignored. An inbound key object
+  whose `keyFile` path env ref resolves empty is filtered like an empty key
+  (ephemeral minting still applies).
+- **Production declaration (`deploy/config.jsonc`, M6/R26):** the secret-free
+  production config is checked into the repo and copied to `.90`'s
+  `/volume1/docker/ccpp/config.local.jsonc` during the **Owner-manual
+  rollout** (H4 directive 2026-12-29 — no agent builds/changes `.90`). Every
+  provider credential is a `${*_FILE}` ref; inbound/admin key files and TLS
+  files are `${*_PATH}` path refs (no secret values anywhere). Contents:
+  `server` host `127.0.0.1` port 8787 with `tls` (`TLS_CERT_PATH`/
+  `TLS_KEY_PATH`); `admin` port 8788 with one owner admin key file (inherits
+  server TLS); no `meta` provider plus `blockedModels: ["meta.*",
+  "*muse-ember*"]` (R2/H2); providers `bedrock`, `deepseek` (+ `reasoning:
+  {wire:"anthropic_reasoning_effort"}` and `contextWindows` 600000) with
+  `cloneOf` clones `deepseek-max`/`deepseek-high`/`deepseek-low`
+  (`defaultEffort` max/high/low, shared credential scope), `zai` on the
+  OpenAI wire (`zaiWire` + `reasoning: {wire:"openai_reasoning_effort"}`,
+  5-key account-scoped pool, `ZAI_API_KEY*_FILE`), `eurouter`, `gemini`,
+  `mistral` (each `reasoning: {wire:"none"}` + verified `contextWindows`);
+  tiers `sonnet-like`/`haiku-like` → `deepseek.anthropic.global.deepseek-flash`,
+  `opus-like`/`fable-like` → `zai.anthropic.global.glm-5.4`,
+  `deepseek.anthropic.global.deepseek-flash`, `eurouter.openai.global.kimi-k3.1-pro`
+  (third candidate = dated Owner decision 2026-12-29; H2 compliance basis
+  confirmed by compliance before rollout), `ds-max`/`ds-high`/`ds-low` →
+  the matching clone's `deepseek-flash` canonical id; inbound keys = owner
+  (`PROXY_INBOUND_KEY_PATH`, no limits) + 13 role keys
+  (`CCPP_KEY_<ROLE>_PATH` with `contextWindowTokens`/`defaultEffort` per the
+  R6/R11 matrix); `logging.enabled: true` with every capture module false;
+  `maxFailoverAttempts: 8`, `stickySessions`, `servingChangePing`,
+  `chatPage`, `limits` preserved. `.env.example` documents every
+  `*_FILE`/`*_PATH` variable the declaration references. Tests:
+  `tests/deploy-declaration.test.ts`, `tests/tiers-contract.test.ts`.
+  Docs are hand-maintained (no doc generator; deviation recorded in
+  `docs/deploy-notes.md`).
 - **Bedrock is optional** (`src/auth/bedrock-mode.ts`): an absent
   `providers.bedrock` block, an empty/placeholder (`REPLACE_ME`) credential, or
   `dev` without AWS env creds ⇒ Bedrock disabled (external providers only); the
@@ -655,6 +688,33 @@ Per-provider, verified live:
 | Meta (Model API) | anthropic | x-api-key | `api.meta.ai` | ✅ | `api.meta.ai/v1/models` | Dashboard dev.meta.ai; keys start `LLM_…` and belong to `api.meta.ai` (NOT `api.llama.com` — that rejects them 401). Anthropic-Messages-compatible (passthrough path P): returns `redacted_thinking` + `text` blocks, native Anthropic SSE, `/v1/messages/count_tokens` works. Models are `muse-*` (e.g. `muse-spark-1.3`, `muse-ember-1.1`); `count_tokens` verified. **`output_config` accepted** (opt-in `passthroughOutputConfig`; everyone else keeps stripping it): `output_config.effort` `low..max` on the Messages surface (`minimal` is rejected there), default `max` for Ember/Wonder, `high` for Spark. `thinking:{type:"disabled"}` → 400 `reasoning_effort 'none' is not supported` (logged with `upstreamErrorClass=reasoning_disabled_unsupported`; opt-in `mapThinkingDisabledToLow` rewrites it to `output_config.effort:"low"`). **Server `web_search` tool**: bare `web_search_20250305` works (200 + `server_tool_use`), but fields `max_uses` (400 `web_search field 'max_uses' is not supported`), `allowed_domains`, and `blocked_domains` (400 `tools[0] did not match any supported type`) are rejected — `user_location`/`citations` are accepted; opt-in `sanitizeUnsupportedServerTools` strips those three fields. `web_fetch_*` server tools are rejected in every probed shape, so the same flag drops them (client-side WebFetch custom tool unaffected). |
 | Mistral | openai | bearer | `api.mistral.ai/v1` | ❌ | `.../v1/models` | OpenAI-compatible. |
 | Moonshot / Kimi | anthropic | bearer | `api.moonshot.ai/anthropic` | ❌ | `api.moonshot.ai/v1/models` | Returns `thinking` blocks. |
+
+**Meta / Ember are blocked by policy (R2/H2):** the facts above are kept for
+reference only — the shipped example and `deploy/config.jsonc` carry no `meta`
+provider and block `meta.*` / `*muse-ember*` via `blockedModels`.
+
+**Verified context-window values (`contextWindows`, declaration/example):**
+research 2026-12-30 from official provider docs; unverified families carry no
+rule (never invent a window).
+
+- DeepSeek: `^deepseek-` → 600000 (declared operator limit, not provider docs).
+- z.ai GLM: `^glm-5\\.(2|3|4)` → 1,000,000 input tokens (GLM-5.4 / 5.3 /
+  5.3-flash / 5.2 each documented as "1M", 128K output) —
+  <https://docs.z.ai/guides/llm/glm-5.4>, `/glm-5.3`, `/glm-5.3-flash`,
+  `/glm-5.2`.
+- EUrouter: `^kimi-k3` → 1,048,576 (kimi-k3 / kimi-k3.1-pro `context_length`
+  1048576), `^kimi-k2` → 262,144 — official model metadata at
+  <https://api.eurouter.ai/v1/models>.
+- Gemini: `^gemini-(4-(carbon|neon)|helium|2\\.0-flash)` → 1,000,000 (1M),
+  `^gemini-live-1` → 128,000 (128K), `^gemini-4-live-translate` → 16,000 (16K)
+  — <https://aistudio.google.com/docs/models>. Other families (2.5/3/etc.)
+  have no documented figure on that page, so no rule is set.
+- Mistral: `^mistral-5-(0-)?flash$` → 1,000,000 (1M),
+  `^mistral-large-4` → 1,000,000 (1M), `^mistral-large-(3|2512)` → 256,000
+  (256K), `^mistral-medium-(3\\.1|2508)` → 128,000 (128K) — official model
+  pages <https://docs.mistral.ai/models/mistral-large-4-0>,
+  `/mistral-5-flash`, `/mistral-large-3-25-12`,
+  `/mistral-medium-3-1-25-08`.
 
 ### Security & configuration
 

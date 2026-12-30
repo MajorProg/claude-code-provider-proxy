@@ -9,8 +9,9 @@ it lets Claude Code drive **any** model from **any** provider behind a single
 Anthropic-compliant endpoint. Point Claude Code at the proxy once, then use
 Claude, Qwen, GLM, GPT-OSS, DeepSeek, Nova, Llama, Mistral, Gemini, Kimi, and
 more — served from **AWS Bedrock** (Claude *and* non-Claude models) and from
-**external providers** (DeepSeek, z.ai, Gemini, Alibaba, EUrouter, Meta,
-Mistral, Moonshot). Bedrock and external providers are first-class peers; the proxy
+**external providers** (DeepSeek, z.ai, Gemini, Alibaba, EUrouter,
+Mistral, Moonshot; the Meta/Ember lane is blocked by policy via `blockedModels`).
+Bedrock and external providers are first-class peers; the proxy
 translates each request to whatever wire format the chosen model needs.
 
 - **One endpoint, any model, any provider** — Claude Code always speaks the
@@ -339,11 +340,26 @@ See [`config.example.jsonc`](config.example.jsonc). Key fields:
 - `providers.bedrock.hosts` — templated with `{region}`; never hardcoded per-region.
 - `providers.<external>` — optional non-Bedrock providers, each with a `type`
   (`anthropic` | `openai`), `auth` style, `baseUrl` (or `hostTemplate`),
-  `countTokens`, and a `modelsUrl` discovery endpoint. The shipped example
-  includes deepseek, z.ai, alibaba, eurouter, gemini, meta, mistral, and a
-  commented moonshot block; each is inert until its env key is set.
-- `virtualModels` / `experiments` / `stickySessions` — tier aliases, A/B arms
-  (HMAC-keyed; set `CCPP_EXPERIMENT_ARM_SALT` for a shared multi-instance
+  `countTokens`, a `modelsUrl` discovery endpoint, optional `reasoning`
+  (`{wire: "none" | "anthropic_reasoning_effort" | "openai_reasoning_effort" |
+  "output_config", defaultEffort?}`), and `contextWindows` (`[{pattern,
+  tokens}]`). `cloneOf: "<base>"` creates a provider clone inheriting transport/
+  credentials/contextWindows (overriding only `reasoning`). The shipped example
+  includes deepseek (+ clone examples), z.ai (with a commented `zaiWire`
+  OpenAI-wire alternative), alibaba, eurouter, gemini, mistral, and a commented
+  moonshot block; each is inert until its env key is set. The Meta/Ember lane
+  is blocked via `blockedModels`.
+- `blockedModels` — top-level canonical-id glob blocklist (`meta.*`,
+  `*muse-ember*` in the shipped example/declaration); blocked ids never route
+  and are filtered from discovery, `/v1/models` and `/v1/tiers`.
+- `inboundAuth.keys` — legacy strings or objects `{label, key|keyFile,
+  contextWindowTokens?, maxOutputTokens?, defaultEffort?}` (caller identity +
+  per-key limits/effort; production declaration carries owner + 13 role keys).
+- `server.tls` / `admin` — native TLS (`certFile`/`keyFile` owner-only key) and
+  the split admin listener (port 8788, own key pool; inherits `server.tls`).
+- `virtualModels` / `experiments` / `stickySessions` — tier aliases (the four
+  R1 tiers plus DeepSeek effort-clone tiers `ds-max`/`ds-high`/`ds-low`), A/B
+  arms (HMAC-keyed; set `CCPP_EXPERIMENT_ARM_SALT` for a shared multi-instance
   salt), and session affinity. See [`docs/VIRTUAL_MODELS.md`](docs/VIRTUAL_MODELS.md).
 - `logging` — off by default in the shipped example; when enabled, records the
   always-on request-metadata row (`GET /api/logs/metadata`) while the capture
@@ -351,7 +367,14 @@ See [`config.example.jsonc`](config.example.jsonc). Key fields:
   all off by default. Log directories are created 0700 and files 0600.
 
 Secrets are interpolated via `${ENV_VAR}` at load time and restored to `${ENV}`
-form when saved via the Config UI — never committed as resolved values.
+form when saved via the Config UI — never committed as resolved values. The
+preferred production form is file refs: `${NAME_FILE}` in a credential position
+(env var holds an owner-only 0400/0600 file path, read at call time) and
+`keyFile`/`credentialFile` path fields. The secret-free production declaration
+is checked in at [`deploy/config.jsonc`](deploy/config.jsonc) (all provider
+credentials `*_FILE`, inbound/admin key files and TLS paths `*_PATH`, no
+secrets); `.env.example` documents every variable it references. Production
+rollout to `.90` is performed manually by the Owner (H4).
 
 ---
 

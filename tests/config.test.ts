@@ -838,7 +838,7 @@ describe("loadConfig (JSONC + env interpolation)", () => {
     });
     expect(cfg.inboundAuth.keys[0]?.secret).toEqual({
       kind: "file",
-      envVar: "PROXY_INBOUND_KEY_FILE",
+      path: "secrets/proxy_inbound_key",
     });
     expect(cfg.providers.bedrock?.credential).toBe("bedrock-api-key-abc");
     expect(cfg.primaryRegion).toBe("us");

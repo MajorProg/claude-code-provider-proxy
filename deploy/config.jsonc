@@ -1,0 +1,324 @@
+{
+  // claude-code-provider-proxy — secret-free production declaration (R26, M6).
+  // The Owner copies this file to /volume1/docker/ccpp/config.local.jsonc on
+  // .90 during the manual rollout (H4; no agent changes production). It
+  // contains NO secret values: every provider credential is a NAME_FILE ref
+  // (the env var holds an owner-only 0400/0600 file path, read at call time)
+  // and inbound/admin key files + TLS paths are plain *_PATH path refs.
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787,
+    "tls": {
+      "certFile": "${TLS_CERT_PATH}",
+      "keyFile": "${TLS_KEY_PATH}"
+    }
+  },
+
+  // Admin listener (management UI/API, /status.json, /metrics): separate key
+  // pool, TLS inherited from server.tls (no admin.tls block), no host (compose
+  // may set ADMIN_HOST). Admin keys never authorize inference and vice versa.
+  "admin": {
+    "port": 8788,
+    "keys": [{ "label": "owner", "keyFile": "${CCPP_ADMIN_KEY_PATH}" }]
+  },
+
+  // Inbound keys: the owner key (no limits) plus the 13 swarm role keys, each
+  // a path ref to its own owner-only key file with per-key context window and
+  // default reasoning effort (R6/R11). Labels are caller identities (logs,
+  // metadata, metrics); key values are never logged.
+  "inboundAuth": {
+    "keys": [
+      { "label": "owner", "keyFile": "${PROXY_INBOUND_KEY_PATH}" },
+      {
+        "label": "orchestrator",
+        "keyFile": "${CCPP_KEY_ORCHESTRATOR_PATH}",
+        "contextWindowTokens": 400000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "worker-1",
+        "keyFile": "${CCPP_KEY_WORKER_1_PATH}",
+        "contextWindowTokens": 400000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "worker-2",
+        "keyFile": "${CCPP_KEY_WORKER_2_PATH}",
+        "contextWindowTokens": 400000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "worker-3",
+        "keyFile": "${CCPP_KEY_WORKER_3_PATH}",
+        "contextWindowTokens": 400000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "security-review",
+        "keyFile": "${CCPP_KEY_SECURITY_REVIEW_PATH}",
+        "contextWindowTokens": 300000,
+        "defaultEffort": "max"
+      },
+      {
+        "label": "code-review",
+        "keyFile": "${CCPP_KEY_CODE_REVIEW_PATH}",
+        "contextWindowTokens": 300000,
+        "defaultEffort": "max"
+      },
+      {
+        "label": "reliability",
+        "keyFile": "${CCPP_KEY_RELIABILITY_PATH}",
+        "contextWindowTokens": 300000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "ai-review",
+        "keyFile": "${CCPP_KEY_AI_REVIEW_PATH}",
+        "contextWindowTokens": 256000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "design",
+        "keyFile": "${CCPP_KEY_DESIGN_PATH}",
+        "contextWindowTokens": 256000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "improver",
+        "keyFile": "${CCPP_KEY_IMPROVER_PATH}",
+        "contextWindowTokens": 256000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "compliance",
+        "keyFile": "${CCPP_KEY_COMPLIANCE_PATH}",
+        "contextWindowTokens": 200000,
+        "defaultEffort": "high"
+      },
+      {
+        "label": "performance",
+        "keyFile": "${CCPP_KEY_PERFORMANCE_PATH}",
+        "contextWindowTokens": 256000,
+        "defaultEffort": "low"
+      },
+      {
+        "label": "coordinator",
+        "keyFile": "${CCPP_KEY_COORDINATOR_PATH}",
+        "contextWindowTokens": 300000,
+        "defaultEffort": "high"
+      }
+    ]
+  },
+
+  // "global.*" canonical ids resolve to this region; also the region with latest models
+  "primaryRegion": "us",
+
+  // global | regional | auto
+  "profilePreference": "global",
+
+  // R2 / H2: no Meta/Ember lane — there is no meta provider block below and
+  // the glob blocklist refuses any matching canonical id at every surface.
+  "blockedModels": ["meta.*", "*muse-ember*"],
+
+  // Catalog refresh cadence
+  "refreshIntervalMinutes": 60,
+
+  // Route-time fallback for Claude models unresolvable on Converse (off).
+  "claudeFallbackToMantle": false,
+
+  // Region families -> concrete AWS regions
+  "regions": [
+    { "key": "us", "awsRegion": "us-east-1" },
+    { "key": "eu", "awsRegion": "eu-west-1" }
+  ],
+
+  // Provider drivers. All credentials are file refs (${*_FILE}): the env var
+  // names an owner-only secret file read at call time (rotation needs no
+  // restart). Clones inherit transport/credentials/contextWindows from their
+  // base and only override `reasoning` (provider-default effort per clone).
+  "providers": {
+    "bedrock": {
+      "credential": "${BEDROCK_API_KEY_FILE}",
+      "hosts": {
+        "converse": "bedrock-runtime.{region}.amazonaws.com",
+        "mantle": "bedrock-mantle.{region}.api.aws",
+        "control": "bedrock.{region}.amazonaws.com"
+      }
+    },
+
+    "deepseek": {
+      "type": "anthropic",
+      "credential": "${DEEPSEEK_API_KEY_FILE}",
+      "auth": "x-api-key",
+      "baseUrl": "https://api.deepseek.com/anthropic",
+      "countTokens": true,
+      "modelsUrl": "https://api.deepseek.com/v1/models",
+      // DeepSeek anthropic wire: top-level reasoning_effort (verified live
+      // 2026-12-29 on deepseek-flash; map minimal→low, medium→high, xhigh→max).
+      "reasoning": { "wire": "anthropic_reasoning_effort" },
+      // DeepSeek context window: 600000 tokens (declared operator limit).
+      "contextWindows": [{ "pattern": "^deepseek-", "tokens": 600000 }]
+    },
+    // DeepSeek effort clones (H1): each shares the base credential pool,
+    // cooldown/quota scope and contextWindows; canonical ids use the clone id
+    // (deepseek-max.anthropic.global.deepseek-flash).
+    "deepseek-max": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "max" }
+    },
+    "deepseek-high": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "high" }
+    },
+    "deepseek-low": {
+      "cloneOf": "deepseek",
+      "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "low" }
+    },
+
+    // z.ai over its OpenAI-compatible wire (chat/completions) with zaiWire:
+    // Preserved Thinking, reasoning_effort mapping, request_id correlation,
+    // typed stream-error finish_reasons, required max_tokens. All pool keys
+    // belong to one z.ai account, so an account-level 429 benches the pool.
+    "zai": {
+      "type": "openai",
+      "credentials": [
+        { "credential": "${ZAI_API_KEY_FILE}", "label": "primary" },
+        { "credential": "${ZAI_API_KEY_SECONDARY_FILE}", "label": "secondary" },
+        { "credential": "${ZAI_API_KEY_TERTIARY_FILE}", "label": "tertiary" },
+        { "credential": "${ZAI_API_KEY_QUATERNARY_FILE}", "label": "quaternary" },
+        { "credential": "${ZAI_API_KEY_QUINARY_FILE}", "label": "quinary" }
+      ],
+      "accountScoped": true,
+      "auth": "bearer",
+      "baseUrl": "https://api.z.ai/api/paas/v4",
+      "countTokens": false,
+      "modelsUrl": "https://api.z.ai/api/paas/v4/models",
+      "zaiWire": {
+        "forcedThinkingModels": ["^glm-4\\.7(?![\\d])", "^glm-5\\.3(?![\\d])"],
+        "reasoningEffortModels": ["^glm-5\\.[2-9]", "^glm-[6-9]"]
+      },
+      "reasoning": { "wire": "openai_reasoning_effort" },
+      // z.ai docs: GLM-5.2 / 5.3 / 5.4 have a 1M-token (1,000,000) input window
+      // and 128K output — https://docs.z.ai/guides/llm/glm-5.4
+      // (also /glm-5.3, /glm-5.3-flash, /glm-5.2).
+      "contextWindows": [{ "pattern": "^glm-5\\.(2|3|4)", "tokens": 1000000 }]
+    },
+
+    // EUrouter — OpenAI-compatible router (EU data residency). The third
+    // opus-like/fable-like candidate is the dated Owner decision 2026-12-29
+    // (H1; H2 legal basis to be confirmed by compliance before rollout).
+    "eurouter": {
+      "type": "openai",
+      "credential": "${EUROUTER_API_KEY_FILE}",
+      "auth": "bearer",
+      "baseUrl": "https://api.eurouter.ai/v1",
+      "countTokens": false,
+      "modelsUrl": "https://api.eurouter.ai/v1/models",
+      "reasoning": { "wire": "none" },
+      // EUrouter official /v1/models metadata: kimi-k3 / kimi-k3.1-pro
+      // context_length 1048576; kimi-k2* 262144 (https://api.eurouter.ai/v1/models).
+      "contextWindows": [
+        { "pattern": "^kimi-k3", "tokens": 1048576 },
+        { "pattern": "^kimi-k2", "tokens": 262144 }
+      ]
+    },
+
+    // Google Gemini — OpenAI-compatible surface (v1beta/openai).
+    "gemini": {
+      "type": "openai",
+      "credential": "${GEMINI_API_KEY_FILE}",
+      "auth": "bearer",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "countTokens": false,
+      "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models",
+      "reasoning": { "wire": "none" },
+      // Official Gemini API models docs (https://aistudio.google.com/docs/models):
+      // Gemini 4 carbon/neon + gemini-helium + gemini-2.0-flash = 1M tokens;
+      // gemini-live-1 = 128K; gemini-4-live-translate = 16K. Families not
+      // listed there carry no rule (never invent a window).
+      "contextWindows": [
+        { "pattern": "^gemini-(4-(carbon|neon)|helium|2\\.0-flash)", "tokens": 1000000 },
+        { "pattern": "^gemini-live-1", "tokens": 128000 },
+        { "pattern": "^gemini-4-live-translate", "tokens": 16000 }
+      ]
+    },
+
+    // Mistral (OpenAI-compatible). Official model pages
+    // (https://docs.mistral.ai/models/<id>): mistral-large-4-0 = 1M,
+    // mistral-5-flash = 1M, mistral-large-3-25-12 = 256K (alias
+    // mistral-large-2512), mistral-medium-3-1-25-08 = 128K (mistral-medium-2508).
+    "mistral": {
+      "type": "openai",
+      "credential": "${MISTRAL_API_KEY_FILE}",
+      "auth": "bearer",
+      "baseUrl": "https://api.mistral.ai/v1",
+      "countTokens": false,
+      "modelsUrl": "https://api.mistral.ai/v1/models",
+      "reasoning": { "wire": "none" },
+      "contextWindows": [
+        { "pattern": "^mistral-5-(0-)?flash$", "tokens": 1000000 },
+        { "pattern": "^mistral-large-4", "tokens": 1000000 },
+        { "pattern": "^mistral-large-(3|2512)", "tokens": 256000 },
+        { "pattern": "^mistral-medium-(3\\.1|2508)", "tokens": 128000 }
+      ]
+    }
+  },
+
+  // Virtual model tiers: four R1 tiers kept (no Meta/Ember candidates) plus
+  // the DeepSeek effort clone tiers ds-max/ds-high/ds-low (H1). opus-like /
+  // fable-like: z.ai GLM-5.4 first, DeepSeek flash backup, EUrouter kimi third
+  // (dated Owner decision 2026-12-29; H2 compliance confirmation noted).
+  "virtualModels": {
+    "sonnet-like": ["deepseek.anthropic.global.deepseek-flash"],
+    "haiku-like": ["deepseek.anthropic.global.deepseek-flash"],
+    "opus-like": [
+      "zai.anthropic.global.glm-5.4",
+      "deepseek.anthropic.global.deepseek-flash",
+      "eurouter.openai.global.kimi-k3.1-pro"
+    ],
+    "fable-like": [
+      "zai.anthropic.global.glm-5.4",
+      "deepseek.anthropic.global.deepseek-flash",
+      "eurouter.openai.global.kimi-k3.1-pro"
+    ],
+    "ds-max": ["deepseek-max.anthropic.global.deepseek-flash"],
+    "ds-high": ["deepseek-high.anthropic.global.deepseek-flash"],
+    "ds-low": ["deepseek-low.anthropic.global.deepseek-flash"]
+  },
+
+  // Total upstream attempts per request (>= the largest tier plan: 5 z.ai pool
+  // keys + deepseek + eurouter = 7).
+  "maxFailoverAttempts": 8,
+
+  // Session-sticky candidate affinity (prompt-cache prefix preservation).
+  "stickySessions": true,
+
+  // Audible serving-account change alert (BEL log line + `cli ping` watcher).
+  "servingChangePing": true,
+
+  // Built-in chat test page at /chat.
+  "chatPage": { "enabled": true },
+
+  // Inbound request-shape caps (SEC-4).
+  "limits": {
+    "maxMessages": 100000,
+    "maxContentBlocksPerMessage": 10000,
+    "maxTools": 1000
+  },
+
+  // Logging: metadata/alerts ON, every content-capture module OFF (R21).
+  // Log dirs are created 0700 and files 0600; the dir is git-ignored.
+  "logging": {
+    "enabled": true,
+    "dir": "./logs",
+    "systemDir": "system",
+    "sessionDir": "sessions",
+    "compression": { "enabled": true, "minAgeMinutes": 10 },
+    "capture": { "systemPrompts": false, "chatTurns": false, "upstreamErrors": false },
+    "retentionDays": 30,
+    "maxTurnBytes": 8388608,
+    "inFlightBudgetBytes": 268435456,
+    "indexFlushMs": 250,
+    "zstdLevel": 3
+  }
+}

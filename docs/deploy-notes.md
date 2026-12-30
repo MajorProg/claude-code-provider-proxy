@@ -282,3 +282,86 @@ and the Owner's explicit go while the Owner is present.
   remains for the owner's manual rollout (JSON log lines with keyLabel,
   `/api/logs/metadata` rows with capture off and requested/effective effort per
   DeepSeek level, `/metrics` labels + TTFB, log modes 0700/0600).
+
+## 2026-12-30 — Milestone 6: declaration, doctor, compose, docs (R26, H1)
+
+- **Branch:** `feat/m6-declaration` (rollout is Owner-manual per the 2026-12-29
+  directive / H4; the agent prepares the declaration/runbook only and never
+  touches `.90`).
+- **Summary (Task 6.1 — declaration + config tests):**
+  - New secret-free production declaration `deploy/config.jsonc` (copied to
+    `.90`'s `/volume1/docker/ccpp/config.local.jsonc` during rollout): server
+    `127.0.0.1:8787` with native TLS path refs (`TLS_CERT_PATH`/
+    `TLS_KEY_PATH`); admin listener port 8788 with owner key file
+    (`CCPP_ADMIN_KEY_PATH`, inherits `server.tls`); providers `bedrock`
+    (`BEDROCK_API_KEY_FILE`), `deepseek` (`DEEPSEEK_API_KEY_FILE`,
+    `reasoning.wire: anthropic_reasoning_effort`, `contextWindows`
+    `^deepseek-` 600000) + `cloneOf` clones `deepseek-max`/`deepseek-high`/
+    `deepseek-low` (`defaultEffort` max/high/low, shared credential scope,
+    inherited contextWindows), `zai` on the OpenAI wire (`zaiWire` +
+    `reasoning.wire: openai_reasoning_effort`, 5-key account-scoped pool
+    `ZAI_API_KEY*_FILE`, GLM-5.x 1M window), `eurouter` (`^kimi-k3` 1048576,
+    `^kimi-k2` 262144), `gemini` and `mistral` (verified contextWindows),
+    each non-reasoning provider `reasoning.wire: "none"`; **no `meta` provider**
+    plus `blockedModels: ["meta.*", "*muse-ember*"]`; tiers `sonnet-like`/
+    `haiku-like` → `deepseek.anthropic.global.deepseek-flash`, `opus-like`/
+    `fable-like` → `zai.anthropic.global.glm-5.4` (GLM-first),
+    `deepseek.anthropic.global.deepseek-flash`,
+    `eurouter.openai.global.kimi-k3.1-pro` (third candidate = dated Owner
+    decision 2026-12-29; H2 compliance basis to be confirmed before rollout),
+    `ds-max`/`ds-high`/`ds-low` → the matching clone's `deepseek-flash` id;
+    inbound keys = owner (`PROXY_INBOUND_KEY_PATH`, no limits) + 13 role keys
+    (`CCPP_KEY_<ROLE>_PATH`) with the R6/R11 limits/defaultEffort matrix;
+    `logging.enabled: true` with all capture modules false; `limits`,
+    `maxFailoverAttempts: 8`, `stickySessions`, `servingChangePing: true`,
+    `chatPage: {enabled: true}` preserved.
+  - `config.example.jsonc` synced to the schema/declaration shape: inbound key
+    object example, active `blockedModels`, `reasoning`/`contextWindows` on
+    providers, DeepSeek clone examples, `ds-max`/`ds-high`/`ds-low` tiers,
+    documented `server.tls` sample, Meta provider + Meta/Ember tier candidates
+    removed, capture modules all false.
+  - Validator fix (`src/config.ts` `validateInboundAuth`): an inbound key
+    object whose `keyFile` path env ref resolves empty is filtered like an
+    empty key, so missing inbound key paths still mint an ephemeral key
+    (declaration/example load with unset path env vars).
+  - Tests: new `tests/deploy-declaration.test.ts` (hermetic load with temp
+    0600 secret files; exact tiers, clones/credential scope, reasoning wires,
+    contextWindows, 13 role keys + owner, admin/TLS/logging, structured R2 —
+    no blocked candidate/provider, blocked ids never route, `/v1/tiers` +
+    `/v1/models` exclude them; no secret-looking literals; every credential/
+    key path is an env ref; `.env.example` documents every `*_FILE`/`*_PATH`
+    variable used); `tests/tiers-contract.test.ts` extended to pin R1 for the
+    declaration and the example-config shape (incl. `ds-*`); example/test
+    expectations updated for the object-key form.
+- **Docs:** Hand-updated in this milestone (no doc generator; deviation
+  recorded per #1090): `AGENTS.md` (production declaration + Owner-manual H4
+  rollout, verified context-window values with official source URLs, Meta/
+  Ember blocked note, empty inbound `keyFile` path filtering),
+  `docs/VIRTUAL_MODELS.md` (`ds-*` tiers, `cloneOf` providers, `blockedModels`,
+  inbound key limits), `README.md` (declaration, secret refs, blocked list,
+  reasoning/clone/contextWindows), `.env.example` (all declaration `*_FILE`/
+  `*_PATH` variables), `config.example.jsonc`. Full docs sync / deploy note
+  completion in Task 6.4.
+- **Behavior notes:** `zai` in the declaration is `type: "openai"` with
+  `zaiWire` (OpenAI wire); the `opus-like`/`fable-like` candidate keeps the
+  canonical backend token `zai.anthropic.global.glm-5.4` per spec §6 (the
+  router selects the path from `provider.type`, so the tier resolves on the
+  mantle path; discovery lists `zai.openai.global.*`). Config loading with
+  unset `${*_PATH}`/`${*_FILE}` env vars degrades (inbound keys → ephemeral,
+  admin → no admin listener, providers inactive) as documented.
+- **Prerequisites:** _TBD at deploy time (owner-manual rollout per Task 6.5:
+  `/volume1/docker/ccpp/secrets/*` 0600 owner 1002:10 for provider keys, admin
+  key, owner inbound key and 13 role key files; TLS cert/key paths; `.env`
+  carries only `*_FILE`/`*_PATH` paths; config copied from `deploy/config.jsonc`;
+  H2 compliance confirmation for the EUrouter third candidate; compose/Dockerfile
+  changes from Task 6.3)._
+- **Rollback:** _TBD at deploy time (restore the backed-up
+  `config.local.jsonc`/`.env`/compose and the previous image tag; the
+  declaration is additive and older configs without `blockedModels`/clones/
+  reasoning still load)._
+- **Verification:** Task 6.1 tree DoD green: `bun run format && bun run
+  typecheck && bun run lint && bun run test:coverage` → 2255 pass / 51 skip /
+  0 fail, coverage gate OK (59 src files, all 100% lines/functions). Includes
+  the new declaration/R2/R1/tiers-contract tests. _Deploy-time TBD: live
+  `/v1/tiers` + `/v1/models` structured no-Meta/Ember check, HTTPS health/
+  TLS, per-role key limits, metadata/effort verification (Task 6.5 runbook)._
