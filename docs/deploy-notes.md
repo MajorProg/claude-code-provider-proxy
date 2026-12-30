@@ -298,9 +298,15 @@ and the Owner's explicit go while the Owner is present.
     `reasoning.wire: anthropic_reasoning_effort`, `contextWindows`
     `^deepseek-` 600000) + `cloneOf` clones `deepseek-max`/`deepseek-high`/
     `deepseek-low` (`defaultEffort` max/high/low, shared credential scope,
-    inherited contextWindows), `zai` on the OpenAI wire (`zaiWire` +
-    `reasoning.wire: openai_reasoning_effort`, 5-key account-scoped pool
-    `ZAI_API_KEY*_FILE`, GLM-5.x 1M window), `eurouter` (`^kimi-k3` 1048576,
+    inherited contextWindows), `zai` on the SAME native Anthropic wire as the
+    current production config (`type: "anthropic"`, bearer,
+    `https://api.z.ai/api/anthropic`, `countTokens: true`,
+    `https://api.z.ai/api/paas/v4/models`, `accountScoped: true`,
+    `reasoning: {wire:"none"}`, no `zaiWire`; 2-entry live pool
+    `ZAI_API_KEY_FILE`/`ZAI_API_KEY_SECONDARY_FILE` labels primary/secondary,
+    tertiary..quinary documented optional future entries; GLM-5.x 1M window;
+    `zaiWire`/OpenAI-wire effort stays opt-in for a `type: "openai"` z.ai
+    provider), `eurouter` (`^kimi-k3` 1048576,
     `^kimi-k2` 262144), `gemini` and `mistral` (verified contextWindows),
     each non-reasoning provider `reasoning.wire: "none"`; **no `meta` provider**
     plus `blockedModels: ["meta.*", "*muse-ember*"]`; tiers `sonnet-like`/
@@ -342,13 +348,16 @@ and the Owner's explicit go while the Owner is present.
   reasoning/clone/contextWindows), `.env.example` (all declaration `*_FILE`/
   `*_PATH` variables), `config.example.jsonc`. Full docs sync / deploy note
   completion in Task 6.4.
-- **Behavior notes:** `zai` in the declaration is `type: "openai"` with
-  `zaiWire` (OpenAI wire); the `opus-like`/`fable-like` candidate keeps the
-  canonical backend token `zai.anthropic.global.glm-5.4` per spec §6 (the
-  router selects the path from `provider.type`, so the tier resolves on the
-  mantle path; discovery lists `zai.openai.global.*`). Config loading with
-  unset `${*_PATH}`/`${*_FILE}` env vars degrades (inbound keys → ephemeral,
-  admin → no admin listener, providers inactive) as documented.
+- **Behavior notes:** `zai` in the declaration stays on the native Anthropic
+  wire (same as the current production config and verified provider facts), so
+  discovery/listing and the `zai.anthropic.global.glm-5.4` tier candidate share
+  the same canonical id/backend; `reasoning: {wire: "none"}` rejects explicit
+  effort controls 400. Config loading with unset `${*_PATH}`/`${*_FILE}` env
+  vars degrades (inbound keys → ephemeral, admin → no admin listener,
+  providers inactive) as documented. (Task 6.1 fix review: an earlier draft
+  switched declaration `zai` to `type: "openai"`/`zaiWire`; reverted to the
+  native anthropic wire per the coordinator ruling — same tiers/providers as
+  today.)
 - **Prerequisites:** _TBD at deploy time (owner-manual rollout per Task 6.5:
   `/volume1/docker/ccpp/secrets/*` 0600 owner 1002:10 for provider keys, admin
   key, owner inbound key and 13 role key files; TLS cert/key paths; `.env`

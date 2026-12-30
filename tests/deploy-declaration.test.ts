@@ -16,8 +16,8 @@ import { readFileSync } from "node:fs";
 import { loadConfig, type ProxyConfig } from "../src/config.ts";
 import { ModelNotFoundError } from "../src/errors.ts";
 import { isBlockedCanonicalId } from "../src/model/blocklist.ts";
-import { parseCanonicalId } from "../src/model/canonical-id.ts";
-import { Catalog } from "../src/model/catalog.ts";
+import { formatCanonicalId, parseCanonicalId } from "../src/model/canonical-id.ts";
+import { Catalog, discoverExternalCatalog } from "../src/model/catalog.ts";
 import { route, routeCandidates, virtualTierStatuses } from "../src/router.ts";
 import { createFetchHandler, type Runtime } from "../src/server.ts";
 import {
@@ -26,6 +26,7 @@ import {
   deployEnvRefs,
   secretFileValue,
 } from "./helpers/deploy-env.ts";
+import { installFetchMock } from "./helpers/fetch-mock.ts";
 
 const DECLARATION = "deploy/config.jsonc";
 const declarationText = readFileSync(DECLARATION, "utf8");
@@ -176,7 +177,7 @@ describe("deploy/config.jsonc — declaration loads cleanly", () => {
 });
 
 describe("deploy/config.jsonc — providers, clones, reasoning, context windows", () => {
-  test("provider set: no blocked/Meta provider; deepseek clones, zai (zaiWire), eurouter, gemini, mistral", () => {
+  test("provider set: no blocked/Meta provider; deepseek clones, zai, eurouter, gemini, mistral", () => {
     const keys = Object.keys(cfg.providers.external).sort();
     expect(keys).toEqual(
       [
@@ -251,33 +252,84 @@ describe("deploy/config.jsonc — providers, clones, reasoning, context windows"
     }
   });
 
-  test("zai: openai wire with zaiWire, 5-file credential pool, accountScoped, verified 1M window", () => {
+  test("zai: native anthropic wire (same as production), 2-file pool, no zaiWire, reasoning none", () => {
     const zai = cfg.providers.external.zai;
-    expect(zai?.type).toBe("openai");
+    expect(zai?.type).toBe("anthropic");
     expect(zai?.auth).toBe("bearer");
-    expect(zai?.baseUrl).toBe("https://api.z.ai/api/paas/v4");
+    expect(zai?.baseUrl).toBe("https://api.z.ai/api/anthropic");
     expect(zai?.modelsUrl).toBe("https://api.z.ai/api/paas/v4/models");
-    expect(zai?.countTokens).toBe(false);
+    expect(zai?.countTokens).toBe(true);
     expect(zai?.accountScoped).toBe(true);
+    // Live production pool: primary + secondary only (tertiary..quinary are
+    // documented optional future entries, not active missing-file refs).
     expect(zai?.credentials).toEqual([
       { credential: { kind: "file", envVar: "ZAI_API_KEY_FILE" }, label: "primary" },
       { credential: { kind: "file", envVar: "ZAI_API_KEY_SECONDARY_FILE" }, label: "secondary" },
-      { credential: { kind: "file", envVar: "ZAI_API_KEY_TERTIARY_FILE" }, label: "tertiary" },
-      { credential: { kind: "file", envVar: "ZAI_API_KEY_QUATERNARY_FILE" }, label: "quaternary" },
-      { credential: { kind: "file", envVar: "ZAI_API_KEY_QUINARY_FILE" }, label: "quinary" },
     ]);
-    expect(zai?.zaiWire).toBeDefined();
-    expect(zai?.zaiWire?.forcedThinkingModels.length).toBeGreaterThan(0);
-    expect(zai?.zaiWire?.reasoningEffortModels.length).toBeGreaterThan(0);
-    expect(zai?.reasoning?.wire).toBe("openai_reasoning_effort");
+    expect(zai?.zaiWire).toBeUndefined();
+    expect(zai?.reasoning?.wire).toBe("none");
     expect(zai?.contextWindows).toEqual([{ pattern: "^glm-5\\.(2|3|4)", tokens: 1000000 }]);
 
     const target = route(cfg, new Catalog([]), parseCanonicalId("zai.anthropic.global.glm-5.4"));
     expect(target.provider).toBe("zai");
-    expect(target.translationPath).toBe("mantle");
-    expect(target.reasoning?.wire).toBe("openai_reasoning_effort");
-    expect(target.zaiWire).toBe(zai?.zaiWire);
+    expect(target.translationPath).toBe("passthrough");
+    expect(target.reasoning?.wire).toBe("none");
+    expect(target.zaiWire).toBeUndefined();
     expect(target.contextWindowTokens).toBe(1000000);
+  });
+
+  test("zai discovery and /v1/models list the same canonical id as the tier candidate", async () => {
+    const mock = installFetchMock({
+      status: 200,
+      json: { data: [{ id: "glm-5.4" }] },
+      headers: { "content-type": "application/json" },
+    });
+    let discovered: Awaited<ReturnType<typeof discoverExternalCatalog>>;
+    try {
+      discovered = await discoverExternalCatalog(cfg);
+    } finally {
+      mock.restore();
+    }
+    const zaiRequests = mock.requests.filter(
+      (r) => r.url === "https://api.z.ai/api/paas/v4/models",
+    );
+    expect(zaiRequests).toHaveLength(1);
+    const zaiModel = discovered.models.find(
+      (m) => m.provider === "zai" && m.nativeModelId === "glm-5.4",
+    );
+    expect(zaiModel?.backend).toBe("anthropic");
+    expect(zaiModel?.regionKey).toBe("global");
+    const canonical = formatCanonicalId({
+      provider: zaiModel?.provider ?? "",
+      backend: zaiModel?.backend ?? "converse",
+      profilePrefix: zaiModel?.regionKey ?? "",
+      nativeModelId: zaiModel?.nativeModelId ?? "",
+    });
+    expect(canonical).toBe("zai.anthropic.global.glm-5.4");
+    expect(cfg.virtualModels?.["opus-like"]?.[0]).toBe(canonical);
+
+    const runtime = {
+      config: cfg,
+      tokenProvider: null,
+      catalogManager: {
+        current: () => new Catalog(discovered.models, discovered.statuses),
+        stop: () => {},
+      },
+      logStore: { isEnabled: () => false, captureActive: () => false },
+    } as unknown as Runtime;
+    const h = createFetchHandler(
+      () => runtime,
+      async () => undefined,
+      "inference",
+    );
+    const res = await h(new Request("http://localhost/v1/models", { headers: ownerAuthHeader() }));
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      data: Array<{ id: string; candidates?: string[] }>;
+    };
+    expect(json.data.some((m) => m.id === "zai.anthropic.global.glm-5.4")).toBe(true);
+    const opus = json.data.find((m) => m.id === "virtual.anthropic.global.opus-like");
+    expect(opus?.candidates?.[0]).toBe("zai.anthropic.global.glm-5.4");
   });
 
   test("eurouter/gemini/mistral: reasoning wire none + verified contextWindows", () => {

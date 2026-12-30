@@ -175,29 +175,31 @@
       "reasoning": { "wire": "anthropic_reasoning_effort", "defaultEffort": "low" }
     },
 
-    // z.ai over its OpenAI-compatible wire (chat/completions) with zaiWire:
-    // Preserved Thinking, reasoning_effort mapping, request_id correlation,
-    // typed stream-error finish_reasons, required max_tokens. All pool keys
-    // belong to one z.ai account, so an account-level 429 benches the pool.
+    // z.ai on the SAME native Anthropic wire as the current production
+    // config: canonical ids stay zai.anthropic.global.* (e.g. the opus-like/
+    // fable-like candidate zai.anthropic.global.glm-5.4), count_tokens works,
+    // and discovery lists the same backend. All pool keys belong to one z.ai
+    // account, so an account-level 429 benches the pool. No effort translation
+    // is verified on this wire, so reasoning is explicitly `none` (an explicit
+    // effort control is rejected 400, never silently dropped). The OpenAI-wire
+    // zaiWire mode is an opt-in alternative for a `type: "openai"` z.ai
+    // provider (documented in config.example.jsonc / AGENTS.md), not used here.
     "zai": {
-      "type": "openai",
+      "type": "anthropic",
       "credentials": [
         { "credential": "${ZAI_API_KEY_FILE}", "label": "primary" },
-        { "credential": "${ZAI_API_KEY_SECONDARY_FILE}", "label": "secondary" },
-        { "credential": "${ZAI_API_KEY_TERTIARY_FILE}", "label": "tertiary" },
-        { "credential": "${ZAI_API_KEY_QUATERNARY_FILE}", "label": "quaternary" },
-        { "credential": "${ZAI_API_KEY_QUINARY_FILE}", "label": "quinary" }
+        { "credential": "${ZAI_API_KEY_SECONDARY_FILE}", "label": "secondary" }
+        // Optional future pool entries (add only when their secret files
+        // exist): label "tertiary" -> ZAI_API_KEY_TERTIARY_FILE,
+        // "quaternary" -> ZAI_API_KEY_QUATERNARY_FILE,
+        // "quinary" -> ZAI_API_KEY_QUINARY_FILE (documented in .env.example).
       ],
       "accountScoped": true,
       "auth": "bearer",
-      "baseUrl": "https://api.z.ai/api/paas/v4",
-      "countTokens": false,
+      "baseUrl": "https://api.z.ai/api/anthropic",
+      "countTokens": true,
       "modelsUrl": "https://api.z.ai/api/paas/v4/models",
-      "zaiWire": {
-        "forcedThinkingModels": ["^glm-4\\.7(?![\\d])", "^glm-5\\.3(?![\\d])"],
-        "reasoningEffortModels": ["^glm-5\\.[2-9]", "^glm-[6-9]"]
-      },
-      "reasoning": { "wire": "openai_reasoning_effort" },
+      "reasoning": { "wire": "none" },
       // z.ai docs: GLM-5.2 / 5.3 / 5.4 have a 1M-token (1,000,000) input window
       // and 128K output — https://docs.z.ai/guides/llm/glm-5.4
       // (also /glm-5.3, /glm-5.3-flash, /glm-5.2).

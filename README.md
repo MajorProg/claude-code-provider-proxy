@@ -345,10 +345,11 @@ See [`config.example.jsonc`](config.example.jsonc). Key fields:
   "output_config", defaultEffort?}`), and `contextWindows` (`[{pattern,
   tokens}]`). `cloneOf: "<base>"` creates a provider clone inheriting transport/
   credentials/contextWindows (overriding only `reasoning`). The shipped example
-  includes deepseek (+ clone examples), z.ai (with a commented `zaiWire`
-  OpenAI-wire alternative), alibaba, eurouter, gemini, mistral, and a commented
-  moonshot block; each is inert until its env key is set. The Meta/Ember lane
-  is blocked via `blockedModels`.
+  includes deepseek (+ clone examples), z.ai on the native Anthropic wire
+  (`reasoning: {wire: "none"}`; the `zaiWire` OpenAI-wire mode is a commented
+  opt-in alternative for `type: "openai"`), alibaba, eurouter, gemini,
+  mistral, and a commented moonshot block; each is inert until its env key is
+  set. The Meta/Ember lane is blocked via `blockedModels`.
 - `blockedModels` — top-level canonical-id glob blocklist (`meta.*`,
   `*muse-ember*` in the shipped example/declaration); blocked ids never route
   and are filtered from discovery, `/v1/models` and `/v1/tiers`.

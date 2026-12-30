@@ -211,10 +211,18 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   "*muse-ember*"]` (R2/H2); providers `bedrock`, `deepseek` (+ `reasoning:
   {wire:"anthropic_reasoning_effort"}` and `contextWindows` 600000) with
   `cloneOf` clones `deepseek-max`/`deepseek-high`/`deepseek-low`
-  (`defaultEffort` max/high/low, shared credential scope), `zai` on the
-  OpenAI wire (`zaiWire` + `reasoning: {wire:"openai_reasoning_effort"}`,
-  5-key account-scoped pool, `ZAI_API_KEY*_FILE`), `eurouter`, `gemini`,
-  `mistral` (each `reasoning: {wire:"none"}` + verified `contextWindows`);
+  (`defaultEffort` max/high/low, shared credential scope), `zai` on the SAME
+  native Anthropic wire as the current production config (`type: "anthropic"`,
+  bearer, `https://api.z.ai/api/anthropic`, `countTokens: true`,
+  `https://api.z.ai/api/paas/v4/models`, `accountScoped: true`,
+  `reasoning: {wire:"none"}` — no effort translation verified on this wire;
+  no `zaiWire`; 2-entry live pool `ZAI_API_KEY_FILE`/`ZAI_API_KEY_SECONDARY_FILE`
+  labels primary/secondary, tertiary..quinary documented optional future
+  entries), `eurouter`, `gemini`, `mistral` (each `reasoning: {wire:"none"}` +
+  verified `contextWindows`); `zaiWire` + `openai_reasoning_effort` stays an
+  opt-in capability for a `type: "openai"` z.ai provider (config.example.jsonc
+  commented alternative), not used by the declaration so discovery and the
+  `zai.anthropic.global.glm-5.4` tier candidate keep the same backend;
   tiers `sonnet-like`/`haiku-like` → `deepseek.anthropic.global.deepseek-flash`,
   `opus-like`/`fable-like` → `zai.anthropic.global.glm-5.4`,
   `deepseek.anthropic.global.deepseek-flash`, `eurouter.openai.global.kimi-k3.1-pro`
