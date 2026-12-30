@@ -440,17 +440,19 @@ curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json
 # expect: input_tokens > 600000 (if not, the filler under-tokenized — enlarge
 # it and re-count; do NOT send the message probe until the count exceeds)
 
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $OWNER_KEY" \
-  -H 'content-type: application/json' --data @/tmp/ccpp-big.json $BASE/v1/messages | jq .
-# expect: HTTP 413 request_too_large (exact count exceeds the 600000 window)
+CODE=$(curl -s -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $OWNER_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-big.json $BASE/v1/messages)
+jq . /tmp/ccpp-resp.json; echo "HTTP $CODE"
+# expect: HTTP 413 + request_too_large body (exact count exceeds the 600000 window)
 ```
 
 Probe B — role-key band (byte-estimate layer, fires before routing):
 
 ```bash
 ROLE_KEY=$(cat /volume1/docker/ccpp/secrets/keys/compliance)   # band 200000
-curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $ROLE_KEY" \
-  -H 'content-type: application/json' --data @/tmp/ccpp-role.json $BASE/v1/messages | jq .
+CODE=$(curl -s -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $ROLE_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-role.json $BASE/v1/messages)
+jq . /tmp/ccpp-resp.json; echo "HTTP $CODE"
 # expect: HTTP 413 request_too_large, message naming key "compliance" and
 # limit 200000, e.g. `Request exceeds contextWindowTokens of key "compliance"
 # (estimated NNN tokens, limit 200000)`
