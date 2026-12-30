@@ -35,7 +35,7 @@
  * block (parsed reset stamp / Fair-Usage 1313) benches every pool key at once.
  * The cooldown expires automatically via a TTL map; no restart is needed.
  */
-import { readFileSync, renameSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync } from "node:fs";
 import type { CredentialPoolEntry, InboundKeyEntry, ProxyConfig } from "./config.ts";
 import { canCountTokens } from "./count-tokens.ts";
 import {
@@ -47,6 +47,7 @@ import {
 } from "./errors.ts";
 import { toTransportError, UpstreamRequestError } from "./http/upstream.ts";
 import { errorMessage, logger } from "./logging/logger.ts";
+import { writeLogFile } from "./logging/permissions.ts";
 import {
   currentRequestContext,
   servingKeyToken,
@@ -418,7 +419,7 @@ export class CredentialCooldownStore {
     };
     const tmp = `${this.statePath}.tmp`;
     try {
-      writeFileSync(tmp, `${JSON.stringify(doc)}\n`);
+      writeLogFile(tmp, `${JSON.stringify(doc)}\n`);
       renameSync(tmp, this.statePath);
       if (this.persistFailing) {
         this.persistFailing = false;

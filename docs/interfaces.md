@@ -63,6 +63,7 @@ routes are gated by the route table.
 | `GET` | `/api/logs/sessions/{session}` | admin key | List turns in a session. |
 | `GET` | `/api/logs/sessions/{session}/{turn}` | admin key | A single turn record. |
 | `GET` | `/api/logs/analytics?days=7` | admin key | Day × tier × provider token/latency/error aggregates over the last `days` days (default 7, clamped 1..90), plus an additive `optimizer` A/B readout (`{ arms: [...] }`, one row per token-optimizer arm present). |
+| `GET` | `/api/logs/metadata?days=7&key=&tier=&limit=500&offset=0` | admin key | Always-on request-metadata rows (one per authenticated inference request; no prompt content). `days` clamped 1..90 (default 7), `limit` 1..5000 (default 500), `offset` >= 0, `key`/`tier` exact filters. Returns `{ days, limit, offset, rows, total, byKey }`; rows include requested/effective effort, token usage, estimate/exact input tokens, TTFB/latency and status; `byKey` summarizes the full filtered window grouped by (key_label, tier). |
 | `GET` | `/api/logs/export/system` | admin key | ZIP of all system prompts. |
 | `GET` | `/api/logs/export/sessions?range=all\|today\|1h` | admin key | ZIP of session turns for the range. |
 | `HEAD`/`GET` | `/api/hello` | none | Same public probe / health JSON as the inference listener. |

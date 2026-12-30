@@ -31,15 +31,7 @@
 import type { Statement } from "bun:sqlite";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
-import {
-  appendFileSync,
-  existsSync,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
 import {
   type AnalyticsRow,
@@ -72,6 +64,12 @@ import {
   type TurnTelemetryRecord,
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
+import {
+  appendLogFile,
+  ensureLogDir,
+  tightenExistingLogFile,
+  writeLogFile,
+} from "./permissions.ts";
 
 /** Default spool file name, resolved next to the index database. */
 const DEFAULT_SPOOL_NAME = "index-spool.jsonl";
@@ -1160,12 +1158,20 @@ export class IndexDb {
    */
   constructor(indexPath: string, opts: IndexDbOptions = {}) {
     const memory = indexPath === "" || indexPath === ":memory:";
-    if (!memory) mkdirSync(dirname(indexPath), { recursive: true });
+    if (!memory) ensureLogDir(dirname(indexPath));
     this.#db = new Database(indexPath);
     this.#opts = opts;
     this.#spoolPath =
       opts.spoolPath ?? (memory ? "" : join(dirname(indexPath), DEFAULT_SPOOL_NAME));
     this.open();
+    if (!memory) {
+      // SQLite creates index.db (and journal/WAL/SHM sidecars) with the process
+      // umask; tighten the database and any sidecar/spool that exists to 0600.
+      for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+        tightenExistingLogFile(`${indexPath}${suffix}`);
+      }
+      if (this.#spoolPath !== "") tightenExistingLogFile(this.#spoolPath);
+    }
   }
 
   /**
@@ -1999,8 +2005,8 @@ export class IndexDb {
       return;
     }
     try {
-      mkdirSync(dirname(this.#spoolPath), { recursive: true });
-      appendFileSync(this.#spoolPath, `${serializeSpoolEntry(entry)}\n`);
+      ensureLogDir(dirname(this.#spoolPath));
+      appendLogFile(this.#spoolPath, `${serializeSpoolEntry(entry)}\n`);
       logger.error("logging index write failed; spooled batch for replay", {
         kind: entry.kind,
         error: errorMessage(err),
@@ -2033,7 +2039,7 @@ export class IndexDb {
     try {
       const tmp = `${this.#spoolPath}.tmp`;
       const body = entries.map((e) => serializeSpoolEntry(e)).join("\n");
-      writeFileSync(tmp, entries.length > 0 ? `${body}\n` : "");
+      writeLogFile(tmp, entries.length > 0 ? `${body}\n` : "");
       renameSync(tmp, this.#spoolPath);
     } catch (err) {
       // The original spool is left intact on any failure, so nothing is lost.

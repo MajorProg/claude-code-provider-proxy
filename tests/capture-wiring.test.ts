@@ -13,8 +13,12 @@
  * recordTurn) and real Anthropic SSE bytes captured from live Bedrock.
  */
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateConfig } from "../src/config.ts";
 import { type CaptureContext, captureTurn } from "../src/logging/capture.ts";
-import type { LogStore, TurnRecord } from "../src/logging/log-store.ts";
+import { LogStore, type TurnRecord } from "../src/logging/log-store.ts";
 import type { PromptSurface } from "../src/logging/log-types.ts";
 import { metricsRegistry } from "../src/logging/metrics.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
@@ -367,5 +371,46 @@ describe("captureTurn with chat-turn capture off (prompt library only)", () => {
     await out.text();
     await settle();
     expect(rec.promptSurfaces).toEqual([]);
+  });
+});
+
+describe("capture defaults (R21): logging enabled with no capture block captures nothing", () => {
+  test("LogStore built from validated defaults has every capture module off", async () => {
+    const root = mkdtempSync(join(tmpdir(), "ccpp-capture-defaults-"));
+    const cfg = validateConfig({
+      server: { host: "127.0.0.1", port: 8787 },
+      inboundAuth: { keys: ["k"] },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {
+        bedrock: {
+          credential: "bedrock-api-key-xxx",
+          hosts: {
+            converse: "bedrock-runtime.{region}.amazonaws.com",
+            mantle: "bedrock-mantle.{region}.api.aws",
+          },
+        },
+      },
+      logging: { enabled: true, dir: root },
+    });
+    const store = new LogStore(cfg.logging, { writerMode: "inline" });
+    try {
+      expect(store.isEnabled()).toBe(true);
+      expect(store.capturesPrompts()).toBe(false);
+      expect(store.capturesTurns()).toBe(false);
+      expect(store.captureActive()).toBe(false);
+      expect(await store.recordSystemPrompt("You are helpful.")).toBeNull();
+      // A captureTurn call with the default store records nothing.
+      const out = captureTurn(store, ctx(), sseResponse(new TextEncoder().encode("")));
+      await out.text();
+      await settle();
+      expect(await store.listSessions()).toEqual([]);
+    } finally {
+      await store.close();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

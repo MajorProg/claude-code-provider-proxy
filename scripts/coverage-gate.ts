@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "1364,1410,1495,2001-2003,2917,2921-2923,2925,2927-2933,2935-2941,2944-2957,2960," +
-      "2969-2984,2986-2987,2990-2997,3002-3007,3009-3018,3025,3027-3030",
+      "1376,1422,1507,2059-2061,2982,2986-2988,2990,2992-2998,3000-3006,3009-3022,3025," +
+      "3034-3049,3051-3052,3055-3062,3067-3072,3074-3083,3090,3092-3095",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 1364 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1376 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 1410 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1422 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1495 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1507 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "2001-2003 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2917-3030 are main(), the nested " +
+      "2059-2061 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2982-3095 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +
@@ -160,7 +160,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/logging/index-db.ts",
-    lines: "1706-1707",
+    lines: "1712-1713",
     reason:
       "Statement.finalize() failure guard in IndexDb.close(): clean cached statements on a " +
       "live handle finalize without throwing, and close() is idempotent (#closed), so the " +

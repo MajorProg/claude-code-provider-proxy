@@ -28,7 +28,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, renameSync, rmSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
 import { IndexDb, type TurnRow } from "./index-db.ts";
 import type {
@@ -47,6 +47,7 @@ import type {
   WriterJob,
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
+import { ensureLogDir, tightenLogTree, writeLogFile } from "./permissions.ts";
 import { promptVersionOf } from "./prompt-surface.ts";
 
 /* ------------------------------------------------------------------ *
@@ -301,10 +302,10 @@ function bodyFileName(
   return `${seqStr}-${sessionIdHash(sessionId)}-${safeFileStamp(requestedAt)}${ext}`;
 }
 
-/** Write bytes atomically: temp file, then rename over the target. */
+/** Write bytes atomically: temp file (0600), then rename over the target. */
 function writeFileAtomic(file: string, data: Uint8Array): void {
   const tmp = `${file}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  writeFileSync(tmp, data);
+  writeLogFile(tmp, data);
   renameSync(tmp, file);
 }
 
@@ -499,9 +500,13 @@ export class WriterCore {
   constructor(config: WriterConfig, opts: WriterCoreOptions = {}) {
     this.#config = config;
     this.#onCommit = opts.onCommit;
-    // Pre-create the roots so the first body write cannot fail on a missing dir.
-    mkdirSync(join(config.dir, config.sessionDir), { recursive: true });
+    // Pre-create the roots (0700) so the first body write cannot fail on a
+    // missing dir; then tighten any pre-existing loose entries in the logging
+    // tree (startup sweep — R21).
+    ensureLogDir(config.dir);
+    ensureLogDir(join(config.dir, config.sessionDir));
     this.#db = new IndexDb(config.indexPath);
+    tightenLogTree(config.dir);
     const flushMs = Math.max(1, Math.floor(config.indexFlushMs));
     this.#flushTimer = setInterval(() => this.flushBatch(), flushMs);
     this.#flushTimer.unref();
@@ -646,28 +651,33 @@ export class WriterCore {
    */
   prune(): number {
     const days = this.#config.retentionDays;
-    if (!(days > 0)) return 0;
     let pruned = 0;
-    try {
-      // 1. Fresh sweep: mark full/truncated bodies past retention as pruned and
-      //    delete their files.
-      for (const rel of this.#db.pruneBodiesOlderThan(days).files) {
-        pruned += this.#deleteBodyFile(rel);
+    if (days > 0) {
+      try {
+        // 1. Fresh sweep: mark full/truncated bodies past retention as pruned and
+        //    delete their files.
+        for (const rel of this.#db.pruneBodiesOlderThan(days).files) {
+          pruned += this.#deleteBodyFile(rel);
+        }
+        // 2. Orphan sweep: a previous sweep may have marked rows pruned and then
+        //    crashed before deleting their files. Those rows are no longer selected
+        //    by pruneBodiesOlderThan, so delete their files here too.
+        pruned += this.#deleteOrphanedBodies();
+        // 3. Metadata rows share the same retention window (rolling cutoff,
+        //    matching pruneBodiesOlderThan).
+        const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
+        const prunedMeta = this.#db.pruneRequestMetadata(cutoff);
+        if (prunedMeta > 0) {
+          logger.info("turn writer pruned request metadata rows", { pruned: prunedMeta });
+        }
+      } catch (err) {
+        logger.warn("turn writer retention sweep failed", { error: errorMessage(err) });
       }
-      // 2. Orphan sweep: a previous sweep may have marked rows pruned and then
-      //    crashed before deleting their files. Those rows are no longer selected
-      //    by pruneBodiesOlderThan, so delete their files here too.
-      pruned += this.#deleteOrphanedBodies();
-      // 3. Metadata rows share the same retention window (rolling cutoff,
-      //    matching pruneBodiesOlderThan).
-      const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
-      const prunedMeta = this.#db.pruneRequestMetadata(cutoff);
-      if (prunedMeta > 0) {
-        logger.info("turn writer pruned request metadata rows", { pruned: prunedMeta });
-      }
-    } catch (err) {
-      logger.warn("turn writer retention sweep failed", { error: errorMessage(err) });
     }
+    // Tighten the logging tree on every sweep (after retention so a read-only
+    // directory still fails deletion honestly), independent of retention (a
+    // retentionDays=0 deployment still gets the permission sweep).
+    tightenLogTree(this.#config.dir);
     return pruned;
   }
 
@@ -696,7 +706,7 @@ export class WriterCore {
         ? zstd.zstdCompressSync(data, { level: this.#config.zstdLevel })
         : data;
       const dir = sessionDirOf(this.#config, meta.sessionId);
-      mkdirSync(dir, { recursive: true });
+      ensureLogDir(dir);
       const file = join(dir, bodyFileName(meta.seq, meta.requestedAt, meta.sessionId, compressed));
       writeFileAtomic(file, stored);
       return { file: relative(resolve(this.#config.dir), file), bytes: stored.byteLength };

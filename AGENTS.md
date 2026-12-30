@@ -252,22 +252,53 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   Only errors surfaced to the client are captured — failover-consumed
   intermediate errors and in-stream SSE errors are not (documented in
   `src/logging/upstream-errors.ts`).
-- **Token telemetry + metrics + analytics**: per-turn extended telemetry
-  (`thinking_tokens` from `usage.output_tokens_details`, inbound
-  `output_config.effort`/`ccpp_reasoning_effort` + `thinking.type`, emitted
-  `tool_use` count) persists in the NEW `turn_telemetry` table
-  (`CREATE TABLE IF NOT EXISTS` on open — old index.db files gain it with no
-  column migration; legacy turns simply have no row), written in the same
-  transaction as the turn row. `GET /metrics` (inbound-key gated, Prometheus
-  text) serves in-memory counters from `src/logging/metrics.ts`:
-  `ccpp_requests_total{provider,model,status}`, token totals incl.
-  `ccpp_tokens_thinking_total`, global latency sum/count, failover attempts,
-  and a `ccpp_cooldown_keys` gauge — recorded at capture completion (tokens)
-  and the server completion hook (errors / capture-off requests), labels from
-  observed traffic only. `GET /api/logs/analytics?days=7` (1..90) aggregates
-  day × tier × provider in SQL (virtual ids collapse to the tier name; bare
-  legacy native served ids report as `legacy:<id>`); the log viewer has an
-  Analytics tab consuming it.
+- **Request metadata + JSON logs + metrics + analytics (M5: R17–R21)**:
+  every authenticated inference request (`POST /v1/messages` and `/api/chat`,
+  success or error) produces ONE `request_metadata` row (SQLite
+  `CREATE TABLE IF NOT EXISTS` in `index.db`; no prompt/body/header content)
+  whenever `logging.enabled` is true — independent of `logging.capture.*` —
+  enqueued through the existing writer job union (`{kind:"metadata"}`) by the
+  always-on response observer (`src/logging/request-metadata.ts`), which is the
+  **single metrics owner** (request/token/TTFB/latency/failover observed once;
+  the server completion hook no longer observes metrics for inference routes).
+  Rows carry caller/serving key LABELS, requested/served canonical ids,
+  provider/backend/translation path, tier, status/error class,
+  requested/effective effort (client-sent vs actually emitted), token usage
+  (incl. cache-creation + thinking), the guard estimate
+  (`estimateInputTokensFromBytes`) and near-limit `exact_input_tokens`,
+  TTFB/latency, failover attempts and `streamed`; a pre-routing failure (e.g.
+  413 key limit) still carries the canonical requested model. JSON logs
+  (`src/logging/logger.ts`) emit one JSON object per line, request-scoped
+  enriched with `requestId`, `keyLabel` (caller label) and serving `key`
+  (`provider/label`) — labels only, never secrets/headers/bodies. Per-turn
+  extended telemetry (`thinking_tokens` from `usage.output_tokens_details`,
+  inbound `output_config.effort`/`ccpp_reasoning_effort` + `thinking.type`,
+  emitted `tool_use` count) persists in `turn_telemetry` when chat turns are
+  captured. `GET /metrics` (admin-key gated, Prometheus text) serves bounded
+  in-memory counters from `src/logging/metrics.ts`:
+  `ccpp_requests_total{provider,model,status,key_label,tier}` and token
+  counters incl. `ccpp_tokens_thinking_total` (distinct (key_label, tier)
+  combinations capped at 100 per family, overflow `other`), global TTFB pair
+  `ccpp_ttfb_ms_sum`/`ccpp_ttfb_ms_count`, latency sum/count, failover
+  attempts, and a `ccpp_cooldown_keys` gauge — labels from observed traffic
+  only. `GET /api/logs/analytics?days=7` (1..90) aggregates day × tier ×
+  provider in SQL (virtual ids collapse to the tier name; bare legacy native
+  served ids report as `legacy:<id>`); the log viewer has an Analytics tab
+  consuming it. `GET /api/logs/metadata?days=7&key=&tier=&limit=&offset=`
+  (admin-key gated) returns `{days, limit, offset, rows, total, byKey}` from
+  `LogStore.listRequestMetadata`/`summarizeRequestMetadata`: `days` clamped
+  1..90 (default 7), `limit` 1..5000 (default 500), `offset` >= 0 (default 0),
+  `key`/`tier` exact string filters; rows include requested/effective effort
+  and `byKey` summarizes the full filtered window grouped by
+  (key_label, tier) with distinct observed efforts. **Log capture defaults
+  (R21):** `logging.enabled` is off by default and `logging.capture` is
+  `{systemPrompts:false, chatTurns:false, upstreamErrors:false}` — capture is
+  explicit opt-in. **Log storage permissions:** the logging root and
+  session/date subdirectories are created 0700, every file under
+  `logging.dir` (turn bodies, `index.db` + sidecars, spool, upstream errors,
+  `cooldown-state.json`) is created 0600, and writer startup + the retention
+  sweep best-effort chmod existing directories to 0700 and files to 0600
+  (skipping symlinks, warning once per failure class).
 
 ---
 

@@ -345,8 +345,10 @@ See [`config.example.jsonc`](config.example.jsonc). Key fields:
 - `virtualModels` / `experiments` / `stickySessions` — tier aliases, A/B arms
   (HMAC-keyed; set `CCPP_EXPERIMENT_ARM_SALT` for a shared multi-instance
   salt), and session affinity. See [`docs/VIRTUAL_MODELS.md`](docs/VIRTUAL_MODELS.md).
-- `logging` — off by default in the shipped example; enable to capture the
-  deduped prompt library and (optionally) per-turn bodies.
+- `logging` — off by default in the shipped example; when enabled, records the
+  always-on request-metadata row (`GET /api/logs/metadata`) while the capture
+  modules (`systemPrompts`, `chatTurns`, `upstreamErrors`) are explicit opt-ins,
+  all off by default. Log directories are created 0700 and files 0600.
 
 Secrets are interpolated via `${ENV_VAR}` at load time and restored to `${ENV}`
 form when saved via the Config UI — never committed as resolved values.

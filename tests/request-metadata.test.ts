@@ -1455,9 +1455,18 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(rows[0]?.status).toBe(413);
       expect(rows[0]?.errorClass).toBe("context_overflow");
       expect(rows[0]?.callerKeyLabel).toBe("limited");
+      // Carry-over fix (Task 5.5): the canonical requested model is recorded
+      // before key-limit enforcement, so the pre-routing failure row is
+      // attributed to the requested model rather than "unknown".
+      expect(rows[0]?.modelRequested).toBe(DEEPSEEK_MODEL);
       expect(rows[0]?.inputTokens).toBeNull();
-      expect(metricsRegistry.render()).toContain(
-        'ccpp_requests_total{provider="unknown",model="unknown",status="413",key_label="limited",tier="direct"} 1',
+      const rendered = metricsRegistry.render();
+      expect(rendered).toContain(
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="413",key_label="limited",tier="direct"} 1',
+      );
+      // Exactly one request observation for the failed dispatch.
+      expect(rendered.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"))).toHaveLength(
+        1,
       );
     } finally {
       mock.restore();

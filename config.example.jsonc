@@ -250,9 +250,10 @@
 
   // Optional request/response logging (disabled by default — the shipped
   // example keeps enabled:false to match the code default when this block is
-  // omitted). When enabled, captures deduped system prompts and per-turn
-  // session files (with token usage), viewable at /logs. The logs directory
-  // should be git-ignored.
+  // omitted). When enabled, the always-on request-metadata row (usage/TTFB/
+  // status per request, no prompt content) is recorded; the capture modules
+  // below are separate explicit opt-ins, ALL OFF by default (R21). The logs
+  // directory is created 0700 and files 0600; it should be git-ignored.
   "logging": {
     "enabled": false,
     "dir": "./logs",
@@ -264,20 +265,22 @@
     // bodies written under the other setting. `minAgeMinutes` is legacy and
     // ignored (there is no background sweep anymore).
     "compression": { "enabled": true, "minAgeMinutes": 10 },
-    // Capture modules, independently switchable (both require "enabled": true):
+    // Capture modules, independently switchable (all require "enabled": true
+    // and are ALL OFF by default — R21 opt-in):
     //  - systemPrompts: the DEDUPED instruction surface — system prompt, tool
     //    schemas and injected instruction envelopes — recorded in the prompt
     //    library. Content-addressed, so N turns under one surface cost one copy.
-    //  - chatTurns: per-turn records and body files. OFF by default: a turn body
-    //    carries the WHOLE conversation, so a session of N turns stores O(N^2)
-    //    bytes and a busy log tree grows fast.
+    //  - chatTurns: per-turn records and body files. A turn body carries the
+    //    WHOLE conversation, so a session of N turns stores O(N^2) bytes and a
+    //    busy log tree grows fast.
     //  - upstreamErrors: persist raw UPSTREAM error responses (status, body,
     //    route/model context — never request headers or credentials) under
     //    <dir>/upstream-errors/ so future fixture captures can record REAL
-    //    provider error bodies (z.ai 1310/1313/1210/1261, ...). OFF by default
-    //    so production disk behavior is unchanged until an operator opts in.
-    //    Bounded: 256 KiB/body, 500 files/day, 14-day retention.
-    "capture": { "systemPrompts": true, "chatTurns": false, "upstreamErrors": false },
+    //    provider error bodies (z.ai 1310/1313/1210/1261, ...). Bounded:
+    //    256 KiB/body, 500 files/day, 14-day retention.
+    // The always-on request-metadata row (GET /api/logs/metadata) is recorded
+    // whenever "enabled": true regardless of these switches.
+    "capture": { "systemPrompts": false, "chatTurns": false, "upstreamErrors": false },
     // Retention window for turn BODIES, in days (0 = keep forever). Pruned
     // bodies set body_state="pruned"; index rows are kept. This applies to
     // CHAT TURN BODIES ONLY — the prompt library (system prompts, tool schemas,

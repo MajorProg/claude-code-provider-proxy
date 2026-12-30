@@ -913,7 +913,8 @@ export interface LogCompressionConfig {
  *
  * - `systemPrompts` records the DEDUPED instruction surface (system prompt +
  *   tool schemas + injected instruction envelopes) into the prompt library. It
- *   is content-addressed, so N turns under one surface cost one copy.
+ *   is content-addressed, so N turns under one surface cost one copy. OFF by
+ *   default (R21): prompt/instruction content is an explicit opt-in.
  * - `chatTurns` records per-turn records and their body files. A turn body
  *   carries the WHOLE inbound conversation, so a session of N turns stores
  *   O(N^2) bytes — this is what makes a busy log tree grow fast, which is why
@@ -939,9 +940,13 @@ export const DEFAULT_LOG_COMPRESSION: LogCompressionConfig = {
   minAgeMinutes: 10,
 };
 
-/** Default capture policy: prompt library on, chat turns + error capture off. */
+/**
+ * Default capture policy (R21): every capture module OFF. Capture is an
+ * explicit opt-in; the always-on request-metadata row (spec §4.2) still lands
+ * whenever `logging.enabled` is true, independent of these switches.
+ */
 export const DEFAULT_LOG_CAPTURE: LogCaptureConfig = {
-  systemPrompts: true,
+  systemPrompts: false,
   chatTurns: false,
   upstreamErrors: false,
 };

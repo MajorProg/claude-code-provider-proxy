@@ -23,10 +23,11 @@
  * failure is logged — an error capture must never affect the response path.
  */
 import { randomUUID } from "node:crypto";
-import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { UpstreamError } from "../errors.ts";
 import { errorMessage, logger } from "./logger.ts";
+import { ensureLogDir, LOG_FILE_MODE } from "./permissions.ts";
 
 /** Per-body byte cap before the stored body is truncated (256 KiB). */
 export const MAX_BODY_BYTES = 256 * 1024;
@@ -218,12 +219,12 @@ export class UpstreamErrorCapture {
     };
 
     const dayDir = join(this.#dir, day);
-    await mkdir(dayDir, { recursive: true });
+    ensureLogDir(dayDir);
     const name = `${now.slice(11, 23).replace(/[^0-9]/g, "")}-${randomUUID().slice(0, 8)}-${err.status}.json`;
     const target = join(dayDir, name);
     const tmp = join(dayDir, `.${name}.tmp`);
     try {
-      await writeFile(tmp, JSON.stringify(record));
+      await writeFile(tmp, JSON.stringify(record), { mode: LOG_FILE_MODE });
       await rename(tmp, target);
       this.#count += 1;
     } catch (cause) {

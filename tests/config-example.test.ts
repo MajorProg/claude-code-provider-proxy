@@ -34,6 +34,18 @@ describe("config.example.jsonc (Task 1.4)", () => {
     expect(degraded.loadWarnings).toContain("admin_keys_unusable:ADMIN_KEY_FILE");
   });
 
+  test("shipped example keeps every logging capture module off (R21)", async () => {
+    const cfg = await loadConfig("config.example.jsonc", {});
+    expect(cfg.logging.capture).toEqual({
+      systemPrompts: false,
+      chatTurns: false,
+      upstreamErrors: false,
+    });
+    expect(exampleConfig).toContain(
+      '"capture": { "systemPrompts": false, "chatTurns": false, "upstreamErrors": false }',
+    );
+  });
+
   test("documents the shared /2 estimate and carries no stale / 4 estimate comment", () => {
     expect(exampleConfig).toContain("ceil(inbound JSON bytes / 2)");
     expect(exampleConfig).not.toContain("/ 4");

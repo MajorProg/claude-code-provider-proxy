@@ -75,7 +75,12 @@ import { preconnectOrigin, toTransportError, UpstreamRequestError } from "./http
 import { buildZip, ZipLimitError } from "./http/zip.ts";
 import { type CaptureContext, extractRequestTelemetry, summarizeTools } from "./logging/capture.ts";
 import { LogStore } from "./logging/log-store.ts";
-import type { ErrorClass, TurnOptimizerArm, TurnOptimizerStats } from "./logging/log-types.ts";
+import type {
+  ErrorClass,
+  RequestMetadataFilters,
+  TurnOptimizerArm,
+  TurnOptimizerStats,
+} from "./logging/log-types.ts";
 import { errorMessage, logger, newRequestId } from "./logging/logger.ts";
 import { metricsRegistry } from "./logging/metrics.ts";
 import { deferredPromptSurface } from "./logging/prompt-surface.ts";
@@ -1097,6 +1102,13 @@ async function dispatchMessages(
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
+  // Record the canonical requested model BEFORE key-limit enforcement (and the
+  // optimizer/routing inside runInference) so a pre-routing failure (e.g. the
+  // 413 key-limit rejection) still attributes its metadata row + metrics to the
+  // model the caller asked for instead of "unknown".
+  updateRequestContext({
+    requestedModel: formatCanonicalId(parseCanonicalId(modelFromBody(parsed))),
+  });
   assertKeyLimits(parsed, caller, inboundEstimate);
   // Session-sticky affinity + experiment arms key off the Claude Code session
   // header — only when present (absent/blank ⇒ configured order, as before).
@@ -1866,17 +1878,63 @@ async function handleLogsSessionsList({ logStore }: RouteContext): Promise<Respo
  * deployment. See IndexDb.optimizerAnalytics.
  */
 async function handleLogsAnalytics({ url, logStore }: RouteContext): Promise<Response> {
-  const raw = url.searchParams.get("days");
-  // An absent OR EMPTY `days` parameter is the default (7); only a present,
-  // non-empty value is parsed and clamped to 1..90. `Number("")` would be 0,
-  // which previously clamped to 1 instead of the documented default.
-  const parsedDays = raw === null || raw === "" ? Number.NaN : Number(raw);
-  const days = Number.isFinite(parsedDays) ? Math.min(90, Math.max(1, Math.floor(parsedDays))) : 7;
+  const days = parseClampedIntParam(url.searchParams.get("days"), 7, 1, 90);
   const [data, optimizer] = await Promise.all([
     logStore.analytics(days),
     logStore.optimizerAnalytics(days),
   ]);
   return Response.json({ days, data, optimizer });
+}
+
+/**
+ * Parse a bounded integer query parameter: absent OR EMPTY -> `fallback`,
+ * non-finite -> `fallback`, otherwise `floor` clamped to `[min, max]`.
+ * Shared by `/api/logs/analytics` (`days` 1..90 default 7) and
+ * `/api/logs/metadata` (`days` 1..90 default 7, `limit` 1..5000 default 500,
+ * `offset` >= 0 default 0). `Number("")` would be 0, which is why an empty
+ * value must mean the documented default rather than the lower bound.
+ */
+function parseClampedIntParam(
+  raw: string | null,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  if (raw === null || raw === "") return fallback;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(max, Math.max(min, Math.floor(parsed)));
+}
+
+/**
+ * GET /api/logs/metadata?days=7&key=&tier=&limit=500&offset=0 — always-on
+ * request-metadata rows (newest first) plus a `byKey` summary grouped by
+ * `(caller_key_label, tier)` over the full filtered window (spec §4.2).
+ * `days` clamps 1..90 (default 7), `limit` 1..5000 (default 500), `offset`
+ * >= 0 (default 0); `key` / `tier` are exact filters (empty = absent).
+ * Shape: `{ days, limit, offset, rows, total, byKey }`; an empty or disabled
+ * store answers with empty `rows`/`byKey` and `total: 0`.
+ */
+async function handleLogsMetadata({ url, logStore }: RouteContext): Promise<Response> {
+  const days = parseClampedIntParam(url.searchParams.get("days"), 7, 1, 90);
+  const limit = parseClampedIntParam(url.searchParams.get("limit"), 500, 1, 5000);
+  const offset = parseClampedIntParam(
+    url.searchParams.get("offset"),
+    0,
+    0,
+    Number.MAX_SAFE_INTEGER,
+  );
+  const rawKey = url.searchParams.get("key");
+  const rawTier = url.searchParams.get("tier");
+  const filters: RequestMetadataFilters = {
+    ...(rawKey !== null && rawKey !== "" ? { keyLabel: rawKey } : {}),
+    ...(rawTier !== null && rawTier !== "" ? { tier: rawTier } : {}),
+  };
+  const [list, byKey] = await Promise.all([
+    logStore.listRequestMetadata({ days, ...filters, limit, offset }),
+    logStore.summarizeRequestMetadata(days, filters),
+  ]);
+  return Response.json({ days, limit, offset, rows: list.rows, total: list.total, byKey });
 }
 
 /**
@@ -2489,6 +2547,13 @@ export const ADMIN_ROUTES: Route[] = [
     match: exact("/api/logs/analytics"),
     requiresAuth: true,
     handler: handleLogsAnalytics,
+  },
+  {
+    method: "GET",
+    name: "logs-metadata",
+    match: exact("/api/logs/metadata"),
+    requiresAuth: true,
+    handler: handleLogsMetadata,
   },
   {
     method: "GET",

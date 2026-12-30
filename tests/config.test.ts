@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   assertSafeExternalOrigin,
   awsRegionForPrefix,
+  DEFAULT_LOG_CAPTURE,
   DEFAULT_TOKEN_OPTIMIZATION,
   hostForRegion,
   loadConfig,
@@ -66,10 +67,15 @@ describe("logging captureTimeoutMs config (PC8)", () => {
 });
 
 describe("logging capture + compression config", () => {
-  test("defaults: prompt capture on, chat turns off, compression on", () => {
+  test("defaults: all capture modules off, compression on", () => {
+    expect(DEFAULT_LOG_CAPTURE).toEqual({
+      systemPrompts: false,
+      chatTurns: false,
+      upstreamErrors: false,
+    });
     const cfg = validateConfig(VALID_RAW);
     expect(cfg.logging.capture).toEqual({
-      systemPrompts: true,
+      systemPrompts: false,
       chatTurns: false,
       upstreamErrors: false,
     });
@@ -97,7 +103,7 @@ describe("logging capture + compression config", () => {
       logging: { enabled: false, capture: { systemPrompts: "no", chatTurns: "yes" } },
     });
     expect(cfg.logging.capture).toEqual({
-      systemPrompts: true,
+      systemPrompts: false,
       chatTurns: false,
       upstreamErrors: false,
     });

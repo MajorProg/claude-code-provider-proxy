@@ -413,9 +413,14 @@ gated by `logging.enabled` plus three independent switches in `logging.capture`:
 schemas + injected envelopes) in the prompt library, `chatTurns` records
 per-turn index rows and body files, and `upstreamErrors` (default OFF) persists
 raw upstream error bodies under `<logging.dir>/upstream-errors/` for fixture
-capture (see `logging/upstream-errors.ts`). Prompt capture is ON by default;
-chat-turn capture is OFF by default because a turn body carries the whole
-conversation, so a session of N turns stores O(N^2) bytes.
+capture (see `logging/upstream-errors.ts`). All three capture modules are OFF
+by default (R21 — explicit opt-in); the always-on `request_metadata` row is
+recorded whenever `logging.enabled` is true regardless of these switches. A
+turn body carries the whole conversation, so a session of N turns stores O(N^2)
+bytes. The logging root and its subdirectories are created 0700 and every file
+under the logging dir (turn bodies, `index.db` + sidecars, spool, upstream
+errors, cooldown state) is created 0600; writer startup and the retention sweep
+best-effort tighten existing entries (skipping symlinks).
 `recordTurn`/`recordPromptSurface` are enqueue-only: a writer (`WorkerWriter`
 on a worker thread, or `InlineWriter` fallback) owns every blocking step (JSON
 serialization + encoding of the record, body compression, atomic file write,

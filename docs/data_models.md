@@ -203,10 +203,12 @@ classDiagram
   selection); `stickySessions` (default true) pins a session to its last served
   candidate; `maxFailoverAttempts` (default 8, 1..16) caps attempt plans.
 - `logging` is off by default in code and in the shipped example; when enabled,
-  `logging.capture` independently gates `systemPrompts` (default on),
+  the always-on `request_metadata` row is recorded regardless of `capture`, and
+  `logging.capture` independently gates `systemPrompts` (default off),
   `chatTurns` (default off) and `upstreamErrors` (default off — persists raw
   upstream error bodies under `<logging.dir>/upstream-errors/` for fixture
-  capture), plus compression/retention/byte budgets/timeout.
+  capture), plus compression/retention/byte budgets/timeout. Log directories
+  are 0700 and files 0600.
 - `tokenOptimization` (optional, default off) controls threshold-triggered
   context pruning; `limits` caps inbound message/content/tool counts.
 - `externalProviderOrigin(p)` computes the effective origin from `hostTemplate`

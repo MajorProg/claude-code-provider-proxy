@@ -38,7 +38,7 @@
  * logging failure is swallowed (logged to console) so inference is never broken.
  * When disabled, every method is a no-op.
  */
-import { mkdir, readFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join, resolve, sep } from "node:path";
 import type { LoggingConfig } from "../config.ts";
 import type { UpstreamError } from "../errors.ts";
@@ -64,6 +64,7 @@ import type {
   WriterJob,
 } from "./log-types.ts";
 import { errorMessage, logger } from "./logger.ts";
+import { ensureLogDir } from "./permissions.ts";
 import { computePromptSurface } from "./prompt-surface.ts";
 import { UpstreamErrorCapture, type UpstreamErrorMeta } from "./upstream-errors.ts";
 import { createWriter, type TurnWriter, type WriterMode } from "./writer.ts";
@@ -356,8 +357,8 @@ export class LogStore {
   async verifyWritable(): Promise<void> {
     if (!this.isEnabled()) return;
     try {
-      await mkdir(this.writerConfig.dir, { recursive: true });
-      await mkdir(join(this.writerConfig.dir, this.writerConfig.sessionDir), { recursive: true });
+      ensureLogDir(this.writerConfig.dir);
+      ensureLogDir(join(this.writerConfig.dir, this.writerConfig.sessionDir));
     } catch (err) {
       this.stopRequested = true;
       logger.warn(
