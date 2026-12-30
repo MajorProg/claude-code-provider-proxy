@@ -16,12 +16,13 @@
  *     × HTTP status, plus the caller key LABEL and virtual tier name on the
  *     request/token families), sanitized + length-bounded, AND hard-capped:
  *     at most {@link MAX_MODEL_LABELS} distinct (provider, model) pairs
- *     (shared across request/token/failover families) and, per request/token
- *     family, at most {@link MAX_KEY_TIER_LABELS} distinct (key_label, tier)
- *     pairs are admitted. Each overflow collapses to `other`/`other` — both
- *     dimensions can collapse independently — so client-controlled labels
- *     cannot grow the series set without bound. No prompt content, key
- *     values, or session ids ever become labels.
+ *     (shared across request/token/failover families) and at most
+ *     {@link MAX_KEY_TIER_LABELS} distinct (key_label, tier) pairs (ONE
+ *     shared set across request/token families, so both families render the
+ *     same labels for the same request). Each overflow collapses to
+ *     `other`/`other` — both dimensions can collapse independently — so
+ *     client-controlled labels cannot grow the series set without bound. No
+ *     prompt content, key values, or session ids ever become labels.
  *   - Latency and TTFB are exported as global `_sum`/`_count` pairs (no
  *     labels) — per-label histograms would multiply series by every model.
  *     `_count` only counts observations that actually carried a finite,
@@ -44,10 +45,10 @@ const MAX_LABEL_LENGTH = 128;
 export const MAX_MODEL_LABELS = 200;
 
 /**
- * Hard ceiling on distinct (key_label, tier) pairs per request/token family.
- * One slot is reserved for the overflow bucket, so at most
- * `MAX_KEY_TIER_LABELS - 1` real pairs are admitted per family; any further
- * pair collapses to `{keyLabel: "other", tier: "other"}`.
+ * Hard ceiling on distinct (key_label, tier) pairs, shared across the
+ * request/token families. One slot is reserved for the overflow bucket, so at
+ * most `MAX_KEY_TIER_LABELS - 1` real pairs are admitted; any further pair
+ * collapses to `{keyLabel: "other", tier: "other"}` in every family.
  */
 export const MAX_KEY_TIER_LABELS = 100;
 
@@ -149,9 +150,8 @@ export class MetricsRegistry {
   readonly #failoverLabels = new Map<string, ModelKey>();
   /** Admitted sanitized provider\0model keys (bounds cardinality). */
   readonly #labelKeys = new Set<string>();
-  /** Admitted sanitized key_label\0tier keys per request/token family. */
-  readonly #requestKeyTierKeys = new Set<string>();
-  readonly #tokenKeyTierKeys = new Set<string>();
+  /** Admitted sanitized key_label\0tier keys (shared request/token). */
+  readonly #keyTierKeys = new Set<string>();
   #latencySum = 0;
   #latencyCount = 0;
   #ttfbSum = 0;
@@ -170,8 +170,7 @@ export class MetricsRegistry {
     this.#failovers.clear();
     this.#failoverLabels.clear();
     this.#labelKeys.clear();
-    this.#requestKeyTierKeys.clear();
-    this.#tokenKeyTierKeys.clear();
+    this.#keyTierKeys.clear();
     this.#latencySum = 0;
     this.#latencyCount = 0;
     this.#ttfbSum = 0;
@@ -195,14 +194,16 @@ export class MetricsRegistry {
   }
 
   /**
-   * Admit a sanitized (key_label, tier) pair into one family's bounded set, or
-   * collapse it to the shared overflow bucket once the cap is reached.
+   * Admit a sanitized (key_label, tier) pair into the shared bounded set, or
+   * collapse it to the shared overflow bucket once the cap is reached. One
+   * set serves both request and token families so the same pair resolves to
+   * the same labels everywhere.
    */
-  #admitKeyTier(keys: Set<string>, keyLabel: string, tier: string): KeyTier {
+  #admitKeyTier(keyLabel: string, tier: string): KeyTier {
     const key = `${keyLabel}\u0000${tier}`;
-    if (keys.has(key)) return { keyLabel, tier };
-    if (keys.size >= MAX_KEY_TIER_LABELS - 1) return OVERFLOW_KEY_TIER;
-    keys.add(key);
+    if (this.#keyTierKeys.has(key)) return { keyLabel, tier };
+    if (this.#keyTierKeys.size >= MAX_KEY_TIER_LABELS - 1) return OVERFLOW_KEY_TIER;
+    this.#keyTierKeys.add(key);
     return { keyLabel, tier };
   }
 
@@ -216,7 +217,6 @@ export class MetricsRegistry {
       sanitizeLabel(obs.model),
     );
     const { keyLabel, tier } = this.#admitKeyTier(
-      this.#requestKeyTierKeys,
       sanitizeLabel(obs.keyLabel),
       sanitizeLabel(obs.tier, "direct"),
     );
@@ -267,7 +267,6 @@ export class MetricsRegistry {
       sanitizeLabel(obs.model),
     );
     const { keyLabel, tier } = this.#admitKeyTier(
-      this.#tokenKeyTierKeys,
       sanitizeLabel(obs.keyLabel),
       sanitizeLabel(obs.tier, "direct"),
     );

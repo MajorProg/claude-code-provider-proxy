@@ -966,7 +966,7 @@ describe("MetricsRegistry", () => {
     expect(registry.render()).not.toContain('model="other"');
   });
 
-  test("caps distinct (key_label, tier) pairs per family at 100; overflow is other/other", () => {
+  test("caps distinct (key_label, tier) pairs at 100 shared across families; overflow is other/other", () => {
     expect(MAX_KEY_TIER_LABELS).toBe(100);
     const registry = new MetricsRegistry();
     const total = MAX_KEY_TIER_LABELS + 30;
@@ -1008,7 +1008,7 @@ describe("MetricsRegistry", () => {
     );
   });
 
-  test("(key_label, tier) cap is enforced per family (token-only traffic bounded too)", () => {
+  test("token-only traffic shares the 100-pair (key_label, tier) admission cap", () => {
     const registry = new MetricsRegistry();
     const total = MAX_KEY_TIER_LABELS + 5;
     for (let i = 0; i < total; i++) {
@@ -1027,16 +1027,68 @@ describe("MetricsRegistry", () => {
     expect(tokenLines.find((l) => l.includes('key_label="other"'))).toBe(
       `ccpp_tokens_input_total{provider="p",model="m",key_label="other",tier="other"} ${(total - (MAX_KEY_TIER_LABELS - 1)) * 2}`,
     );
-    // reset clears the key/tier admission sets too.
-    registry.reset();
+  });
+
+  test("(key_label, tier) admission is shared: request-only pairs are reused by tokens", () => {
+    const registry = new MetricsRegistry();
+    // 99 failure-path (request-only) pairs fill the shared real-pair budget.
+    for (let i = 0; i < MAX_KEY_TIER_LABELS - 1; i++) {
+      registry.observeRequest({
+        provider: "p",
+        model: "m",
+        status: 503,
+        keyLabel: `key-${i}`,
+        tier: "direct",
+      });
+    }
+    // A pair admitted via the request family is reused (real labels) by tokens.
     registry.observeTokens({
       provider: "p",
       model: "m",
+      keyLabel: "key-0",
+      tier: "direct",
+      inputTokens: 2,
+    });
+    // A new pair past the cap collapses consistently in BOTH families.
+    registry.observeTurn({
+      provider: "p",
+      model: "m",
+      status: 200,
+      keyLabel: "key-new",
+      tier: "direct",
+      inputTokens: 3,
+    });
+    const text = registry.render();
+    const requestLines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
+    // 99 failure pairs + 1 overflow series (not 100 + another family's 100).
+    expect(requestLines).toHaveLength(MAX_KEY_TIER_LABELS);
+    expect(requestLines.filter((l) => l.includes('key_label="other"'))).toHaveLength(1);
+    expect(text).toContain(
+      'ccpp_requests_total{provider="p",model="m",status="200",key_label="other",tier="other"} 1',
+    );
+    const tokenLines = text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"));
+    expect(tokenLines).toHaveLength(2);
+    expect(tokenLines).toContain(
+      'ccpp_tokens_input_total{provider="p",model="m",key_label="key-0",tier="direct"} 2',
+    );
+    expect(tokenLines).toContain(
+      'ccpp_tokens_input_total{provider="p",model="m",key_label="other",tier="other"} 3',
+    );
+    expect(tokenLines.some((l) => l.includes('key_label="key-new"'))).toBe(false);
+    // reset clears the shared key/tier admission set too.
+    registry.reset();
+    registry.observeTurn({
+      provider: "p",
+      model: "m",
+      status: 200,
       keyLabel: "fresh",
       tier: "direct",
       inputTokens: 1,
     });
     const after = registry.render();
+    expect(after).toContain(
+      'ccpp_requests_total{provider="p",model="m",status="200",key_label="fresh",tier="direct"} 1',
+    );
     expect(after).toContain(
       'ccpp_tokens_input_total{provider="p",model="m",key_label="fresh",tier="direct"} 1',
     );
