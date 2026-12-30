@@ -91,7 +91,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/index.ts",
-    lines: "1412",
+    lines: "2024",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +

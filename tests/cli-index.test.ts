@@ -43,6 +43,7 @@ describe("parseArgs", () => {
       rotate: false,
       arg: undefined,
       baseUrl: undefined,
+      configPath: undefined,
     });
   });
 
@@ -53,6 +54,7 @@ describe("parseArgs", () => {
       rotate: false,
       arg: undefined,
       baseUrl: undefined,
+      configPath: undefined,
     });
     expect(parseArgs(["setup", "--docker", "--rotate"])).toEqual({
       command: "setup",
@@ -60,6 +62,7 @@ describe("parseArgs", () => {
       rotate: true,
       arg: undefined,
       baseUrl: undefined,
+      configPath: undefined,
     });
   });
 
@@ -70,6 +73,7 @@ describe("parseArgs", () => {
       rotate: false,
       arg: "extra",
       baseUrl: undefined,
+      configPath: undefined,
     });
   });
 
@@ -80,6 +84,7 @@ describe("parseArgs", () => {
       rotate: true,
       arg: undefined,
       baseUrl: undefined,
+      configPath: undefined,
     });
   });
 
@@ -90,6 +95,7 @@ describe("parseArgs", () => {
       rotate: false,
       arg: undefined,
       baseUrl: "http://192.168.1.90:8787",
+      configPath: undefined,
     });
     expect(parseArgs(["config-claude", "--base-url=http://192.168.1.90:8787"])).toEqual({
       command: "config-claude",
@@ -97,6 +103,7 @@ describe("parseArgs", () => {
       rotate: false,
       arg: undefined,
       baseUrl: "http://192.168.1.90:8787",
+      configPath: undefined,
     });
     // The value is consumed, not mistaken for a positional.
     expect(

@@ -29,17 +29,28 @@
 import {
   closeSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
 import { networkInterfaces as osNetworkInterfaces } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { credentialState, resolveBedrockMode } from "../auth/bedrock-mode.ts";
-import { loadConfig, type ProxyConfig } from "../config.ts";
+import { type CredentialPoolEntry, loadConfig, type ProxyConfig } from "../config.ts";
+import { isBlockedCanonicalId } from "../model/blocklist.ts";
+import {
+  parseSecretInput,
+  readSecret,
+  type SecretInput,
+  type SecretReadError,
+  type SecretRef,
+} from "../secrets.ts";
+import { loadTlsMaterial, type TlsConfig } from "../tls.ts";
 import { commitSha, VERSION } from "../version.ts";
 import { deriveBindIp, type NetworkInterfaceMap, verifyBindIp } from "./bind-ip.ts";
 import { bootstrapPaths, ensureAdminKey, ensureAuthToken, ensureConfigFiles } from "./bootstrap.ts";
@@ -68,6 +79,7 @@ import {
   commandExists,
   currentPlatform,
   die,
+  err,
   info,
   ok,
   runCapture,
@@ -98,6 +110,12 @@ interface Args {
    * not given; `""` when given without a value (so resolution dies clearly).
    */
   baseUrl: string | undefined;
+  /**
+   * Raw `--config <path>` value for `doctor`. `undefined` when the flag was
+   * not given (uses the project's config.local.jsonc); `""` when given
+   * without a value (doctor reports the missing value and exits non-zero).
+   */
+  configPath: string | undefined;
 }
 
 /**
@@ -231,6 +249,7 @@ export function parseArgs(argv: string[]): Args {
   let rotate = false;
   let showVersion = false;
   let baseUrl: string | undefined;
+  let configPath: string | undefined;
   const positionals: string[] = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i] as string;
@@ -247,11 +266,20 @@ export function parseArgs(argv: string[]): Args {
         baseUrl = "";
       }
     } else if (a.startsWith("--base-url=")) baseUrl = a.slice("--base-url=".length);
+    else if (a === "--config") {
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        configPath = next;
+        i++;
+      } else {
+        configPath = "";
+      }
+    } else if (a.startsWith("--config=")) configPath = a.slice("--config=".length);
     else if (!a.startsWith("-")) positionals.push(a);
   }
   if (showVersion) command = "version";
   else if (positionals[0]) command = positionals[0];
-  return { command, mode, rotate, arg: positionals[1], baseUrl };
+  return { command, mode, rotate, arg: positionals[1], baseUrl, configPath };
 }
 
 /** Resolve the run mode: explicit flag wins, else Docker if available. */
@@ -1223,17 +1251,565 @@ export function configDiagnostics(
   return out;
 }
 
-export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEnv): Promise<void> {
+// --- Doctor config diagnostics (Task 6.2) ----------------------------------
+
+/** One line of {@link doctorConfigDiagnostics}, with its print severity. */
+export interface DoctorDiagnostic {
+  readonly level: "ok" | "info" | "warn" | "error";
+  readonly line: string;
+}
+
+/** Minimal stat surface for the logging-mode walk (satisfied by fs.Stats). */
+export interface DoctorLogFsStat {
+  isSymbolicLink(): boolean;
+  isDirectory(): boolean;
+  isFile(): boolean;
+  readonly mode: number;
+}
+
+/** Injectable filesystem surface for the logging-mode walk. */
+export interface DoctorLogFs {
+  readonly lstatSync: (path: string) => DoctorLogFsStat;
+  readonly readdirSync: (path: string) => readonly string[];
+}
+
+const REAL_DOCTOR_LOG_FS: DoctorLogFs = {
+  lstatSync: (path) => lstatSync(path),
+  readdirSync: (path) => readdirSync(path),
+};
+
+/** Options for {@link doctorConfigDiagnostics}. */
+export interface DoctorConfigDiagnosticsOptions {
+  /**
+   * Config file path: relative `logging.dir` values resolve against its
+   * directory (defaults to the process cwd when absent).
+   */
+  readonly configPath?: string;
+  /** Filesystem seam for the logging-mode walk (defaults to the real fs). */
+  readonly fs?: DoctorLogFs;
+}
+
+interface SecretTarget {
+  readonly label: string;
+  readonly ref: SecretInput;
+}
+
+function collectSecretTargets(config: ProxyConfig): SecretTarget[] {
+  const targets: SecretTarget[] = [];
+  const addPool = (label: string, pool: readonly CredentialPoolEntry[] | undefined): void => {
+    if (pool === undefined) return;
+    for (const entry of pool) {
+      const suffix = entry.label !== undefined ? `[${entry.label}]` : "";
+      targets.push({ label: `${label}${suffix}`, ref: entry.credential });
+    }
+  };
+  const bedrock = config.providers.bedrock;
+  if (bedrock !== undefined && bedrock.credential !== "") {
+    targets.push({ label: "providers.bedrock", ref: bedrock.credential });
+  }
+  for (const [key, provider] of Object.entries(config.providers.external)) {
+    addPool(`providers.${key}`, provider.credentials);
+    if (provider.regions !== undefined) {
+      for (const [regionKey, region] of Object.entries(provider.regions)) {
+        addPool(`providers.${key}:${regionKey}`, region.credentials);
+      }
+    }
+  }
+  for (const entry of config.inboundAuth.keys) {
+    if (config.inboundAuth.ephemeralKey === true && entry.label === "ephemeral") continue;
+    targets.push({ label: `inboundAuth[${entry.label}]`, ref: entry.secret });
+  }
+  if (config.admin !== undefined) {
+    for (const entry of config.admin.keys) {
+      targets.push({ label: `admin[${entry.label}]`, ref: entry.secret });
+    }
+  }
+  return targets;
+}
+
+type ResolvedSecretRef = Exclude<SecretRef, { readonly kind: "literal" }>;
+
+function describeSecretRef(
+  ref: ResolvedSecretRef,
+  env: Record<string, string | undefined>,
+): string {
+  if (ref.kind === "env") return `env var ${ref.envVar} is unset`;
+  if ("path" in ref) {
+    return ref.path === "" ? "file path is empty (env var unset?)" : `file ${ref.path}`;
+  }
+  const filePath = env[ref.envVar];
+  return filePath === undefined || filePath === ""
+    ? `env var ${ref.envVar} is unset`
+    : `file ${filePath} (from ${ref.envVar})`;
+}
+
+function secretFailureLine(
+  label: string,
+  ref: ResolvedSecretRef,
+  error: SecretReadError,
+  env: Record<string, string | undefined>,
+): string {
+  const detail = describeSecretRef(ref, env);
+  if (error === "missing-env" || error === "missing-file") {
+    return `  Secret: ${label} is missing — ${detail}.`;
+  }
+  if (error === "bad-mode") {
+    return `  Secret: ${label} permissions are too open (expected owner-only 0400/0600): ${detail}.`;
+  }
+  return `  Secret: ${label} is not readable: ${detail}.`;
+}
+
+function diagnoseSecrets(
+  config: ProxyConfig,
+  env: Record<string, string | undefined>,
+  out: DoctorDiagnostic[],
+): void {
+  let fileRefs = 0;
+  let fileRefsOk = 0;
+  for (const target of collectSecretTargets(config)) {
+    const ref = typeof target.ref === "string" ? parseSecretInput(target.ref) : target.ref;
+    if (ref.kind === "literal") {
+      if (ref.value === "") continue;
+      out.push({
+        level: "warn",
+        line: `  Secret: ${target.label} is a literal value — move it to an owner-only file and reference \${<NAME>_FILE} or keyFile.`,
+      });
+      continue;
+    }
+    if (ref.kind === "env") {
+      out.push({
+        level: "warn",
+        line: `  Secret: ${target.label} uses the legacy \${${ref.envVar}} env reference — migrate to \${${ref.envVar}_FILE} or keyFile.`,
+      });
+    } else {
+      fileRefs++;
+    }
+    const result = readSecret(ref, env);
+    if (result.value === null) {
+      out.push({
+        level: "error",
+        line: secretFailureLine(target.label, ref, result.error ?? "read-error", env),
+      });
+    } else if (result.value === "") {
+      out.push({
+        level: "error",
+        line: `  Secret: ${target.label} secret file is empty: ${describeSecretRef(ref, env)}.`,
+      });
+    } else if (ref.kind === "file") {
+      fileRefsOk++;
+    }
+  }
+  if (fileRefs > 0 && fileRefsOk === fileRefs) {
+    const noun = fileRefs === 1 ? "reference" : "references";
+    out.push({ level: "ok", line: `  Secrets: all ${fileRefs} file ${noun} readable.` });
+  }
+}
+
+function checkTlsBlock(label: string, cfg: TlsConfig, out: DoctorDiagnostic[]): void {
+  try {
+    loadTlsMaterial(cfg);
+    out.push({
+      level: "ok",
+      line: `  TLS: ${label} certificate and key readable (key owner-only).`,
+    });
+  } catch (err) {
+    out.push({
+      level: "error",
+      line: `  TLS: ${label}: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+}
+
+function effectiveAdminHost(
+  configHost: string | undefined,
+  serverHost: string,
+  env: Record<string, string | undefined>,
+): string {
+  const envHost = env.ADMIN_HOST;
+  if (envHost !== undefined && envHost !== "") return envHost;
+  const configured = configHost ?? serverHost;
+  return configured !== "" && configured !== "0.0.0.0" ? configured : "127.0.0.1";
+}
+
+function diagnoseTlsAndAdmin(
+  config: ProxyConfig,
+  env: Record<string, string | undefined>,
+  out: DoctorDiagnostic[],
+): void {
+  const serverTls = config.server.tls;
+  if (serverTls !== undefined) {
+    checkTlsBlock("server.tls", serverTls, out);
+  } else {
+    out.push({
+      level: "warn",
+      line: "  TLS: server.tls not configured — inference listener serves plain HTTP (local development only).",
+    });
+  }
+  const admin = config.admin;
+  if (admin === undefined) {
+    out.push({ level: "warn", line: "  Admin: not configured — management UI/API disabled." });
+    return;
+  }
+  if (admin.tls !== undefined) checkTlsBlock("admin.tls", admin.tls, out);
+  if (admin.keys.length === 0) {
+    out.push({ level: "error", line: "  Admin: no usable keys configured." });
+  } else {
+    const noun = admin.keys.length === 1 ? "key" : "keys";
+    out.push({
+      level: "ok",
+      line: `  Admin: listener configured (port ${admin.port}, ${admin.keys.length} ${noun}).`,
+    });
+  }
+  const effectiveTls = admin.tls ?? serverTls;
+  if (effectiveTls !== undefined) {
+    const source = admin.tls !== undefined ? "admin.tls" : "server.tls";
+    out.push({ level: "ok", line: `  Admin TLS: using ${source}.` });
+  } else {
+    const adminHost = effectiveAdminHost(admin.host, config.server.host, env);
+    if (isLoopbackBind(adminHost)) {
+      out.push({
+        level: "warn",
+        line: `  Admin TLS: not configured — admin listener on loopback ${adminHost} serves plain HTTP (local development only).`,
+      });
+    } else {
+      out.push({
+        level: "warn",
+        line: `  Admin TLS: not configured — non-loopback admin host ${adminHost} is downgraded to loopback 127.0.0.1; configure admin.tls or server.tls to expose it.`,
+      });
+    }
+  }
+}
+
+function diagnoseContextWindows(config: ProxyConfig, out: DoctorDiagnostic[]): void {
+  for (const [key, provider] of Object.entries(config.providers.external)) {
+    if ((provider.contextWindows?.length ?? 0) === 0) {
+      out.push({
+        level: "warn",
+        line: `  ${key}: no contextWindows rules configured — context-window guard is inactive.`,
+      });
+    }
+  }
+}
+
+function diagnoseBlockedModels(config: ProxyConfig, out: DoctorDiagnostic[]): void {
+  const globs = config.blockedModels;
+  if (globs === undefined || globs.length === 0) return;
+  for (const [tier, entries] of Object.entries(config.virtualModels ?? {})) {
+    for (const entry of entries) {
+      if (isBlockedCanonicalId(entry, globs)) {
+        out.push({
+          level: "error",
+          line: `  Blocked model: virtualModels["${tier}"] references blocked "${entry}".`,
+        });
+      }
+    }
+  }
+  for (const [key, provider] of Object.entries(config.providers.external)) {
+    const backend = provider.type === "anthropic" ? "anthropic" : "openai";
+    const prefixes = provider.regions ? Object.keys(provider.regions) : ["global"];
+    if (prefixes.some((prefix) => isBlockedCanonicalId(`${key}.${backend}.${prefix}.`, globs))) {
+      out.push({
+        level: "error",
+        line: `  Blocked model: provider "${key}" matches blockedModels.`,
+      });
+    }
+  }
+  if (config.providers.bedrock !== undefined) {
+    const prefixes = config.regions.flatMap((region) => [
+      `bedrock.converse.${region.key}.`,
+      `bedrock.mantle.${region.key}.`,
+    ]);
+    if (prefixes.some((prefix) => isBlockedCanonicalId(prefix, globs))) {
+      out.push({
+        level: "error",
+        line: '  Blocked model: provider "bedrock" matches blockedModels.',
+      });
+    }
+  }
+}
+
+function describeError(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function doctorErrnoCode(err: unknown): string {
+  const code = (err as { readonly code?: unknown } | null | undefined)?.code;
+  return typeof code === "string" ? code : "unknown";
+}
+
+function formatOctalMode(mode: number): string {
+  return (mode & 0o777).toString(8).padStart(4, "0");
+}
+
+function isLooseMode(mode: number): boolean {
+  return (mode & 0o077) !== 0;
+}
+
+/** Files must be 0600/0400 owner-only (no group/other or owner-exec bits). */
+function isLooseFileMode(mode: number): boolean {
+  return (mode & 0o177) !== 0;
+}
+
+function diagnoseLogModes(
+  config: ProxyConfig,
+  opts: DoctorConfigDiagnosticsOptions,
+  out: DoctorDiagnostic[],
+): void {
+  const baseDir = opts.configPath !== undefined ? dirname(opts.configPath) : process.cwd();
+  const root = isAbsolute(config.logging.dir)
+    ? config.logging.dir
+    : join(baseDir, config.logging.dir);
+  const fsOps = opts.fs ?? REAL_DOCTOR_LOG_FS;
+  let rootStat: DoctorLogFsStat;
+  try {
+    rootStat = fsOps.lstatSync(root);
+  } catch (err) {
+    if (doctorErrnoCode(err) === "ENOENT") {
+      out.push({
+        level: "info",
+        line: `  Logging: ${root} does not exist yet (created on start).`,
+      });
+    } else {
+      out.push({
+        level: "error",
+        line: `  Logging: cannot inspect ${root}: ${describeError(err)}.`,
+      });
+    }
+    return;
+  }
+  if (rootStat.isSymbolicLink()) {
+    out.push({ level: "info", line: `  Logging: ${root} is a symlink (skipped).` });
+    return;
+  }
+  if (!rootStat.isDirectory()) {
+    out.push({ level: "error", line: `  Logging: ${root} is not a directory.` });
+    return;
+  }
+  let bad = 0;
+  let failed = 0;
+  const walk = (current: string): void => {
+    let stat: DoctorLogFsStat;
+    try {
+      stat = fsOps.lstatSync(current);
+    } catch (err) {
+      failed++;
+      out.push({
+        level: "error",
+        line: `  Logging: cannot inspect ${current}: ${describeError(err)}.`,
+      });
+      return;
+    }
+    if (isLooseMode(stat.mode)) {
+      bad++;
+      out.push({
+        level: "error",
+        line: `  Logging: directory ${current} has mode ${formatOctalMode(stat.mode)}; expected 0700 (owner-only).`,
+      });
+    }
+    let names: readonly string[];
+    try {
+      names = fsOps.readdirSync(current);
+    } catch (err) {
+      failed++;
+      out.push({
+        level: "error",
+        line: `  Logging: cannot read directory ${current}: ${describeError(err)}.`,
+      });
+      return;
+    }
+    for (const name of names) {
+      const full = join(current, name);
+      let child: DoctorLogFsStat;
+      try {
+        child = fsOps.lstatSync(full);
+      } catch (err) {
+        failed++;
+        out.push({
+          level: "error",
+          line: `  Logging: cannot inspect ${full}: ${describeError(err)}.`,
+        });
+        continue;
+      }
+      if (child.isSymbolicLink()) continue;
+      if (child.isDirectory()) {
+        walk(full);
+      } else if (child.isFile() && isLooseFileMode(child.mode)) {
+        bad++;
+        out.push({
+          level: "error",
+          line: `  Logging: file ${full} has mode ${formatOctalMode(child.mode)}; expected 0600 (owner-only).`,
+        });
+      }
+    }
+  };
+  walk(root);
+  if (bad === 0 && failed === 0) {
+    out.push({
+      level: "ok",
+      line: `  Logging: ${root} has owner-only modes (dirs 0700, files 0600).`,
+    });
+  }
+}
+
+function isValidPortNumber(port: number): boolean {
+  return Number.isInteger(port) && port > 0 && port < 65536;
+}
+
+function hostProblem(host: string): string | undefined {
+  if (host.trim() === "") return "empty";
+  if (/\s/.test(host)) return "contains whitespace";
+  return undefined;
+}
+
+function readEnvPort(
+  raw: string | undefined,
+  name: string,
+  fail: (line: string) => void,
+): number | undefined {
+  if (raw === undefined || raw === "") return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0 || n >= 65536) {
+    fail(`  Listeners: invalid ${name} env value ${JSON.stringify(raw)} (expected 1..65535).`);
+    return undefined;
+  }
+  return n;
+}
+
+function diagnoseListeners(
+  config: ProxyConfig,
+  env: Record<string, string | undefined>,
+  out: DoctorDiagnostic[],
+): void {
+  let failed = false;
+  const fail = (line: string): void => {
+    failed = true;
+    out.push({ level: "error", line });
+  };
+  if (!isValidPortNumber(config.server.port)) {
+    fail(
+      `  Listeners: config.server.port ${String(config.server.port)} is invalid (expected 1..65535).`,
+    );
+  }
+  const serverHostProblem = hostProblem(config.server.host);
+  if (serverHostProblem !== undefined) {
+    fail(
+      `  Listeners: config.server.host "${config.server.host}" is invalid (${serverHostProblem}).`,
+    );
+  }
+  const envPort = readEnvPort(env.PORT, "PORT", fail);
+  const inferencePort =
+    envPort ?? (isValidPortNumber(config.server.port) ? config.server.port : undefined);
+  const admin = config.admin;
+  if (admin === undefined) {
+    if (!failed) {
+      out.push({
+        level: "ok",
+        line: `  Listeners: inference port ${inferencePort ?? config.server.port}; admin listener not configured.`,
+      });
+    }
+    return;
+  }
+  if (!isValidPortNumber(admin.port)) {
+    fail(`  Listeners: config.admin.port ${String(admin.port)} is invalid (expected 1..65535).`);
+  }
+  if (admin.host !== undefined) {
+    const adminHostProblem = hostProblem(admin.host);
+    if (adminHostProblem !== undefined) {
+      fail(`  Listeners: config.admin.host "${admin.host}" is invalid (${adminHostProblem}).`);
+    }
+  }
+  const envAdminPort = readEnvPort(env.ADMIN_PORT, "ADMIN_PORT", fail);
+  const adminPort = envAdminPort ?? (isValidPortNumber(admin.port) ? admin.port : undefined);
+  if (inferencePort !== undefined && adminPort !== undefined && inferencePort === adminPort) {
+    fail(`  Listeners: inference port ${inferencePort} conflicts with admin port ${adminPort}.`);
+  }
+  if (!failed) {
+    out.push({
+      level: "ok",
+      line: `  Listeners: inference port ${inferencePort}, admin port ${adminPort}.`,
+    });
+  }
+}
+
+/**
+ * Pure config diagnostics for `doctor` (exported for tests): the existing
+ * provider/load-warning lines plus every Task 6.2 config check — secret refs
+ * (file readable + owner-only, literal/legacy warnings; never prints secret
+ * values), TLS material + admin listener rules, contextWindows coverage,
+ * blockedModels references (error), logging dir/file modes, and listener
+ * conflicts. Never touches the network.
+ */
+export function doctorConfigDiagnostics(
+  config: ProxyConfig,
+  env?: Record<string, string | undefined>,
+  opts: DoctorConfigDiagnosticsOptions = {},
+): DoctorDiagnostic[] {
+  const source = env ?? process.env;
+  const out: DoctorDiagnostic[] = [];
+  for (const d of configDiagnostics(config, env)) out.push(d);
+  const bedrockCredential = config.providers.bedrock?.credential;
+  if (bedrockCredential !== undefined && credentialState(bedrockCredential, env) === "dev") {
+    out.push({
+      level: "warn",
+      line: "  Bedrock: dev-mode AWS env credentials in use — production should use an owner-only ${BEDROCK_API_KEY_FILE} reference.",
+    });
+  }
+  diagnoseSecrets(config, source, out);
+  diagnoseTlsAndAdmin(config, source, out);
+  diagnoseContextWindows(config, out);
+  diagnoseBlockedModels(config, out);
+  diagnoseLogModes(config, opts, out);
+  diagnoseListeners(config, source, out);
+  return out;
+}
+
+function resolveDoctorConfigPath(root: string, configPath: string | undefined): string {
+  if (configPath === undefined) return bootstrapPaths(root).config;
+  return isAbsolute(configPath) ? configPath : resolve(configPath);
+}
+
+/**
+ * Validate the environment + effective config. Returns the process exit code:
+ * 0 when no error-level diagnostic was found (the admin reachability probe is
+ * a soft warning only), 1 for invalid/missing config or any error diagnostic.
+ * `configPath` is the raw `--config <path>` value: when given it selects that
+ * config file (env = process env overlaid with the project-root `.env`) and
+ * skips the admin reachability probe (offline pre-deploy check).
+ */
+export async function cmdDoctor(
+  root: string,
+  mode: Mode,
+  io: CliEnv = realCliEnv,
+  configPath?: string,
+): Promise<number> {
+  const paths = bootstrapPaths(root);
+  const env = { ...process.env, ...readEnvFile(paths.env) };
+  info(`ccpp ${VERSION} (${commitSha(env)})`);
   info(bold("Environment check:"));
   checkBun(io);
   checkDocker(false, io);
-  const paths = bootstrapPaths(root);
+  const explicitConfig = configPath !== undefined;
+  if (explicitConfig && configPath === "") {
+    warn("  --config requires a file path.");
+    return 1;
+  }
   info(existsSync(paths.env) ? "  .env present." : "  .env missing (run setup).");
-  info(
-    existsSync(paths.config)
-      ? "  config.local.jsonc present."
-      : "  config.local.jsonc missing (run setup).",
-  );
+  info(`  Env file: ${paths.env}`);
+  const resolvedConfigPath = resolveDoctorConfigPath(root, configPath);
+  const configExists = existsSync(resolvedConfigPath);
+  const configLabel = explicitConfig ? resolvedConfigPath : "config.local.jsonc";
+  if (explicitConfig) {
+    info(
+      configExists
+        ? `  config present: ${resolvedConfigPath}.`
+        : `  config missing: ${resolvedConfigPath}.`,
+    );
+  } else {
+    info(
+      configExists ? "  config.local.jsonc present." : "  config.local.jsonc missing (run setup).",
+    );
+  }
+  info(`  Config file: ${resolvedConfigPath}`);
   const bind = getEnvValue(paths.env, "BIND_IP");
   if (bind && bind.trim() !== "") {
     const v = verifyBindIp(bind.trim());
@@ -1267,16 +1843,22 @@ export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEn
   if (endpoint.ok) info(`  Admin endpoint: ${endpoint.baseUrl}/`);
   else warn(`  Admin endpoint: ${endpoint.reason}`);
 
+  if (!configExists) {
+    if (explicitConfig) {
+      warn(`  Config file not found: ${resolvedConfigPath}`);
+      return 1;
+    }
+    return 0;
+  }
+
   // Config + provider-state check: parse the config exactly like the server
   // would (process env overlaid with .env) and classify every credential, so
   // "why is provider X missing" is answerable without opening the logs.
-  if (!existsSync(paths.config)) return;
   info(bold("Config check:"));
   let config: ProxyConfig;
-  const env = { ...process.env, ...readEnvFile(paths.env) };
   try {
-    config = await loadConfig(paths.config, env);
-    ok("  config.local.jsonc parses and validates.");
+    config = await loadConfig(resolvedConfigPath, env);
+    ok(`  ${configLabel} parses and validates.`);
     const bedrockMode = resolveBedrockMode(config.providers.bedrock?.credential, env);
     if (bedrockMode.enabled) {
       ok("  Bedrock: enabled.");
@@ -1284,16 +1866,45 @@ export async function cmdDoctor(root: string, mode: Mode, io: CliEnv = realCliEn
       warn(`  Bedrock: disabled — ${bedrockMode.reason}`);
     }
   } catch (err) {
-    warn(`  config.local.jsonc INVALID: ${err instanceof Error ? err.message : String(err)}`);
-    return;
+    warn(`  ${configLabel} INVALID: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
   }
   if (Object.keys(config.providers.external).length === 0) {
     warn("  No external providers configured (see config.example.jsonc).");
   }
-  for (const d of configDiagnostics(config, env)) {
+
+  let errorCount = 0;
+  for (const d of doctorConfigDiagnostics(config, env, { configPath: resolvedConfigPath })) {
     if (d.level === "ok") ok(d.line);
-    else warn(d.line);
+    else if (d.level === "info") info(d.line);
+    else if (d.level === "warn") warn(d.line);
+    else {
+      err(d.line);
+      errorCount++;
+    }
   }
+
+  if (explicitConfig) {
+    info("  Admin reachability: skipped in --config offline mode.");
+  } else if (endpoint.ok && adminKey.ok) {
+    const init: PollInit = {
+      headers: { authorization: `Bearer ${adminKey.value}` },
+      ...(endpoint.ca !== undefined ? { tls: { ca: endpoint.ca } } : {}),
+    };
+    let reachable = false;
+    try {
+      reachable =
+        (await io.pollStatus(`${endpoint.baseUrl}/status.json`, undefined, init)) !== undefined;
+    } catch {
+      reachable = false;
+    }
+    if (reachable) ok(`  Admin reachable at ${endpoint.baseUrl}/.`);
+    else warn(`  Admin not reachable at ${endpoint.baseUrl}/ (is the proxy running?).`);
+  } else {
+    info("  Admin reachability: skipped (admin endpoint/key unavailable).");
+  }
+
+  return errorCount > 0 ? 1 : 0;
 }
 
 export function usage(): void {
@@ -1313,7 +1924,7 @@ export function usage(): void {
       "  config-claude    (re)write Claude Code settings",
       "  ping [sound]     watch the proxy; play a sound when the serving",
       "                   account changes (default: macOS Glass.aiff)",
-      "  doctor           diagnose environment",
+      "  doctor           diagnose environment + config (offline validation)",
       "  version          print version (also --version)",
       "  help             this message",
       "",
@@ -1323,6 +1934,8 @@ export function usage(): void {
       "                   (e.g. http://192.168.1.90:8787 for a remote proxy;",
       "                   overrides CLAUDE_BASE_URL in .env; default",
       "                   http://127.0.0.1:<PORT>)",
+      "       --config <path>   config file for doctor (offline; default",
+      "                   config.local.jsonc; process env + root .env)",
     ].join("\n"),
   );
 }
@@ -1376,8 +1989,7 @@ export async function main(
       cmdConfigClaude(root, io, args.baseUrl);
       break;
     case "doctor":
-      await cmdDoctor(root, mode, io);
-      break;
+      return await cmdDoctor(root, mode, io, args.configPath);
     case "ping":
       return runPingWatcher(args.arg, io, root, signal);
     default:

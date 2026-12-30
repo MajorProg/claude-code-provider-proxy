@@ -116,7 +116,7 @@ bun run cli up                  # start (auto-picks docker if present, else loca
 ### Commands
 
 ```bash
-bun run cli <command> [--local|--docker] [--rotate]
+bun run cli <command> [--local|--docker] [--rotate] [--config <path>]
 ```
 
 | Command | Does |
@@ -129,7 +129,7 @@ bun run cli <command> [--local|--docker] [--rotate]
 | `logs` | follow logs (container logs, or the local logfile) |
 | `config-claude` | (re)write `~/.claude/settings.json` (backs up first) |
 | `ping [sound]` | host-side watcher: poll the admin `/status.json` with `ADMIN_KEY_FILE` and play a sound when `servingAccount` changes (macOS `afplay` default `Glass.aiff`; Linux best-effort `paplay`/`ffplay`/`play`) |
-| `doctor` | diagnose environment (deps, `BIND_IP`, config, key files, admin endpoint) |
+| `doctor [--config <path>]` | diagnose environment (deps, `BIND_IP`, config, key files, admin endpoint; soft admin reachability probe). `--config <path>` validates a specific config file offline with the process env + root `.env` and exits non-zero on errors: secret refs readable/owner-only (literal/legacy refs → warning), TLS files, admin keys/TLS loopback rule, missing provider `contextWindows` (warning), blocked `blockedModels` matches in `virtualModels`/providers, loose `logging.dir` modes (0700 dirs / 0600 files), port conflicts, version+commit |
 | `help` | list commands |
 
 **Mode selection:** pass `--local` or `--docker`. With neither, the CLI uses

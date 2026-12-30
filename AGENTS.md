@@ -120,7 +120,19 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   split listeners: `PORT` (inference, 8787), `ADMIN_PORT` (admin, 8788) and
   admin client overrides `CCPP_ADMIN_URL` / `CCPP_TLS_CA_FILE`; `status`,
   `ping`, and `doctor` talk to the admin listener (`https://` when TLS / CA is
-  configured) using the key read at call time from `ADMIN_KEY_FILE`. The Claude Code model
+  configured) using the key read at call time from `ADMIN_KEY_FILE`.
+  `doctor --config <path>` validates a specific config file offline (env =
+  process env overlaid with the project-root `.env`) and exits non-zero on any
+  error-level diagnostic: secret refs readable + owner-only modes (literal →
+  warning, legacy `${VAR}` → warning), TLS files readable (warning when
+  `server.tls` absent), admin keys + TLS/loopback rule, external providers
+  missing `contextWindows` (warning), `blockedModels` matches in
+  `virtualModels`/providers (**error**), log dirs 0700 / files 0600 under
+  `logging.dir` (error when looser), and listener/port conflicts; it also shows
+  the version+commit and env/config paths. The pure seam
+  `doctorConfigDiagnostics(config, env, opts)` is exported for tests; plain
+  `doctor` additionally prints the soft admin reachability probe (never fails
+  the offline config checks). The Claude Code model
   ids live in `.env` (the full `ANTHROPIC_*` family incl.
   `ANTHROPIC_DEFAULT_OPUS_MODEL` — on third-party providers that's also Claude
   Code's auto-fallback target — `ANTHROPIC_DEFAULT_FABLE_MODEL`,

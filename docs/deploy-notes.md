@@ -339,15 +339,44 @@ and the Owner's explicit go while the Owner is present.
     variable used); `tests/tiers-contract.test.ts` extended to pin R1 for the
     declaration and the example-config shape (incl. `ds-*`); example/test
     expectations updated for the object-key form.
+- **Summary (Task 6.2 — doctor validation + `--config`):**
+  - `doctor --config <path>` (also `--config=<path>`) loads that config via the
+    real `loadConfig` with env = process env overlaid with the project-root
+    `.env`, prints the version+commit (`src/version.ts`) and env/config paths,
+    skips the admin reachability probe in offline `--config` mode, and returns
+    exit code 1 on invalid/missing config or any error-level diagnostic.
+  - Exported pure seam `doctorConfigDiagnostics(config, env, opts)` (returns
+    `{level: ok|info|warn|error, line}[]`, no network): existing
+    ephemeral/loadWarning/provider diagnostics plus secret-ref checks (file refs
+    read via `readSecret`: missing env/file, owner-only mode failure, empty
+    file → error; literal and legacy `${VAR}` refs → warning; never prints
+    values), TLS material via `loadTlsMaterial` (missing/unreadable/loose key →
+    error; absent `server.tls` → warning; independent `admin.tls` check),
+    admin block/keys + effective-TLS loopback rule (loopback/no-TLS and
+    non-loopback downgrade → warning), per-provider missing `contextWindows`
+    → warning, `blockedModels` matches in `virtualModels`/providers/Bedrock
+    → **error**, log tree modes under `logging.dir` (dirs 0700 / files 0600
+    owner-only; symlinks skipped; missing dir → info), listener/port checks
+    (config + `PORT`/`ADMIN_PORT` env overrides, conflicts, invalid host/port),
+    Bedrock dev-mode AWS env credential warning.
+  - Plain `doctor` prints a soft admin reachability probe (`/status.json` via
+    `resolveAdminEndpoint` + `ADMIN_KEY_FILE`; reachable → ok, unreachable or
+    fetch failure → warning only) so offline config checks never fail on a
+    stopped proxy.
+  - Tests: new `tests/doctor-config.test.ts` (pure diagnostics for every rule
+    incl. injected fs failure paths, CLI `--config` valid exit 0 / blocked tier
+    exit 1 / loose log modes exit 1 / missing config exit 1, admin probe
+    reachable/unreachable/failing/skipped, no secret sentinel in output);
+    `parseArgs` tests updated for the `configPath` field.
 - **Docs:** Hand-updated in this milestone (no doc generator; deviation
   recorded per #1090): `AGENTS.md` (production declaration + Owner-manual H4
   rollout, verified context-window values with official source URLs, Meta/
-  Ember blocked note, empty inbound `keyFile` path filtering),
-  `docs/VIRTUAL_MODELS.md` (`ds-*` tiers, `cloneOf` providers, `blockedModels`,
-  inbound key limits), `README.md` (declaration, secret refs, blocked list,
-  reasoning/clone/contextWindows), `.env.example` (all declaration `*_FILE`/
-  `*_PATH` variables), `config.example.jsonc`. Full docs sync / deploy note
-  completion in Task 6.4.
+  Ember blocked note, empty inbound `keyFile` path filtering, `doctor
+  --config` diagnostics), `docs/VIRTUAL_MODELS.md` (`ds-*` tiers, `cloneOf`
+  providers, `blockedModels`, inbound key limits), `README.md` (declaration,
+  secret refs, blocked list, reasoning/clone/contextWindows, `doctor
+  --config`), `.env.example` (all declaration `*_FILE`/`*_PATH` variables),
+  `config.example.jsonc`. Full docs sync / deploy note completion in Task 6.4.
 - **Behavior notes:** `zai` in the declaration stays on the native Anthropic
   wire (same as the current production config and verified provider facts), so
   discovery/listing and the `zai.anthropic.global.glm-5.4` tier candidate share
@@ -371,6 +400,9 @@ and the Owner's explicit go while the Owner is present.
 - **Verification:** Task 6.1 tree DoD green: `bun run format && bun run
   typecheck && bun run lint && bun run test:coverage` → 2255 pass / 51 skip /
   0 fail, coverage gate OK (59 src files, all 100% lines/functions). Includes
-  the new declaration/R2/R1/tiers-contract tests. _Deploy-time TBD: live
+  the new declaration/R2/R1/tiers-contract tests. Task 6.2 tree DoD green:
+  same command → 2290 pass / 51 skip / 0 fail, coverage gate OK (59 src files,
+  all 100% lines/functions), including `tests/doctor-config.test.ts`.
+  _Deploy-time TBD: live
   `/v1/tiers` + `/v1/models` structured no-Meta/Ember check, HTTPS health/
   TLS, per-role key limits, metadata/effort verification (Task 6.5 runbook)._
