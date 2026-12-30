@@ -465,4 +465,4 @@ and the Owner's explicit go while the Owner is present.
   `/metrics` labels/TTFB, `x-ccpp-served-model`, existing tier sessions 200,
   honest WebSearch/WebFetch check with Meta excluded, log modes 0700/0600,
   `doctor --config` exit 0).
-- DoD evidence: _recorded on merge commit_
+- DoD evidence: green on head `fbea5d9` (docs commit on top): `bun run format && bun run typecheck && bun run lint && bun run test:coverage` → 2307 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %)
