@@ -230,16 +230,21 @@ and the Owner's explicit go while the Owner is present.
     Fields: caller/serving key labels, requested/served model, provider, tier,
     status, error_class, `requested_effort`/`effective_effort`,
     input/output/cache-read/cache-creation/thinking tokens,
-    estimated_input_tokens (guard estimate), exact_input_tokens (near-limit
+    estimated_input_tokens (post-optimizer guard estimate — equals the raw
+    inbound estimate while the optimizer is off; this reconciles spec §2's raw
+    key-limit basis with §4.2's guard estimate, and key limits still enforce on
+    the raw inbound estimate before routing), exact_input_tokens (near-limit
     count), TTFB, latency, failover attempts, streamed, backend/path; no
     prompt/body/header content. Retention uses `logging.retentionDays` (0 =
     keep).
   - Response observer (single tee): pull-driven, byte-identical stream, TTFB at
-    first chunk forwarded to client, usage parsed from JSON/SSE (incl.
-    cache_creation/thinking); capture-on path shares the same tee (no double
-    tee); client cancel still records metadata/metrics; exactly one metric
-    observation per /v1/messages + /api/chat request (success or failure,
-    capture/logging on/off); server completion log gains `ttfbMs`.
+    first non-ping data event/chunk forwarded to client (synthetic
+    `event: ping` / `{"type":"ping"}` keepalives from Path P keepAliveTee and
+    Paths C/M AnthropicSseEmitter are excluded), usage parsed from JSON/SSE
+    (incl. cache_creation/thinking); capture-on path shares the same tee (no
+    double tee); client cancel still records metadata/metrics; exactly one
+    metric observation per /v1/messages + /api/chat request (success or
+    failure, capture/logging on/off); server completion log gains `ttfbMs`.
   - Metrics (R18–R20): `ccpp_requests_total{provider,model,status,key_label,tier}`
     and token families gain `key_label`/`tier` (defaults unknown/direct),
     shared 100-pair `(key_label,tier)` admission (overflow `other`/`other`)
@@ -256,7 +261,11 @@ and the Owner's explicit go while the Owner is present.
   - Capture defaults: `DEFAULT_LOG_CAPTURE` and `config.example.jsonc` all
     false (systemPrompts/chatTurns/upstreamErrors).
   - Carry-over: pre-routing failure rows (e.g. 413 key limit) now carry the
-    canonical requested model id.
+    canonical requested model id and the raw inbound `estimated_input_tokens`.
+  - Validation order (`dispatchMessages`): body JSON, `limits`, `max_tokens`
+    and canonical `model` (400 on missing/malformed model) run BEFORE
+    key-limit enforcement (413), so a request with a missing/malformed `model`
+    and an over-key-limit body now answers 400 before 413.
 - **Docs:** AGENTS.md telemetry/logging section and `docs/interfaces.md`
   route table hand-updated (no doc generator; full sync Tasks 6.1/6.4).
 - **Prerequisites:** _TBD at deploy time (production declaration keeps

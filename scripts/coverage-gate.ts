@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "1376,1422,1507,2059-2061,2982,2986-2988,2990,2992-2998,3000-3006,3009-3022,3025," +
-      "3034-3049,3051-3052,3055-3062,3067-3072,3074-3083,3090,3092-3095",
+      "1386,1432,1517,2070-2072,2993,2997-2999,3001,3003-3009,3011-3017,3020-3033,3036," +
+      "3045-3060,3062-3063,3066-3073,3078-3083,3085-3094,3101,3103-3106",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 1376 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1386 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 1422 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1432 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1507 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1517 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "2059-2061 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2982-3095 are main(), the nested " +
+      "2070-2072 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 2993-3106 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +

@@ -264,10 +264,20 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   Rows carry caller/serving key LABELS, requested/served canonical ids,
   provider/backend/translation path, tier, status/error class,
   requested/effective effort (client-sent vs actually emitted), token usage
-  (incl. cache-creation + thinking), the guard estimate
-  (`estimateInputTokensFromBytes`) and near-limit `exact_input_tokens`,
-  TTFB/latency, failover attempts and `streamed`; a pre-routing failure (e.g.
-  413 key limit) still carries the canonical requested model. JSON logs
+  (incl. cache-creation + thinking), `estimated_input_tokens` = the
+  post-optimizer guard estimate (`estimateInputTokensFromBytes` of the guard
+  bytes; equals the raw inbound estimate while the optimizer is off — this
+  reconciles spec §2's raw key-limit basis with §4.2's guard estimate; key
+  limits still enforce on the RAW inbound estimate before parsing/routing) and
+  near-limit `exact_input_tokens`, TTFB/latency, failover attempts and
+  `streamed`; `ttfb_ms` is measured at the first non-ping data event/chunk
+  (synthetic `event: ping` / `{"type":"ping"}` keepalives from Path P
+  keepAliveTee and Paths C/M AnthropicSseEmitter are excluded). A pre-routing
+  failure (e.g. 413 key limit) still carries the canonical requested model and
+  the raw inbound `estimated_input_tokens`. Validation order in
+  `dispatchMessages`: body JSON, `limits`, `max_tokens` and canonical `model`
+  (400) run BEFORE key-limit enforcement (413), so a missing/malformed `model`
+  on an over-key-limit request answers 400 before 413. JSON logs
   (`src/logging/logger.ts`) emit one JSON object per line, request-scoped
   enriched with `requestId`, `keyLabel` (caller label) and serving `key`
   (`provider/label`) — labels only, never secrets/headers/bodies. Per-turn
@@ -508,7 +518,9 @@ when wiring or debugging a provider.
   **Per-inbound-key limits (R11)**: an inbound key object may set
   `contextWindowTokens` (413 `request_too_large` naming key label, estimated
   tokens and limit, enforced in `dispatchMessages` on the RAW inbound body
-  estimate before parsing/routing/optimizer/upstream) and `maxOutputTokens`
+  estimate before routing/optimizer/upstream, AFTER body/limits/`max_tokens`/
+  canonical `model` validation — so a missing/malformed `model` on an
+  over-key-limit request answers 400 before 413) and `maxOutputTokens`
   (400 `invalid_request_error` naming label/limit when numeric `max_tokens`
   exceeds it). `/api/chat` (admin key) has no key limits. **Exact count near
   limit (R12)**: at ≥ 90 % (`ceil(limit × 0.9)`) of key or candidate window,

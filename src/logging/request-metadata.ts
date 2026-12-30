@@ -389,11 +389,11 @@ function observeJsonResponse(
     let readOk = true;
     try {
       text = await clone.text();
-    } catch (err) {
+    } catch {
       readOk = false;
       logger.warn("request metadata failed to read response body", {
         requestId: input.requestId,
-        message: errorMessage(err),
+        reason: "response body unreadable",
       });
     }
     const respondedAtMs = Date.now();
@@ -409,11 +409,12 @@ function observeJsonResponse(
       try {
         parsedBody = JSON.parse(text) as AnthropicMessageBody;
         usage = usageFromExtracted(extractUsage(parsedBody.usage));
-      } catch (err) {
+      } catch {
         usage = EMPTY_USAGE;
+        // Static reason only: JSON.parse messages can quote a body token.
         logger.warn("request metadata failed to parse response body", {
           requestId: input.requestId,
-          message: errorMessage(err),
+          reason: "response body is not valid JSON",
         });
       }
     }
@@ -515,13 +516,22 @@ export function observeInferenceResponse(
           return;
         }
         if (value !== undefined) {
-          if (ttfbMs === undefined) {
-            ttfbMs = Math.max(0, Date.now() - baseMs);
-            if (servingRecord !== undefined) servingRecord.ttfbMs = ttfbMs;
-          }
           const text = decoder.decode(value, { stream: true });
           if (captureAcc !== undefined) captureAcc.push(text);
           else usageTracker.push(text);
+          if (ttfbMs === undefined) {
+            // TTFB is the first NON-PING data event/chunk: proxy-synthetic
+            // keepalive pings (`event: ping` / `{"type":"ping"}`) are not
+            // upstream first-byte evidence.
+            const dataSeen =
+              captureAcc !== undefined
+                ? captureAcc.usage.hasNonPingEvent
+                : usageTracker.usage.hasNonPingEvent;
+            if (dataSeen) {
+              ttfbMs = Math.max(0, Date.now() - baseMs);
+              if (servingRecord !== undefined) servingRecord.ttfbMs = ttfbMs;
+            }
+          }
           controller.enqueue(value);
         }
       } catch (err) {

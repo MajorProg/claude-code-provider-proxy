@@ -814,9 +814,18 @@ export class UsageAccumulator {
   cacheCreationTokens: number | null = null;
   thinkingTokens: number | null = null;
   stopReason: string | null = null;
+  /**
+   * True once any parsed SSE event OTHER than a synthetic `ping` frame was
+   * seen. The response observer measures TTFB at the first non-ping data event
+   * so proxy-injected keepalive pings (Path P keepAliveTee and the Paths C/M
+   * AnthropicSseEmitter both emit `event: ping` / `{"type":"ping"}` every 5s
+   * of upstream silence) never spoof the first-byte time.
+   */
+  hasNonPingEvent = false;
 
   applyEvent(ev: Record<string, unknown>): void {
     const type = ev.type as string | undefined;
+    if (type !== "ping") this.hasNonPingEvent = true;
     if (type === "message_start") {
       const msg = ev.message as { usage?: unknown } | undefined;
       this.applyStartUsage(msg?.usage);
@@ -1219,10 +1228,11 @@ export function captureTurn(
     try {
       const body = (await clone.json()) as AnthropicMessageBody;
       await recordCapturedJsonTurn(store, ctx, body, budget);
-    } catch (err) {
+    } catch {
+      // Static reason only: a JSON.parse failure message can quote a body token.
       logger.warn("log capture failed (non-streaming)", {
         session: ctx.sessionId,
-        message: errorMessage(err),
+        reason: "response body unreadable or invalid JSON",
       });
     }
   }, "non-streaming");

@@ -13,6 +13,7 @@ import { UPSTREAM_HEADER_TIMEOUT_MESSAGE } from "../src/http/upstream.ts";
 import {
   AnthropicStreamAccumulator,
   type CaptureContext,
+  captureTurn,
   extractUsage,
   MAX_USAGE_SSE_LINE_CHARS,
   resetCaptureBudget,
@@ -288,6 +289,9 @@ describe("extractUsage + StreamUsageAccumulator", () => {
 
   test("StreamUsageAccumulator parses SSE lines, ignores noise, bounds an oversized line", () => {
     const acc = new StreamUsageAccumulator();
+    // Synthetic ping frames do not count as the first real data event.
+    acc.push('event: ping\ndata: {"type":"ping"}\n\n');
+    expect(acc.usage.hasNonPingEvent).toBe(false);
     acc.push("event: message_start\r\n");
     acc.push(
       `data: ${JSON.stringify({
@@ -317,6 +321,7 @@ describe("extractUsage + StreamUsageAccumulator", () => {
     expect(acc.usage.cacheCreationTokens).toBe(3);
     expect(acc.usage.thinkingTokens).toBe(4);
     expect(acc.usage.stopReason).toBe("end_turn");
+    expect(acc.usage.hasNonPingEvent).toBe(true);
 
     // Missing usage objects / non-positive delta input are tolerated.
     acc.push(`data: ${JSON.stringify({ type: "message_start" })}\n`);
@@ -610,6 +615,85 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
     await store.close();
   });
 
+  test("TTFB ignores synthetic ping frames; measured at the first real SSE data event", async () => {
+    const store = makeStore();
+    const enc = new TextEncoder();
+    const pingFrame = 'event: ping\ndata: {"type":"ping"}\n\n';
+    let releaseReal: (() => void) | undefined;
+    const gate = new Promise<void>((resolve) => {
+      releaseReal = resolve;
+    });
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        async pull(controller) {
+          pulls++;
+          if (pulls === 1) {
+            controller.enqueue(enc.encode(pingFrame));
+            return;
+          }
+          if (pulls === 2) {
+            await gate;
+            controller.enqueue(
+              enc.encode(sse("message_start", { message: { usage: { input_tokens: 5 } } })),
+            );
+            return;
+          }
+          controller.enqueue(
+            enc.encode(
+              sse("message_delta", {
+                delta: { stop_reason: "end_turn" },
+                usage: { output_tokens: 2 },
+              }),
+            ),
+          );
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const startMs = Date.now();
+    const record: RequestServingInfo = { requestId: "req-ping-ttfb" };
+    const out = requestContext.run(record, () =>
+      observeInferenceResponse(
+        store,
+        new Response(stream, { headers: { "content-type": "text/event-stream" } }),
+        input({
+          streamed: true,
+          requestId: "req-ping-ttfb",
+          requestedAt: new Date(startMs).toISOString(),
+        }),
+        undefined,
+        startMs,
+      ),
+    );
+    const reader = out.body?.getReader();
+    if (reader === undefined) throw new Error("expected a streamed body");
+    const first = await reader.read();
+    expect(new TextDecoder().decode(first.value)).toBe(pingFrame);
+    // A ping-only prefix must not set TTFB.
+    expect(record.ttfbMs).toBeUndefined();
+
+    const pendingReal = reader.read();
+    await new Promise((r) => setTimeout(r, 35));
+    expect(record.ttfbMs).toBeUndefined();
+    releaseReal?.();
+    const second = await pendingReal;
+    expect(second.done).toBe(false);
+    expect(record.ttfbMs).toBeGreaterThanOrEqual(30);
+    for (;;) {
+      const { done } = await reader.read();
+      if (done) break;
+    }
+    const rows = await metadataRows(store);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.ttfbMs).toBe(record.ttfbMs ?? -1);
+    expect(rows[0]?.ttfbMs ?? -1).toBeGreaterThanOrEqual(30);
+    expect(rows[0]?.inputTokens).toBe(5);
+    expect(rows[0]?.outputTokens).toBe(2);
+    await store.close();
+  });
+
   test("empty JSON body and null body still record a row/metrics with null usage", async () => {
     const store = makeStore();
     const emptyOut = observeInferenceResponse(
@@ -669,29 +753,47 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
     await store.close();
   });
 
-  test("malformed JSON body: client still gets exact bytes; metadata row has null usage; warning logged", async () => {
+  test("malformed JSON body: client still gets exact bytes; metadata row has null usage; warning logged without body token", async () => {
     const store = makeStore();
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     try {
+      const body = '{"secret": TOP-SECRET-TOKEN}';
       const out = observeInferenceResponse(
         store,
-        jsonResponse("{not json"),
+        jsonResponse(body),
         input({ requestId: "req-bad-json" }),
       );
-      expect(await out.text()).toBe("{not json");
+      expect(await out.text()).toBe(body);
       const rows = await metadataRows(store);
       expect(rows).toHaveLength(1);
       expect(rows[0]?.inputTokens).toBeNull();
       expect(rows[0]?.status).toBe(200);
-      expect(
-        warn.mock.calls.some((c) =>
-          String(c[0]).includes("request metadata failed to parse response body"),
-        ),
-      ).toBe(true);
+      const logged = warn.mock.calls.map((c) => c.map(String).join(" ")).join("\n");
+      expect(logged).toContain("request metadata failed to parse response body");
+      expect(logged).not.toContain("TOP-SECRET-TOKEN");
     } finally {
       warn.mockRestore();
     }
     await store.close();
+  });
+
+  test("captureTurn non-streaming JSON parse failure warn does not quote a body token", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const rec = emptyRec();
+      const store = countingStore(rec);
+      const body = '{"secret": TOP-SECRET-TOKEN}';
+      const out = captureTurn(store, captureCtx(), jsonResponse(body));
+      expect(await out.text()).toBe(body);
+      await waitFor(() =>
+        warn.mock.calls.some((c) => String(c[0]).includes("log capture failed (non-streaming)")),
+      );
+      const logged = warn.mock.calls.map((c) => c.map(String).join(" ")).join("\n");
+      expect(logged).not.toContain("TOP-SECRET-TOKEN");
+      expect(rec.turns).toHaveLength(0);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 
@@ -1439,15 +1541,17 @@ describe("server dispatch failures — status/error_class mapping + metrics once
     });
     const store = makeStore();
     const handler = createDualHandler(() => runtimeFor(config, store));
+    const body = {
+      model: DEEPSEEK_MODEL,
+      max_tokens: 16,
+      messages: [{ role: "user", content: "hi there" }],
+    };
+    const rawEstimate = estimateInputTokensFromBytes(
+      new TextEncoder().encode(JSON.stringify(body)).byteLength,
+    );
     const mock = installFetchMock({ status: 200, text: "{}" });
     try {
-      const res = await handler(
-        post("/v1/messages", {
-          model: DEEPSEEK_MODEL,
-          max_tokens: 16,
-          messages: [{ role: "user", content: "hi there" }],
-        }),
-      );
+      const res = await handler(post("/v1/messages", body));
       expect(res.status).toBe(413);
       expect(mock.requests).toHaveLength(0);
       const rows = await metadataRows(store);
@@ -1459,6 +1563,8 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       // before key-limit enforcement, so the pre-routing failure row is
       // attributed to the requested model rather than "unknown".
       expect(rows[0]?.modelRequested).toBe(DEEPSEEK_MODEL);
+      // The raw inbound estimate is threaded into the pre-routing failure row.
+      expect(rows[0]?.estimatedInputTokens).toBe(rawEstimate);
       expect(rows[0]?.inputTokens).toBeNull();
       const rendered = metricsRegistry.render();
       expect(rendered).toContain(

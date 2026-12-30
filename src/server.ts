@@ -676,6 +676,9 @@ function failedMetadataInput(
     ...(serving?.servedModel !== undefined ? { modelServed: serving.servedModel } : {}),
     ...(serving?.provider !== undefined ? { provider: serving.provider } : {}),
     ...(serving?.keyLabel !== undefined ? { servingKeyLabel: serving.keyLabel } : {}),
+    ...(serving?.estimatedInputTokens !== undefined
+      ? { estimatedInputTokens: serving.estimatedInputTokens }
+      : {}),
     streamed: false,
     failoverAttempts: Math.max(0, (serving?.attempts ?? 1) - 1),
   };
@@ -957,6 +960,9 @@ async function runInference(
       ? preview.bytesAfter
       : new TextEncoder().encode(JSON.stringify(preview.body)).length;
   const estimatedInputTokens = estimateInputTokensFromBytes(guardBytes);
+  // Failure metadata rows after routing carry the post-optimizer guard estimate
+  // (equal to the raw inbound estimate while the optimizer is off).
+  updateRequestContext({ estimatedInputTokens });
 
   // Optimizer stats of the attempt that actually SERVES. Every exec records
   // the stats of the body it dispatches; the engine stops at the first success,
@@ -1099,6 +1105,10 @@ async function dispatchMessages(
   // any work. The provider context-window guard keeps its post-optimizer
   // preview estimate inside runInference.
   const inboundEstimate = estimateInputTokensFromBytes(bytes);
+  // Pre-routing failures (e.g. key-limit 413 / 400) still record the raw
+  // inbound estimate; runInference overwrites it with the post-optimizer guard
+  // estimate once that is computed.
+  updateRequestContext({ estimatedInputTokens: inboundEstimate });
   const parsed = parseJsonObject(text);
   assertInboundLimits(parsed, config.limits);
   assertMaxTokens(parsed);
@@ -1939,8 +1949,9 @@ async function handleLogsMetadata({ url, logStore }: RouteContext): Promise<Resp
 
 /**
  * GET /metrics — Prometheus text exposition of the in-memory counters
- * (requests/tokens/thinking/latency/failover/cooldown gauge). No secrets or
- * prompt content; labels are provider × served-model × status only.
+ * (requests/tokens/thinking/latency/TTFB/failover/cooldown gauge). No secrets
+ * or prompt content; labels are provider × served-model × status × key_label ×
+ * tier (bounded cardinality, overflow collapsed to other/other).
  */
 function handleMetrics({ cooldownStore }: RouteContext): Response {
   let cooldownKeys = 0;

@@ -44,10 +44,17 @@ export interface RequestServingInfo {
   sessionId?: string;
   /**
    * Time to first response body chunk in ms, recorded by the response metadata
-   * observer once the first chunk is forwarded to the client; the completion
-   * log line includes it when already known.
+   * observer once the first non-ping data event/chunk is forwarded to the
+   * client; the completion log line includes it when already known.
    */
   ttfbMs?: number;
+  /**
+   * Input-token estimate for failure metadata rows: the raw inbound estimate
+   * set by `dispatchMessages` before key-limit enforcement, overwritten with
+   * the post-optimizer guard estimate once `runInference` computes it (equal
+   * while the optimizer is off).
+   */
+  estimatedInputTokens?: number;
 }
 
 export const requestContext = new AsyncLocalStorage<RequestServingInfo>();
