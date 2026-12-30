@@ -474,6 +474,32 @@ when wiring or debugging a provider.
   JSON/code/base64 traffic, +10% margin, see `estimateInputTokensFromBytes`
   in src/failover.ts) are skipped, and when none fits the answer is a clean
   413 naming the estimate.
+  **Per-inbound-key limits (R11)**: an inbound key object may set
+  `contextWindowTokens` (413 `request_too_large` naming key label, estimated
+  tokens and limit, enforced in `dispatchMessages` on the RAW inbound body
+  estimate before parsing/routing/optimizer/upstream) and `maxOutputTokens`
+  (400 `invalid_request_error` naming label/limit when numeric `max_tokens`
+  exceeds it). `/api/chat` (admin key) has no key limits. **Exact count near
+  limit (R12)**: at ≥ 90 % (`ceil(limit × 0.9)`) of key or candidate window,
+  passthrough targets with `countTokensPath` call provider `count_tokens`
+  once per candidate before the message call (same bearer/headers/body as the
+  message attempt): exact > key limit → 413 abort; exact > candidate window →
+  skip candidate (all skipped → 413); count transport/upstream failure → warn
+  + estimate fallback (auth/429 surfaces through the normal message attempt
+  and failover). R12 triggers on the post-optimizer preview estimate; prod runs
+  the optimizer off. **Error contract (R14–R16)**: every non-2xx upstream
+  status reaches the client unchanged with message `Upstream <status>` (raw
+  upstream body never in the client body); a final context-too-long 400 after
+  failover exhaustion becomes 413 `request_too_large` preserving upstream
+  wording (original `UpstreamError` kept as `cause` so opt-in upstream-error
+  capture still records the raw body); final transport failures are typed —
+  timeout → 504 `api_error` `Upstream timeout (upstream_timeout)`,
+  unreachable → 502 `api_error` `Upstream unreachable (upstream_unreachable)`
+  (`classifyTransportFailure` walks the cause chain; client abort stays 499);
+  all-keys-in-cooldown answers 429 + `Retry-After` (ceil seconds to earliest
+  reinstatement). **Served-model header (R22)**: successful `/v1/messages`
+  and `/api/chat` responses carry `x-ccpp-served-model: <served canonical
+  id>` (post-failover candidate; streaming-safe; never on errors).
   The serving key's LABEL is logged + stored in
   `TurnRecord.servingKeyLabel` — never the key value. `servingChangePing`
   (config, default off) additionally emits a terminal BEL + marked warn line

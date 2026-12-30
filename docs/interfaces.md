@@ -270,12 +270,14 @@ root-cause chain for the top-level logger), and renders the body via
 | `UnauthorizedError` | 401 | `authentication_error` | Inbound credential (or CSRF header/origin) missing/invalid. |
 | `BadModelIdError` | 400 | `invalid_request_error` | Canonical model id unparseable. |
 | `BadRequestError` | 400 | `invalid_request_error` | Body invalid/unsupported. |
-| `PayloadTooLargeError` | 413 | `request_too_large` | Request exceeds inbound caps or every candidate's context-window guard. |
+| `PayloadTooLargeError` | 413 | `request_too_large` | Request exceeds inbound caps, a per-key `contextWindowTokens` limit (raw inbound estimate), every candidate's context-window guard, the exact near-limit count, or a final upstream context-too-long error (cause keeps the original `UpstreamError`). |
 | `ModelNotFoundError` | 404 | `not_found_error` | Model absent from catalog for target region/backend. |
 | `UnsupportedProviderError` | 404 | `not_found_error` | Named provider not configured (distinct from "known provider, unknown model"). |
 | `ProviderDisabledError` | 404 | `not_found_error` | Configured provider currently disabled (no usable credential/env ref empty). |
 | `ProviderCooldownError` | 429 | `rate_limit_error` | Every usable key of every routable candidate is in 429 cooldown; carries `Retry-After` (real remaining window). |
-| `UpstreamError` | upstream status (or 502) | `api_error` | Upstream returned an untranslatable error / non-JSON body; raw body preserved (`upstreamErrorClass` for known rejection classes). |
+| `UpstreamError` | upstream status (or 502) | `api_error` | Upstream returned an untranslatable error / non-JSON body; raw body preserved (`upstreamErrorClass` for known rejection classes). Non-2xx statuses (402/429/5xx/401/403/404/422/non-context 400) reach the client unchanged with message `Upstream <status>`. |
+| `UpstreamTimeoutError` | 504 | `api_error` | Final transport failure classified as timeout (`Upstream timeout (upstream_timeout)`); client aborts stay 499. |
+| `UpstreamUnreachableError` | 502 | `api_error` | Final transport failure classified as unreachable (DNS/connect/TLS/refused; `Upstream unreachable (upstream_unreachable)`). |
 | `ConfigError` | 500 | `config_error` | Misconfiguration at startup/request time. |
 | `UpstreamRedirectError` | 502 | `api_error` | Upstream returned a 3xx (redirects are refused, never followed — SSRF defense); never retried. |
 
@@ -284,6 +286,12 @@ upstream body, preserved unmodified — Claude Code's retry logic matches on
 upstream error wording), and a `context` map (route/model identifiers surfaced
 in logs only, never in the client body). `ConfigError` also accepts an
 `options.cause`.
+
+Successful `/v1/messages` and `/api/chat` responses carry
+`x-ccpp-served-model: <served canonical id>` (the candidate that actually
+served after failover; added to the final response after any capture tee,
+preserving status/headers/streaming body; never set on error responses).
+`withServedModel(response, servedModel)` in `src/server.ts` performs this.
 
 `assertNever(value, context?)` is the exhaustiveness guard used at
 discriminated-union switch defaults: it is a compile error if a case is

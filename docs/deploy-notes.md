@@ -163,3 +163,46 @@ and the Owner's explicit go while the Owner is present.
   commit on `feat/m3-reasoning` (and `task-3-final-fix-report.md`; the commit's
   own SHA cannot be embedded in a file it hashes). _Deploy-time TBD: DeepSeek
   effort per level via `ds-*` tiers and metadata `effective_effort`._
+
+## 2026-12-30 — Milestone 4: limits, exact count, error contract, served-model header (R9–R16, R22)
+
+- **Branch:** `feat/m4-limits-errors` (not deployed to production; rollout is
+  manual by the owner per the 2026-12-29 directive).
+- **Summary:**
+  - Per-inbound-key limits (R11): `contextWindowTokens` rejects over-band
+    requests with 413 `request_too_large` naming the key label, estimate and
+    limit on the RAW inbound body estimate before parse/routing/optimizer/
+    upstream; `maxOutputTokens` rejects numeric `max_tokens` over the limit
+    with 400 naming label/limit; `/api/chat` unaffected.
+  - Exact `count_tokens` near limit (R12): shared `countTokensForTarget` helper
+    (count_tokens endpoint unchanged); at ≥ 90 % of key or candidate window,
+    countTokens-capable passthrough candidates call provider `count_tokens`
+    once per candidate before the message call; exact > key limit → 413 abort;
+    exact > candidate window → skip candidate (all skipped → 413); count
+    transport/upstream failure → warn + estimate fallback; auth/429 surfaces
+    via normal message attempt/failover. Trigger uses post-optimizer preview
+    estimate (prod optimizer off); exact-window skips consume attempt slots as
+    documented for the plan-size rule.
+  - Error contract (R14–R16): all non-2xx upstream statuses unchanged with
+    `Upstream <status>`; final context-too-long 400 → 413
+    `request_too_large` preserving wording (SSE `data:` wording extracted), with
+    the original `UpstreamError` kept as `cause` so opt-in upstream-error
+    capture continues recording raw bodies (e.g. z.ai 1261); final transport
+    failures typed as 504 `Upstream timeout (upstream_timeout)` / 502
+    `Upstream unreachable (upstream_unreachable)` via cause-chain classifier
+    (client abort stays 499); all-keys-cooldown 429 + `Retry-After` pinned
+    (direct and virtual tiers, messages and count_tokens).
+  - R22: successful `/v1/messages` and `/api/chat` responses carry
+    `x-ccpp-served-model: <served canonical id>` (post-failover, streaming-safe,
+    added after the capture tee; never on errors).
+- **Docs:** AGENTS.md limits/error/header facts and `docs/interfaces.md` error
+  taxonomy/header updated by hand (no doc generator; full sync remains Tasks
+  6.1/6.4).
+- **Prerequisites:** _TBD at deploy time (per-key limits and contextWindows
+  live in the M6 declaration)._
+- **Rollback:** _TBD at deploy time (revert branch; clients switch from 500 to
+  typed 504/502 for transport failures and from final 400 to 413 for
+  context-too-long — both intended R14/R15 behavior)._
+- **Verification:** _TBD at deploy time (green DoD on deployed head; live 413
+  over 600000 and per-key bands; 413/504/502/Retry-After contract probes;
+  `x-ccpp-served-model` header)._
