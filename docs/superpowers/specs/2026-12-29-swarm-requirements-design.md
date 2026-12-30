@@ -902,9 +902,10 @@ the artifacts, the swarm/Owner configures the role sessions:
     `tlsPort` without `server.tls`.
 - **Compose/Dockerfile amendment:** publish THREE ports on `${BIND_IP:?}` +
   `127.0.0.1` (8787 plain inference, 8789 HTTPS inference, 8788 admin);
-  `EXPOSE 8787 8788 8789`; both healthchecks probe HTTPS on 8789
-  (`rejectUnauthorized: false`, 2xx-only `HEAD /api/hello`) first, falling
-  back to plain HTTP on 8787; compose `environment:` stays secret-free (no new
+  `EXPOSE 8787 8788 8789`; both healthchecks (byte-identical) probe in order
+  HTTPS on 8789 (dual mode), then HTTPS on 8787 (single-listener TLS), then
+  plain HTTP on 8787 (dev), each `rejectUnauthorized: false` for HTTPS and
+  2xx-only `HEAD /api/hello`; compose `environment:` stays secret-free (no new
   env vars for dual mode).
 - **Rollout §7 amendment:** the home client step no longer modifies
   `~/.claude/settings.json` (no `NODE_EXTRA_CA_CERTS` needed for 8787); the

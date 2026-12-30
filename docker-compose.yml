@@ -122,15 +122,16 @@ services:
       - ./tls:/app/tls:ro
     healthcheck:
       # Healthy only when the probe returns 2xx (HEAD /api/hello -> 204) — a
-      # 500/503/404 listener must not be considered healthy. Probes HTTPS on
-      # the TLS inference port 8789 first (self-signed certs accepted on
-      # loopback), falling back to plain HTTP on 8787 so dev configs without
-      # server.tls still pass. Kept in sync with the Dockerfile HEALTHCHECK.
+      # 500/503/404 listener must not be considered healthy. Probes in order:
+      # HTTPS on the dual-listener TLS port 8789, then HTTPS on 8787
+      # (single-listener TLS), then plain HTTP on 8787 (dev configs without
+      # server.tls); self-signed certs accepted on loopback. Kept in sync with
+      # the Dockerfile HEALTHCHECK.
       test:
         - "CMD"
         - "bun"
         - "-e"
-        - "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)"
+        - "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{} try{if(!ok)ok=(await h('https://127.0.0.1:8787/api/hello',true)).ok}catch{} try{if(!ok)ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{} process.exit(ok ? 0 : 1)"
       interval: 30s
       timeout: 5s
       retries: 3

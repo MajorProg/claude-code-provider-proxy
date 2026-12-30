@@ -507,8 +507,9 @@ and the Owner's explicit go while the Owner is present.
   - Compose/Dockerfile: three ports published on `${BIND_IP:?}` + `127.0.0.1`
     (8787 plain, 8789 HTTPS via `${TLS_INFERENCE_PORT:-8789}:8789`, 8788
     admin); `EXPOSE 8787 8788 8789`; Dockerfile + compose healthchecks
-    byte-identical, probing HTTPS on 8789 first then plain HTTP on 8787
-    (2xx-only `HEAD /api/hello`). No new/changed secret env (compose
+    byte-identical, probing in order HTTPS 8789 (dual mode) -> HTTPS 8787
+    (single-listener TLS) -> plain HTTP 8787 (dev), 2xx-only `HEAD
+    /api/hello`. No new/changed secret env (compose
     `environment:` stays secret-free; dual mode needs no new env var).
   - Docs: `AGENTS.md` (ports, `server.tlsPort` dual semantics, doctor dual
     warning, R25 explicit 8787 exception, declaration description),
@@ -541,7 +542,12 @@ and the Owner's explicit go while the Owner is present.
   `/status.json` 404/401 checks, structured `/v1/tiers` drift check, 413
   probes on HTTPS 8789, metadata/logs/metrics, three-port `docker port`/inspect
   env path-only, in-container doctor exit 0 with dual-mode warning)._
+- **Fix follow-up:** healthchecks (Dockerfile + compose, byte-identical) now
+  probe in order HTTPS 8789 (dual) → HTTPS 8787 (single-listener TLS: `server.tls`
+  without `tlsPort`) → plain HTTP 8787 (dev), so existing single-listener TLS
+  Docker configs also pass; tests assert all three probes are present, unique,
+  tried in that order, and still 2xx-only.
 - DoD evidence: `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
-  → 2327 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %),
+  → 2328 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %),
   including the new dual-listener tests. Coverage allowlist updated only for
   line shifts (server.ts main/guards + cli/index.ts boot guard); no new masks.

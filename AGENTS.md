@@ -194,10 +194,10 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   bind. The base image is digest-pinned (`oven/bun:1.4.5-alpine@sha256:…`),
   `config.example.jsonc` ships in the image for the missing-config bootstrap,
   `EXPOSE 8787 8788 8789`, and both the Dockerfile `HEALTHCHECK` and compose
-  healthcheck (byte-identical) assert a 2xx `HEAD /api/hello` probe: HTTPS on
-  the TLS inference port 8789 first (`rejectUnauthorized: false`,
-  self-signed accepted on loopback), falling back to plain HTTP on 8787 so
-  dev configs without `server.tls` still pass.
+  healthcheck (byte-identical) assert a 2xx `HEAD /api/hello` probe tried in
+  order: HTTPS on the dual-listener TLS port 8789, then HTTPS on 8787
+  (single-listener TLS), then plain HTTP on 8787 (dev configs without
+  `server.tls`); `rejectUnauthorized: false` self-signed accepted on loopback.
 - **Config**: `config.local.jsonc` (JSONC) with `${ENV}` interpolation — bare
   `${VAR}` unset/empty resolves EMPTY with a load warning (missing info
   degrades: provider/region goes inactive, never a boot crash; warning names

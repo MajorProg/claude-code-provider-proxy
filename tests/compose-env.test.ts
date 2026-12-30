@@ -155,25 +155,52 @@ describe("Dockerfile production shape", () => {
 
 describe("HTTPS-capable /api/hello healthchecks (Task 2.4 + dual-listener)", () => {
   const HEALTHCHECK_CODE =
-    "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)";
+    "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{} try{if(!ok)ok=(await h('https://127.0.0.1:8787/api/hello',true)).ok}catch{} try{if(!ok)ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{} process.exit(ok ? 0 : 1)";
 
   function assertHttpsProbe(text: string): void {
-    expect(text).toContain("https://127.0.0.1:8789/api/hello");
+    // The three probes are present, unique and tried in order: dual HTTPS
+    // 8789 -> single-listener TLS HTTPS 8787 -> dev plain HTTP 8787.
+    const probes = [
+      "https://127.0.0.1:8789/api/hello",
+      "https://127.0.0.1:8787/api/hello",
+      "http://127.0.0.1:8787/api/hello",
+    ];
+    let previous = -1;
+    for (const probe of probes) {
+      const index = text.indexOf(probe);
+      expect(index).toBeGreaterThan(previous);
+      expect(text.indexOf(probe, index + 1)).toBe(-1);
+      previous = index;
+    }
     expect(text).toContain("method: 'HEAD'");
     expect(text).toContain("rejectUnauthorized: false");
     // Still 2xx-only.
     expect(text).toContain("process.exit(ok ? 0 : 1)");
+    expect(text).not.toContain("status < 300");
+    expect(text).not.toContain(".status === 204");
   }
 
-  test("Dockerfile HEALTHCHECK probes HTTPS on 8789 with an HTTP 8787 fallback", () => {
+  test("Dockerfile HEALTHCHECK probes HTTPS 8789, HTTPS 8787, then HTTP 8787", () => {
     assertHttpsProbe(dockerfile);
-    expect(dockerfile).toContain("http://127.0.0.1:8787/api/hello");
     expect(dockerfile).toContain(HEALTHCHECK_CODE);
   });
 
-  test("docker-compose healthcheck probes HTTPS on 8789 with an HTTP 8787 fallback", () => {
+  test("docker-compose healthcheck probes HTTPS 8789, HTTPS 8787, then HTTP 8787", () => {
     assertHttpsProbe(compose);
-    expect(compose).toContain("http://127.0.0.1:8787/api/hello");
     expect(compose).toContain(HEALTHCHECK_CODE);
+  });
+
+  test("Dockerfile and compose healthchecks carry byte-identical probe code", () => {
+    const extractProbe = (text: string): string => {
+      const start = text.indexOf("const h=(u,t)=>");
+      const endMarker = "process.exit(ok ? 0 : 1)";
+      const end = text.indexOf(endMarker, start);
+      expect(start).toBeGreaterThan(-1);
+      expect(end).toBeGreaterThan(start);
+      return text.slice(start, end + endMarker.length);
+    };
+    const dockerProbe = extractProbe(dockerfile);
+    expect(dockerProbe).toBe(extractProbe(compose));
+    expect(dockerProbe).toBe(HEALTHCHECK_CODE);
   });
 });
