@@ -933,3 +933,19 @@ the artifacts, the swarm/Owner configures the role sessions:
   are now mapped on the zai candidate too (no 400); `zaiWire` remains the
   opt-in OpenAI-wire alternative. `.90`'s live config was patched with the
   same `reasoning` blocks (deepseek + zai) before the new image was re-applied.
+
+- **Amendment 2026-12-30c (OpenAI-wire effort mapping for eurouter/gemini/mistral):**
+  live `request_metadata` showed Claude Code sends `output_config.effort` on
+  every request (`high`/`low`), so `wire:"none"` on the remaining OpenAI-wire
+  providers would reject every Claude-Code request with 400. Live probes
+  2026-12-30 (tiny `max_tokens`): Google Gemini OpenAI surface
+  (`gemini-flash-latest`) accepts `reasoning_effort:"high"` -> 200 (mapped via
+  `openai_reasoning_effort`); EUrouter could not be verified (account returns
+  `402 Insufficient balance` for baseline and effort field) — declaration and
+  example use the standard `openai_reasoning_effort` mapping with an
+  UNVERIFIED note to re-probe when funded; Mistral rejects the field
+  (`400 "reasoning_effort is not enabled for this model"` on
+  `ministral-14b-2512`), so its declaration/example keeps `wire:"none"`
+  (explicit 400 at the proxy; generic forwarding would just move the 400
+  upstream). Mistral is not referenced by any virtual tier; direct Claude-Code
+  traffic to Mistral remains limited until a per-model effort policy exists.

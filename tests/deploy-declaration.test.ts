@@ -333,13 +333,13 @@ describe("deploy/config.jsonc — providers, clones, reasoning, context windows"
     expect(opus?.candidates?.[0]).toBe("zai.anthropic.global.glm-5.4");
   });
 
-  test("eurouter/gemini/mistral: reasoning wire none + verified contextWindows", () => {
+  test("eurouter/gemini: openai_reasoning_effort; mistral: wire none (upstream rejects field); verified contextWindows", () => {
     const eurouter = cfg.providers.external.eurouter;
     expect(eurouter?.type).toBe("openai");
     expect(eurouter?.credential).toEqual({ kind: "file", envVar: "EUROUTER_API_KEY_FILE" });
     expect(eurouter?.baseUrl).toBe("https://api.eurouter.ai/v1");
     expect(eurouter?.modelsUrl).toBe("https://api.eurouter.ai/v1/models");
-    expect(eurouter?.reasoning?.wire).toBe("none");
+    expect(eurouter?.reasoning?.wire).toBe("openai_reasoning_effort");
     expect(
       route(cfg, new Catalog([]), parseCanonicalId("eurouter.openai.global.kimi-k3.1-pro"))
         .contextWindowTokens,
@@ -352,7 +352,7 @@ describe("deploy/config.jsonc — providers, clones, reasoning, context windows"
     expect(gemini?.modelsUrl).toBe(
       "https://generativelanguage.googleapis.com/v1beta/openai/models",
     );
-    expect(gemini?.reasoning?.wire).toBe("none");
+    expect(gemini?.reasoning?.wire).toBe("openai_reasoning_effort");
     expect(
       route(cfg, new Catalog([]), parseCanonicalId("gemini.openai.global.gemini-4-carbon"))
         .contextWindowTokens,

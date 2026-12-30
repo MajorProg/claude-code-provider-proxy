@@ -275,8 +275,13 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   Claude Code sends `output_config.effort`, so client effort is mapped instead
   of rejected 400; no `zaiWire`; 2-entry live pool `ZAI_API_KEY_FILE`/`ZAI_API_KEY_SECONDARY_FILE`
   labels primary/secondary, tertiary..quinary documented optional future
-  entries), `eurouter`, `gemini`, `mistral` (each `reasoning: {wire:"none"}` +
-  verified `contextWindows`); `zaiWire` + `openai_reasoning_effort` stays an
+  entries), `eurouter`, `gemini` (`reasoning: {wire:"openai_reasoning_effort"}`
+  — Gemini live-probed 2026-12-30 accepts `reasoning_effort` 200; EUrouter
+  unverified because the account returned 402), `mistral`
+  (`reasoning: {wire:"none"}` — Mistral live-probed 2026-12-30 rejects
+  `reasoning_effort` 400 "reasoning_effort is not enabled for this model" on
+  ministral-14b-2512, so generic mapping is unsafe), each with verified
+  `contextWindows`; `zaiWire` + `openai_reasoning_effort` stays an
   opt-in capability for a `type: "openai"` z.ai provider (config.example.jsonc
   commented alternative), not used by the declaration so discovery and the
   `zai.anthropic.global.glm-5.4` tier candidate keep the same backend;

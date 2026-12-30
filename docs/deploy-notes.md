@@ -590,3 +590,13 @@ and the Owner's explicit go while the Owner is present.
 - **Verification (DoD):** run on the repo state with this note; recorded on
   merge/push (expected: full `bun run format && bun run typecheck && bun run
   lint && bun run test:coverage` green, 100 % coverage gate).
+
+- **2026-12-30 follow-up (repo only; no `.90` change):** after live
+  `request_metadata` showed Claude Code always sends `output_config.effort`
+  (`high`/`low`), the declaration/example were updated for the remaining
+  OpenAI-wire providers: `gemini` -> `openai_reasoning_effort` (live-probed
+  200), `eurouter` -> `openai_reasoning_effort` (UNVERIFIED: 402 insufficient
+  balance on probe; re-check when funded), `mistral` stays `wire:"none"`
+  (Mistral rejects `reasoning_effort` 400 "not enabled for this model" on
+  ministral-14b-2512; explicit rejection at the proxy). Spec amendment
+  2026-12-30c; `.90` was not touched.

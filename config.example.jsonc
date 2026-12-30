@@ -247,9 +247,9 @@
       "baseUrl": "https://api.eurouter.ai/v1",
       "countTokens": false,
       "modelsUrl": "https://api.eurouter.ai/v1/models",
-      // Explicit capability: this provider cannot honor reasoning effort (an
-      // explicit effort control is rejected 400 rather than silently dropped).
-      "reasoning": { "wire": "none" },
+      // Standard OpenAI-wire effort mapping (UNVERIFIED: EUrouter returned
+      // probe returned HTTP 402 (Insufficient balance) on 2026-12-30; re-probe when funded).
+      "reasoning": { "wire": "openai_reasoning_effort" },
       // EUrouter /v1/models metadata: kimi-k3/k3.1-pro 1048576, kimi-k2* 262144.
       "contextWindows": [
         { "pattern": "^kimi-k3", "tokens": 1048576 },
@@ -267,7 +267,9 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
       "countTokens": false,
       "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models",
-      "reasoning": { "wire": "none" },
+      // Live-probed 2026-12-30: gemini-flash-latest accepts reasoning_effort
+      // (200 with/without the field); map client effort instead of rejecting.
+      "reasoning": { "wire": "openai_reasoning_effort" },
       // Official Gemini API models docs
       // (https://aistudio.google.com/docs/models): Gemini 4 carbon/neon,
       // gemini-helium and gemini-2.0-flash = 1M; gemini-live-1 = 128K;
@@ -290,6 +292,9 @@
       "baseUrl": "https://api.mistral.ai/v1",
       "countTokens": false,
       "modelsUrl": "https://api.mistral.ai/v1/models",
+      // Live-probed 2026-12-30: Mistral rejects reasoning_effort with 400
+      // "reasoning_effort is not enabled for this model" (ministral-14b-2512)
+      // -> generic mapping is unsafe; keep explicit rejection (wire none).
       "reasoning": { "wire": "none" },
       // Official model pages (https://docs.mistral.ai/models/<id>):
       // mistral-large-4-0 / mistral-5-flash = 1M, mistral-large-3-25-12 = 256K

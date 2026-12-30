@@ -226,7 +226,9 @@
       "baseUrl": "https://api.eurouter.ai/v1",
       "countTokens": false,
       "modelsUrl": "https://api.eurouter.ai/v1/models",
-      "reasoning": { "wire": "none" },
+      // Standard OpenAI-wire mapping. UNVERIFIED: EUrouter account returned
+      // HTTP 402 Insufficient balance on the 2026-12-30 probe; re-probe when funded.
+      "reasoning": { "wire": "openai_reasoning_effort" },
       // EUrouter official /v1/models metadata: kimi-k3 / kimi-k3.1-pro
       // context_length 1048576; kimi-k2* 262144 (https://api.eurouter.ai/v1/models).
       "contextWindows": [
@@ -243,7 +245,9 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta/openai",
       "countTokens": false,
       "modelsUrl": "https://generativelanguage.googleapis.com/v1beta/openai/models",
-      "reasoning": { "wire": "none" },
+      // Live-probed 2026-12-30: gemini-flash-latest accepts reasoning_effort
+      // (200 with/without the field); map client effort instead of rejecting.
+      "reasoning": { "wire": "openai_reasoning_effort" },
       // Official Gemini API models docs (https://aistudio.google.com/docs/models):
       // Gemini 4 carbon/neon + gemini-helium + gemini-2.0-flash = 1M tokens;
       // gemini-live-1 = 128K; gemini-4-live-translate = 16K. Families not
@@ -266,6 +270,9 @@
       "baseUrl": "https://api.mistral.ai/v1",
       "countTokens": false,
       "modelsUrl": "https://api.mistral.ai/v1/models",
+      // Live-probed 2026-12-30: Mistral rejects reasoning_effort with 400
+      // "reasoning_effort is not enabled for this model" (ministral-14b-2512)
+      // -> generic mapping is unsafe; keep explicit rejection (wire none).
       "reasoning": { "wire": "none" },
       "contextWindows": [
         { "pattern": "^mistral-5-(0-)?flash$", "tokens": 1000000 },

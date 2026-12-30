@@ -267,7 +267,7 @@ describe("R1 contract — production declaration + example shape", () => {
     expect(example.providers.external["deepseek-max"]?.cloneOf).toBe("deepseek");
     expect(example.providers.external["deepseek-max"]?.reasoning?.defaultEffort).toBe("max");
     expect(example.providers.external.deepseek?.reasoning?.wire).toBe("anthropic_reasoning_effort");
-    expect(example.providers.external.eurouter?.reasoning?.wire).toBe("none");
+    expect(example.providers.external.eurouter?.reasoning?.wire).toBe("openai_reasoning_effort");
     // Inbound key object shape (label + keyFile) with env path interpolation.
     expect(example.inboundAuth.keys[0]).toEqual({
       label: "owner",
