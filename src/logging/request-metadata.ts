@@ -23,6 +23,9 @@
  * request/latency/failover metrics once and enqueues a failure metadata row
  * (status/error class, null usage/TTFB) when persistence is enabled.
  */
+
+import { parseCanonicalId } from "../model/canonical-id.ts";
+import { VIRTUAL_PROVIDER } from "../router.ts";
 import {
   type AnthropicMessageBody,
   AnthropicStreamAccumulator,
@@ -136,10 +139,35 @@ function providerLabel(input: RequestMetadataInput, model: string): string {
   return dot > 0 ? model.slice(0, dot) : "unknown";
 }
 
-/** Metrics labels (provider/model) from the metadata input. */
-function metricsLabels(input: RequestMetadataInput): { provider: string; model: string } {
+/**
+ * Virtual tier name for an input: the explicit tier, else derived from a
+ * virtual canonical requested model id, else undefined (metrics default to
+ * "direct").
+ */
+function tierLabel(input: RequestMetadataInput): string | undefined {
+  if (input.tier !== undefined && input.tier !== "") return input.tier;
+  try {
+    const parsed = parseCanonicalId(input.modelRequested);
+    return parsed.provider === VIRTUAL_PROVIDER ? parsed.nativeModelId : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Metrics labels (provider/model/key_label/tier) from the metadata input. */
+function metricsLabels(input: RequestMetadataInput): {
+  provider: string;
+  model: string;
+  keyLabel: string;
+  tier: string | undefined;
+} {
   const model = input.modelServed ?? input.modelRequested;
-  return { provider: providerLabel(input, model), model };
+  return {
+    provider: providerLabel(input, model),
+    model,
+    keyLabel: input.callerKeyLabel,
+    tier: tierLabel(input),
+  };
 }
 
 /** Safe optional-method calls so minimal test stubs never break a response. */
@@ -197,7 +225,7 @@ function buildRecord(
     modelRequested: input.modelRequested,
     modelServed: input.modelServed ?? null,
     provider: providerLabel(input, input.modelServed ?? input.modelRequested),
-    tier: input.tier ?? null,
+    tier: tierLabel(input) ?? null,
     status: overrides.status,
     errorClass: overrides.errorClass ?? null,
     requestedEffort: input.requestedEffort ?? null,
@@ -235,6 +263,8 @@ export function recordFailedMetadata(
   metricsRegistry.observeRequest({
     provider: labels.provider,
     model: labels.model,
+    keyLabel: labels.keyLabel,
+    tier: labels.tier,
     status,
     failoverAttempts: input.failoverAttempts,
     ...(latencyMs !== undefined ? { latencyMs } : {}),
@@ -263,6 +293,8 @@ function recordSuccess(
   metricsRegistry.observeRequest({
     provider: labels.provider,
     model: labels.model,
+    keyLabel: labels.keyLabel,
+    tier: labels.tier,
     status,
     latencyMs,
     ...(ttfbMs !== undefined ? { ttfbMs } : {}),
@@ -272,6 +304,8 @@ function recordSuccess(
     metricsRegistry.observeTokens({
       provider: labels.provider,
       model: labels.model,
+      keyLabel: labels.keyLabel,
+      tier: labels.tier,
       inputTokens: usage.inputTokens ?? undefined,
       outputTokens: usage.outputTokens ?? undefined,
       cacheReadTokens: usage.cacheReadTokens ?? undefined,

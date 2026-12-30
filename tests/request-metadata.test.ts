@@ -190,7 +190,12 @@ function captureCtx(over: Partial<CaptureContext> = {}): CaptureContext {
 }
 
 function serverConfig(
-  over: { logging?: Record<string, unknown>; keys?: unknown[]; chatEnabled?: boolean } = {},
+  over: {
+    logging?: Record<string, unknown>;
+    keys?: unknown[];
+    chatEnabled?: boolean;
+    virtualModels?: Record<string, readonly string[]>;
+  } = {},
 ): ProxyConfig {
   return validateConfig({
     server: { host: "127.0.0.1", port: 8787 },
@@ -219,6 +224,7 @@ function serverConfig(
       sessionDir: "sessions",
       ...(over.logging ?? {}),
     },
+    ...(over.virtualModels !== undefined ? { virtualModels: over.virtualModels } : {}),
     chatPage: { enabled: over.chatEnabled ?? true },
   });
 }
@@ -414,16 +420,16 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
 
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200"} 1',
+      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="key-a",tier="opus-like"} 1',
     );
     expect(text).toContain(
-      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 19',
+      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="opus-like"} 19',
     );
     expect(text).toContain(
-      'ccpp_tokens_output_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 7',
+      'ccpp_tokens_output_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="opus-like"} 7',
     );
     expect(text).toContain(
-      'ccpp_tokens_thinking_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 0',
+      'ccpp_tokens_thinking_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="opus-like"} 0',
     );
     expect(text).toContain("ccpp_ttfb_ms_count 1");
     expect(text).toContain("ccpp_request_latency_ms_count 1");
@@ -458,7 +464,7 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
     expect(JSON.stringify(row)).not.toContain("Hello");
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 19',
+      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="direct"} 19',
     );
     expect(text).toContain("ccpp_ttfb_ms_count 1");
     await store.close();
@@ -507,10 +513,10 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
     expect(JSON.stringify(row)).not.toContain("TOP-SECRET-CONTENT");
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_tokens_cache_read_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 901',
+      'ccpp_tokens_cache_read_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="direct"} 901',
     );
     expect(text).toContain(
-      'ccpp_tokens_thinking_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 9',
+      'ccpp_tokens_thinking_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="direct"} 9',
     );
     await store.close();
   });
@@ -552,6 +558,34 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
     expect(row?.servingKeyLabel).toBeNull();
     expect(row?.provider).toBe("deepseek");
     expect(JSON.stringify(row)).not.toContain("TOP-SECRET-JSON");
+    await store.close();
+  });
+
+  test("derives tier from a virtual requested model and passes caller key label to metrics", async () => {
+    const store = makeStore();
+    const body = readFixtureText("anthropic-text.json");
+    const out = observeInferenceResponse(
+      store,
+      jsonResponse(body),
+      input({
+        requestId: "req-tier-derived",
+        callerKeyLabel: "caller-z",
+        modelRequested: "virtual.anthropic.global.opus-like",
+        modelServed: DEEPSEEK_MODEL,
+        tier: undefined,
+      }),
+    );
+    await out.text();
+    const rows = await metadataRows(store);
+    expect(rows[0]?.tier).toBe("opus-like");
+    const text = metricsRegistry.render();
+    expect(text).toContain(
+      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="caller-z",tier="opus-like"} 1',
+    );
+    expect(text).toContain(
+      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="caller-z",tier="opus-like"} 19',
+    );
+    expect(text).toContain("ccpp_ttfb_ms_count 1");
     await store.close();
   });
 
@@ -601,7 +635,7 @@ describe("observeInferenceResponse — success (capture off, logging enabled)", 
       expect(row.status).toBe(200);
     }
     const text = metricsRegistry.render();
-    expect(text).toContain('status="200"} 2');
+    expect(text).toContain('status="200",key_label="key-a",tier="direct"} 2');
     expect(text).not.toContain("ccpp_tokens_input_total{");
     expect(text).toContain("ccpp_ttfb_ms_count 0");
     await store.close();
@@ -693,7 +727,7 @@ describe("observeInferenceResponse — cancellation and errors", () => {
     expect(rows[0]?.outputTokens).toBeNull();
     expect(typeof rows[0]?.ttfbMs).toBe("number");
     const text = metricsRegistry.render();
-    expect(text).toContain('status="200"} 1');
+    expect(text).toContain('status="200",key_label="key-a",tier="direct"} 1');
     expect(text).toContain("ccpp_ttfb_ms_count 1");
     await store.close();
   });
@@ -801,7 +835,7 @@ describe("observeInferenceResponse — cancellation and errors", () => {
     expect(preRow?.inputTokens).toBeNull();
     expect(preRow?.ttfbMs).toBeNull();
     const text = metricsRegistry.render();
-    expect(text).toContain('status="200"} 2');
+    expect(text).toContain('status="200",key_label="key-a",tier="direct"} 2');
     await store.close();
   });
 });
@@ -842,7 +876,7 @@ describe("recordFailedMetadata", () => {
 
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429"} 1',
+      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429",key_label="key-a",tier="direct"} 1',
     );
     expect(text).toContain("ccpp_request_latency_ms_sum 42");
     expect(text).toContain("ccpp_request_latency_ms_count 1");
@@ -861,6 +895,27 @@ describe("recordFailedMetadata", () => {
     expect(row2?.latencyMs).toBeNull();
     expect(metricsRegistry.render()).toContain("ccpp_request_latency_ms_count 1");
     await store.close();
+  });
+
+  test("failed request carries key_label and derives virtual tier; ttfb is absent", () => {
+    recordFailedMetadata(
+      undefined,
+      input({
+        requestId: "req-fail-tier",
+        callerKeyLabel: "caller-fail",
+        modelRequested: "virtual.anthropic.global.opus-like",
+        modelServed: undefined,
+        provider: "deepseek",
+      }),
+      503,
+      "network",
+      12,
+    );
+    const text = metricsRegistry.render();
+    expect(text).toContain(
+      'ccpp_requests_total{provider="deepseek",model="virtual.anthropic.global.opus-like",status="503",key_label="caller-fail",tier="opus-like"} 1',
+    );
+    expect(text).toContain("ccpp_ttfb_ms_count 0");
   });
 
   test("store undefined / logging disabled: metrics once, no persistence", async () => {
@@ -890,10 +945,10 @@ describe("recordFailedMetadata", () => {
     );
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="400"} 1',
+      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="400",key_label="key-a",tier="direct"} 1',
     );
     expect(text).toContain(
-      'ccpp_requests_total{provider="unknown",model="bare-model",status="503"} 1',
+      'ccpp_requests_total{provider="unknown",model="bare-model",status="503",key_label="key-a",tier="direct"} 1',
     );
 
     const disabled = new LogStore(logConfig({ enabled: false }), { writerMode: "inline" });
@@ -901,7 +956,7 @@ describe("recordFailedMetadata", () => {
     expect(
       (await disabled.listRequestMetadata({ days: 7, limit: 100, offset: 0 })).rows,
     ).toHaveLength(0);
-    expect(metricsRegistry.render()).toContain('status="502"} 1');
+    expect(metricsRegistry.render()).toContain('status="502",key_label="key-a",tier="direct"} 1');
     await disabled.close();
   });
 });
@@ -925,10 +980,10 @@ describe("logging disabled", () => {
     ).toHaveLength(0);
     const text = metricsRegistry.render();
     expect(text).toContain(
-      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200"} 1',
+      'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="key-a",tier="direct"} 1',
     );
     expect(text).toContain(
-      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 19',
+      'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="key-a",tier="direct"} 19',
     );
     expect(text).toContain("ccpp_ttfb_ms_count 1");
     await disabled.close();
@@ -971,7 +1026,7 @@ describe("capture integration (single tee)", () => {
     expect(rec.turns[0]?.usage.cacheCreationTokens).toBe(0);
     expect(rec.prompts).toHaveLength(0);
     const text = metricsRegistry.render();
-    expect(text).toContain('status="200"} 1');
+    expect(text).toContain('status="200",key_label="key-a",tier="direct"} 1');
     expect(text).toContain("ccpp_ttfb_ms_count 1");
     expect(text).toContain("ccpp_request_latency_ms_count 1");
   });
@@ -1003,7 +1058,7 @@ describe("capture integration (single tee)", () => {
     expect(turns).toHaveLength(1);
     expect(turns[0]?.inputTokens).toBe(19);
     const text = metricsRegistry.render();
-    expect(text).toContain('status="200"} 1');
+    expect(text).toContain('status="200",key_label="key-a",tier="direct"} 1');
     expect(text.split("\n").find((l) => l.startsWith("ccpp_tokens_input_total{"))).toContain(
       "} 19",
     );
@@ -1031,7 +1086,7 @@ describe("capture integration (single tee)", () => {
     await waitFor(() => rec.metaCalls === 1);
     expect(rec.turnCalls).toBe(0);
     expect(rec.metaCalls).toBe(1);
-    expect(metricsRegistry.render()).toContain('status="200"} 1');
+    expect(metricsRegistry.render()).toContain('status="200",key_label="key-a",tier="direct"} 1');
   });
 
   test("capture failures are logged, never reject or disturb metadata/metrics", async () => {
@@ -1060,7 +1115,7 @@ describe("capture integration (single tee)", () => {
       expect(
         warn.mock.calls.some((c) => String(c[0]).includes("log capture failed (non-streaming)")),
       ).toBe(true);
-      expect(metricsRegistry.render()).toContain('status="200"} 2');
+      expect(metricsRegistry.render()).toContain('status="200",key_label="key-a",tier="direct"} 2');
     } finally {
       warn.mockRestore();
     }
@@ -1129,10 +1184,52 @@ describe("server dispatch metadata (single metrics owner)", () => {
 
       const text = metricsRegistry.render();
       expect(text).toContain(
-        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200"} 1',
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="caller-a",tier="direct"} 1',
       );
       expect(text).toContain(
-        'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash"} 37',
+        'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="caller-a",tier="direct"} 37',
+      );
+      expect(text).toContain("ccpp_ttfb_ms_count 1");
+    } finally {
+      mock.restore();
+      await store.close();
+    }
+  });
+
+  test("virtual tier dispatch records the tier name and caller key label on /metrics", async () => {
+    const config = serverConfig({
+      virtualModels: { "opus-like": [DEEPSEEK_MODEL] },
+    });
+    const store = makeStore();
+    const handler = createDualHandler(() => runtimeFor(config, store));
+    const mock = installFetchMock({
+      text: readFixtureText("anthropic-text.json"),
+      headers: { "content-type": "application/json" },
+    });
+    try {
+      const res = await handler(
+        post(
+          "/v1/messages",
+          {
+            model: "virtual.anthropic.global.opus-like",
+            max_tokens: 16,
+            messages: [{ role: "user", content: "hi" }],
+          },
+          KEY,
+          { "x-claude-code-session-id": "sess-tier-metrics" },
+        ),
+      );
+      expect(res.status).toBe(200);
+      await res.json();
+      const rows = await metadataRows(store);
+      expect(rows[0]?.tier).toBe("opus-like");
+      expect(rows[0]?.callerKeyLabel).toBe("caller-a");
+      const text = metricsRegistry.render();
+      expect(text).toContain(
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="caller-a",tier="opus-like"} 1',
+      );
+      expect(text).toContain(
+        'ccpp_tokens_input_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",key_label="caller-a",tier="opus-like"} 19',
       );
       expect(text).toContain("ccpp_ttfb_ms_count 1");
     } finally {
@@ -1221,7 +1318,7 @@ describe("server dispatch metadata (single metrics owner)", () => {
       expect(turns).toHaveLength(1);
       const text = metricsRegistry.render();
       expect(text).toContain(
-        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200"} 1',
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="200",key_label="caller-a",tier="direct"} 1',
       );
       expect(text.split("\n").find((l) => l.startsWith("ccpp_tokens_input_total{"))).toContain(
         "} 19",
@@ -1263,7 +1360,9 @@ describe("server dispatch metadata (single metrics owner)", () => {
       expect(rows[0]?.modelRequested).toBe(DEEPSEEK_MODEL);
       expect(rows[0]?.translationPath).toBe("passthrough");
       expect(rows[0]?.status).toBe(200);
-      expect(metricsRegistry.render()).toContain('status="200"} 1');
+      expect(metricsRegistry.render()).toContain(
+        'status="200",key_label="admin-a",tier="direct"} 1',
+      );
     } finally {
       mock.restore();
       await store.close();
@@ -1296,7 +1395,7 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(typeof rows[0]?.latencyMs).toBe("number");
       const text = metricsRegistry.render();
       expect(text).toContain(
-        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429"} 1',
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429",key_label="caller-a",tier="direct"} 1',
       );
       expect(text).not.toContain("ccpp_tokens_input_total{");
     } finally {
@@ -1326,7 +1425,7 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(rows.every((r) => r.status === 429 && r.errorClass === "rate_limit")).toBe(true);
       const text = metricsRegistry.render();
       expect(text).toContain(
-        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429"} 2',
+        'ccpp_requests_total{provider="deepseek",model="deepseek.anthropic.global.deepseek-flash",status="429",key_label="caller-a",tier="direct"} 2',
       );
     } finally {
       mock.restore();
@@ -1358,7 +1457,7 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(rows[0]?.callerKeyLabel).toBe("limited");
       expect(rows[0]?.inputTokens).toBeNull();
       expect(metricsRegistry.render()).toContain(
-        'ccpp_requests_total{provider="unknown",model="unknown",status="413"} 1',
+        'ccpp_requests_total{provider="unknown",model="unknown",status="413",key_label="limited",tier="direct"} 1',
       );
     } finally {
       mock.restore();
@@ -1395,8 +1494,8 @@ describe("server dispatch failures — status/error_class mapping + metrics once
     expect(byStatus.get(504)?.errorClass).toBe("network");
     expect(byStatus.get(502)?.errorClass).toBe("network");
     const text = metricsRegistry.render();
-    expect(text).toContain('status="504"} 1');
-    expect(text).toContain('status="502"} 1');
+    expect(text).toContain('status="504",key_label="caller-a",tier="direct"} 1');
+    expect(text).toContain('status="502",key_label="caller-a",tier="direct"} 1');
     await store.close();
   });
 
@@ -1421,7 +1520,9 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(rows[0]?.status).toBe(400);
       expect(rows[0]?.errorClass).toBeNull();
       expect(rows[0]?.modelRequested).toBe(DEEPSEEK_MODEL);
-      expect(metricsRegistry.render()).toContain('status="400"} 1');
+      expect(metricsRegistry.render()).toContain(
+        'status="400",key_label="caller-a",tier="direct"} 1',
+      );
     } finally {
       mock.restore();
       await store.close();
@@ -1450,7 +1551,9 @@ describe("server dispatch failures — status/error_class mapping + metrics once
       expect(rows).toHaveLength(1);
       expect(rows[0]?.status).toBe(404);
       expect(rows[0]?.errorClass).toBeNull();
-      expect(metricsRegistry.render()).toContain('status="404"} 1');
+      expect(metricsRegistry.render()).toContain(
+        'status="404",key_label="admin-a",tier="direct"} 1',
+      );
     } finally {
       await store.close();
     }
@@ -1475,7 +1578,7 @@ describe("server dispatch failures — status/error_class mapping + metrics once
     const rows = await metadataRows(store, 0);
     expect(rows).toHaveLength(0);
     expect(metricsRegistry.render()).toContain(
-      'ccpp_requests_total{provider="unknown",model="unknown",status="401"} 1',
+      'ccpp_requests_total{provider="unknown",model="unknown",status="401",key_label="unknown",tier="direct"} 1',
     );
 
     // Non-inference route: no request metric and no metadata row.

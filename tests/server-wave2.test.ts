@@ -559,11 +559,11 @@ describe("inference dispatch wiring", () => {
       await store.flush();
 
       const text = metricsRegistry.render();
-      expect(text).toContain(
-        'ccpp_requests_total{provider="bedrock",model="bedrock.converse.us.amazon.nova-lite-v1:0",status="200"} 1',
+      expect(text).toMatch(
+        /ccpp_requests_total\{provider="bedrock",model="bedrock\.converse\.us\.amazon\.nova-lite-v1:0",status="200",key_label="key-[0-9a-f]{8}",tier="direct"\} 1/,
       );
-      expect(text).toContain(
-        'ccpp_tokens_input_total{provider="bedrock",model="bedrock.converse.us.amazon.nova-lite-v1:0"}',
+      expect(text).toMatch(
+        /ccpp_tokens_input_total\{provider="bedrock",model="bedrock\.converse\.us\.amazon\.nova-lite-v1:0",key_label="key-[0-9a-f]{8}",tier="direct"\}/,
       );
 
       // The captured turn carried the inbound telemetry enums.

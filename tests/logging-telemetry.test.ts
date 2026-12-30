@@ -29,6 +29,7 @@ import { IndexDb, type TurnRow } from "../src/logging/index-db.ts";
 import { LogStore, type TurnRecord } from "../src/logging/log-store.ts";
 import type { TurnOptimizerStats } from "../src/logging/log-types.ts";
 import {
+  MAX_KEY_TIER_LABELS,
   MAX_MODEL_LABELS,
   MetricsRegistry,
   resetMetricsRegistryForTests,
@@ -785,11 +786,14 @@ describe("MetricsRegistry", () => {
       provider: "meta",
       model: 'meta.anthropic.global.muse-"ember"',
       status: 200,
+      keyLabel: "key-a",
+      tier: "opus-like",
       inputTokens: 16,
       outputTokens: 59,
       cacheReadTokens: 0,
       thinkingTokens: 50,
       latencyMs: 123,
+      ttfbMs: 42,
       failoverAttempts: 2,
     });
     registry.observeRequest({ provider: "meta", model: "x", status: 429, latencyMs: 5 });
@@ -797,17 +801,24 @@ describe("MetricsRegistry", () => {
     expect(text).toContain("# HELP ccpp_requests_total");
     expect(text).toContain("# TYPE ccpp_requests_total counter");
     expect(text).toContain(
-      'ccpp_requests_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\"",status="200"} 1',
+      'ccpp_requests_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\"",status="200",key_label="key-a",tier="opus-like"} 1',
     );
-    expect(text).toContain('ccpp_requests_total{provider="meta",model="x",status="429"} 1');
     expect(text).toContain(
-      'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\""} 50',
+      'ccpp_requests_total{provider="meta",model="x",status="429",key_label="unknown",tier="direct"} 1',
+    );
+    expect(text).toContain(
+      'ccpp_tokens_input_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\"",key_label="key-a",tier="opus-like"} 16',
+    );
+    expect(text).toContain(
+      'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\"",key_label="key-a",tier="opus-like"} 50',
     );
     expect(text).toContain(
       'ccpp_failover_attempts_total{provider="meta",model="meta.anthropic.global.muse-\\"ember\\""} 2',
     );
     expect(text).toContain("ccpp_request_latency_ms_sum 128");
     expect(text).toContain("ccpp_request_latency_ms_count 2");
+    expect(text).toContain("ccpp_ttfb_ms_sum 42");
+    expect(text).toContain("ccpp_ttfb_ms_count 1");
     expect(text).toContain("ccpp_cooldown_keys 3");
     expect(text.endsWith("\n")).toBe(true);
   });
@@ -816,11 +827,88 @@ describe("MetricsRegistry", () => {
     const registry = new MetricsRegistry();
     registry.observeRequest({ status: 500 });
     expect(registry.render()).toContain(
-      'ccpp_requests_total{provider="unknown",model="unknown",status="500"} 1',
+      'ccpp_requests_total{provider="unknown",model="unknown",status="500",key_label="unknown",tier="direct"} 1',
     );
     registry.reset();
     expect(registry.render()).not.toContain('status="500"');
     expect(registry.render()).toContain("ccpp_request_latency_ms_count 0");
+    expect(registry.render()).toContain("ccpp_ttfb_ms_sum 0");
+    expect(registry.render()).toContain("ccpp_ttfb_ms_count 0");
+  });
+
+  test("key_label/tier default to unknown/direct when absent or empty", () => {
+    const registry = new MetricsRegistry();
+    registry.observeRequest({ provider: "p", model: "m", status: 200 });
+    registry.observeTurn({
+      provider: "p",
+      model: "m",
+      status: 200,
+      keyLabel: "",
+      tier: "",
+    });
+    const text = registry.render();
+    expect(text).toContain(
+      'ccpp_requests_total{provider="p",model="m",status="200",key_label="unknown",tier="direct"} 2',
+    );
+    expect(text).toContain(
+      'ccpp_tokens_input_total{provider="p",model="m",key_label="unknown",tier="direct"} 0',
+    );
+  });
+
+  test("key_label/tier are sanitized, escaped and length-bounded", () => {
+    const registry = new MetricsRegistry();
+    registry.observeRequest({
+      provider: "p",
+      model: "quoted",
+      status: 200,
+      keyLabel: 'k"q',
+      tier: "t\\s",
+    });
+    registry.observeRequest({
+      provider: "p",
+      model: "ctrl",
+      status: 200,
+      keyLabel: "k\nl\tm",
+      tier: "t".repeat(300),
+    });
+    const text = registry.render();
+    const lines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
+    expect(lines).toContain(
+      'ccpp_requests_total{provider="p",model="quoted",status="200",key_label="k\\"q",tier="t\\\\s"} 1',
+    );
+    const ctrlLine = lines.find((l) => l.includes('model="ctrl"')) ?? "";
+    expect(ctrlLine).toContain('key_label="k_l_m"');
+    const tierMatch = /tier="([^"]*)"/.exec(ctrlLine);
+    expect(tierMatch?.[1]?.length).toBe(128);
+  });
+
+  test("ttfb count/sum skip absent, non-finite and negative values; zero counts", () => {
+    const registry = new MetricsRegistry();
+    registry.observeRequest({ provider: "p", model: "m", status: 200 });
+    registry.observeRequest({ provider: "p", model: "m", status: 200, ttfbMs: Number.NaN });
+    registry.observeRequest({
+      provider: "p",
+      model: "m",
+      status: 200,
+      ttfbMs: Number.POSITIVE_INFINITY,
+    });
+    registry.observeRequest({ provider: "p", model: "m", status: 200, ttfbMs: -3 });
+    let text = registry.render();
+    expect(text).toContain("ccpp_ttfb_ms_sum 0");
+    expect(text).toContain("ccpp_ttfb_ms_count 0");
+    registry.observeRequest({ provider: "p", model: "m", status: 200, ttfbMs: 0 });
+    registry.observeRequest({ provider: "p", model: "m", status: 200, ttfbMs: 12.5 });
+    text = registry.render();
+    expect(text).toContain("ccpp_ttfb_ms_sum 12.5");
+    expect(text).toContain("ccpp_ttfb_ms_count 2");
+    expect(text).toContain("# HELP ccpp_ttfb_ms_sum");
+    expect(text).toContain("# TYPE ccpp_ttfb_ms_sum counter");
+    expect(text).toContain("# HELP ccpp_ttfb_ms_count");
+    expect(text).toContain("# TYPE ccpp_ttfb_ms_count counter");
+    registry.reset();
+    text = registry.render();
+    expect(text).toContain("ccpp_ttfb_ms_sum 0");
+    expect(text).toContain("ccpp_ttfb_ms_count 0");
   });
 
   test("latency count/sum skip absent, non-finite and negative latencies", () => {
@@ -858,12 +946,12 @@ describe("MetricsRegistry", () => {
     const requestLines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
     expect(requestLines).toHaveLength(MAX_MODEL_LABELS);
     expect(requestLines).toContain(
-      'ccpp_requests_total{provider="prov-0",model="model-0",status="404"} 2',
+      'ccpp_requests_total{provider="prov-0",model="model-0",status="404",key_label="unknown",tier="direct"} 2',
     );
     const overflowCount = total - (MAX_MODEL_LABELS - 1);
     const overflowLine = requestLines.find((l) => l.includes('model="other"'));
     expect(overflowLine).toBe(
-      `ccpp_requests_total{provider="other",model="other",status="404"} ${overflowCount}`,
+      `ccpp_requests_total{provider="other",model="other",status="404",key_label="unknown",tier="direct"} ${overflowCount}`,
     );
     // Token and failover families share the same admission decision/cap.
     expect(text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"))).toHaveLength(
@@ -878,6 +966,127 @@ describe("MetricsRegistry", () => {
     expect(registry.render()).not.toContain('model="other"');
   });
 
+  test("caps distinct (key_label, tier) pairs per family at 100; overflow is other/other", () => {
+    expect(MAX_KEY_TIER_LABELS).toBe(100);
+    const registry = new MetricsRegistry();
+    const total = MAX_KEY_TIER_LABELS + 30;
+    for (let i = 0; i < total; i++) {
+      registry.observeTurn({
+        provider: "p",
+        model: "m",
+        status: 200,
+        keyLabel: `key-${i}`,
+        tier: "tier-a",
+        inputTokens: 1,
+      });
+    }
+    // An already-admitted pair keeps its own labels after the cap is reached.
+    registry.observeRequest({
+      provider: "p",
+      model: "m",
+      status: 200,
+      keyLabel: "key-0",
+      tier: "tier-a",
+    });
+    const text = registry.render();
+    const requestLines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
+    expect(requestLines).toHaveLength(MAX_KEY_TIER_LABELS);
+    expect(requestLines).toContain(
+      'ccpp_requests_total{provider="p",model="m",status="200",key_label="key-0",tier="tier-a"} 2',
+    );
+    const overflowCount = total - (MAX_KEY_TIER_LABELS - 1);
+    expect(requestLines.find((l) => l.includes('key_label="other"'))).toBe(
+      `ccpp_requests_total{provider="p",model="m",status="200",key_label="other",tier="other"} ${overflowCount}`,
+    );
+    const tokenLines = text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"));
+    expect(tokenLines).toHaveLength(MAX_KEY_TIER_LABELS);
+    expect(tokenLines).toContain(
+      'ccpp_tokens_input_total{provider="p",model="m",key_label="key-0",tier="tier-a"} 1',
+    );
+    expect(tokenLines.find((l) => l.includes('key_label="other"'))).toBe(
+      `ccpp_tokens_input_total{provider="p",model="m",key_label="other",tier="other"} ${overflowCount}`,
+    );
+  });
+
+  test("(key_label, tier) cap is enforced per family (token-only traffic bounded too)", () => {
+    const registry = new MetricsRegistry();
+    const total = MAX_KEY_TIER_LABELS + 5;
+    for (let i = 0; i < total; i++) {
+      registry.observeTokens({
+        provider: "p",
+        model: "m",
+        keyLabel: `key-${i}`,
+        tier: "direct",
+        inputTokens: 2,
+      });
+    }
+    const text = registry.render();
+    expect(text).not.toContain("ccpp_requests_total{");
+    const tokenLines = text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"));
+    expect(tokenLines).toHaveLength(MAX_KEY_TIER_LABELS);
+    expect(tokenLines.find((l) => l.includes('key_label="other"'))).toBe(
+      `ccpp_tokens_input_total{provider="p",model="m",key_label="other",tier="other"} ${(total - (MAX_KEY_TIER_LABELS - 1)) * 2}`,
+    );
+    // reset clears the key/tier admission sets too.
+    registry.reset();
+    registry.observeTokens({
+      provider: "p",
+      model: "m",
+      keyLabel: "fresh",
+      tier: "direct",
+      inputTokens: 1,
+    });
+    const after = registry.render();
+    expect(after).toContain(
+      'ccpp_tokens_input_total{provider="p",model="m",key_label="fresh",tier="direct"} 1',
+    );
+    expect(after).not.toContain('key_label="other"');
+  });
+
+  test("provider/model and key/tier caps combine; both dimensions can collapse", () => {
+    const registry = new MetricsRegistry();
+    const total = MAX_MODEL_LABELS + 30;
+    for (let i = 0; i < total; i++) {
+      registry.observeTurn({
+        provider: `prov-${i}`,
+        model: `model-${i}`,
+        status: 200,
+        keyLabel: `key-${i}`,
+        tier: "tier-a",
+        inputTokens: 1,
+        failoverAttempts: 1,
+      });
+    }
+    const text = registry.render();
+    const requestLines = text.split("\n").filter((l) => l.startsWith("ccpp_requests_total{"));
+    // 99 pairs admit both dimensions, 100 admit the model + key/tier overflow,
+    // and the rest collapse in both dimensions into one series.
+    expect(requestLines).toHaveLength(MAX_MODEL_LABELS);
+    const bothOverflow = total - (MAX_MODEL_LABELS - 1);
+    expect(requestLines).toContain(
+      `ccpp_requests_total{provider="other",model="other",status="200",key_label="other",tier="other"} ${bothOverflow}`,
+    );
+    expect(requestLines).toContain(
+      'ccpp_requests_total{provider="prov-150",model="model-150",status="200",key_label="other",tier="other"} 1',
+    );
+    expect(requestLines).toContain(
+      'ccpp_requests_total{provider="prov-0",model="model-0",status="200",key_label="key-0",tier="tier-a"} 1',
+    );
+    const tokenLines = text.split("\n").filter((l) => l.startsWith("ccpp_tokens_input_total{"));
+    expect(tokenLines).toHaveLength(MAX_MODEL_LABELS);
+    expect(tokenLines).toContain(
+      `ccpp_tokens_input_total{provider="other",model="other",key_label="other",tier="other"} ${bothOverflow}`,
+    );
+    // Failover labels stay provider/model-only and share the model-dimension cap.
+    const failoverLines = text
+      .split("\n")
+      .filter((l) => l.startsWith("ccpp_failover_attempts_total{"));
+    expect(failoverLines).toHaveLength(MAX_MODEL_LABELS);
+    expect(failoverLines).toContain(
+      `ccpp_failover_attempts_total{provider="other",model="other"} ${bothOverflow}`,
+    );
+  });
+
   test("sanitizes control characters and bounds label length; statuses normalize", () => {
     const registry = new MetricsRegistry();
     registry.observeRequest({ provider: "p\n", model: "m".repeat(300), status: 200 });
@@ -887,7 +1096,9 @@ describe("MetricsRegistry", () => {
     expect(line).toContain('provider="p_"');
     const modelMatch = /model="([^"]*)"/.exec(line);
     expect(modelMatch?.[1]?.length).toBe(128);
-    expect(text).toContain('ccpp_requests_total{provider="unknown",model="unknown",status="0"} 1');
+    expect(text).toContain(
+      'ccpp_requests_total{provider="unknown",model="unknown",status="0",key_label="unknown",tier="direct"} 1',
+    );
   });
 
   test("captureTurn writes no metrics itself (single owner is the response observer)", async () => {

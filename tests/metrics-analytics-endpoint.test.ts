@@ -134,10 +134,13 @@ describe("GET /metrics", () => {
       provider: "meta",
       model: "meta.anthropic.global.muse-ember-1.1",
       status: 200,
+      keyLabel: "key-a",
+      tier: "haiku-like",
       inputTokens: 16,
       outputTokens: 59,
       thinkingTokens: 50,
       latencyMs: 10,
+      ttfbMs: 4,
     });
     const h = handler();
     expect((await h(req("/metrics", false))).status).toBe(401);
@@ -148,8 +151,13 @@ describe("GET /metrics", () => {
     const text = await res.text();
     expect(text).toContain("# TYPE ccpp_requests_total counter");
     expect(text).toContain(
-      'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-ember-1.1"} 50',
+      'ccpp_requests_total{provider="meta",model="meta.anthropic.global.muse-ember-1.1",status="200",key_label="key-a",tier="haiku-like"} 1',
     );
+    expect(text).toContain(
+      'ccpp_tokens_thinking_total{provider="meta",model="meta.anthropic.global.muse-ember-1.1",key_label="key-a",tier="haiku-like"} 50',
+    );
+    expect(text).toContain("ccpp_ttfb_ms_sum 4");
+    expect(text).toContain("ccpp_ttfb_ms_count 1");
     expect(text).toContain("ccpp_cooldown_keys 0");
   });
 

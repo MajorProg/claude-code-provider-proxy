@@ -13,12 +13,15 @@
  *     completion hook no longer observes metrics for messages/chat and turn
  *     capture no longer records tokens, so nothing is double-counted.
  *   - Label sets derive ONLY from observed traffic (provider × served model
- *     × HTTP status), sanitized + length-bounded, AND hard-capped: at most
- *     {@link MAX_MODEL_LABELS} distinct (provider, model) pairs are admitted
- *     (the overflow pair is the `other`/`other` bucket), so a client sending
- *     arbitrary requested model ids on the error path cannot grow the series
- *     set without bound. No prompt content, keys, or session ids ever become
- *     labels.
+ *     × HTTP status, plus the caller key LABEL and virtual tier name on the
+ *     request/token families), sanitized + length-bounded, AND hard-capped:
+ *     at most {@link MAX_MODEL_LABELS} distinct (provider, model) pairs
+ *     (shared across request/token/failover families) and, per request/token
+ *     family, at most {@link MAX_KEY_TIER_LABELS} distinct (key_label, tier)
+ *     pairs are admitted. Each overflow collapses to `other`/`other` — both
+ *     dimensions can collapse independently — so client-controlled labels
+ *     cannot grow the series set without bound. No prompt content, key
+ *     values, or session ids ever become labels.
  *   - Latency and TTFB are exported as global `_sum`/`_count` pairs (no
  *     labels) — per-label histograms would multiply series by every model.
  *     `_count` only counts observations that actually carried a finite,
@@ -40,13 +43,21 @@ const MAX_LABEL_LENGTH = 128;
  */
 export const MAX_MODEL_LABELS = 200;
 
+/**
+ * Hard ceiling on distinct (key_label, tier) pairs per request/token family.
+ * One slot is reserved for the overflow bucket, so at most
+ * `MAX_KEY_TIER_LABELS - 1` real pairs are admitted per family; any further
+ * pair collapses to `{keyLabel: "other", tier: "other"}`.
+ */
+export const MAX_KEY_TIER_LABELS = 100;
+
 /** Escape a label value per the Prometheus text exposition format. */
 function escapeLabelValue(value: string): string {
   return value.replace(/\\/g, "\\\\").replace(/"/g, '\\"').replace(/\n/g, "\\n");
 }
 
-/** Sanitize + bound a label value; empty becomes "unknown". */
-function sanitizeLabel(value: string | undefined): string {
+/** Sanitize + bound a label value; empty becomes the given fallback. */
+function sanitizeLabel(value: string | undefined, fallback = "unknown"): string {
   const raw = value ?? "";
   let cleaned = "";
   for (const ch of raw) {
@@ -54,7 +65,7 @@ function sanitizeLabel(value: string | undefined): string {
     cleaned += code < 32 || code === 127 ? "_" : ch;
     if (cleaned.length >= MAX_LABEL_LENGTH) break;
   }
-  return cleaned.length > 0 ? cleaned : "unknown";
+  return cleaned.length > 0 ? cleaned : fallback;
 }
 
 /** Finite, non-negative token/latency coercion (never NaN into a counter). */
@@ -73,7 +84,19 @@ interface ModelKey {
   readonly model: string;
 }
 
+interface KeyTier {
+  readonly keyLabel: string;
+  readonly tier: string;
+}
+
+interface RequestLabels extends ModelKey, KeyTier {
+  readonly status: string;
+}
+
+type SeriesLabels = ModelKey & KeyTier;
+
 const OVERFLOW_LABEL: ModelKey = { provider: "other", model: "other" };
+const OVERFLOW_KEY_TIER: KeyTier = { keyLabel: "other", tier: "other" };
 
 interface TokenCounters {
   input: number;
@@ -88,6 +111,10 @@ export interface MetricsObservation {
   readonly provider?: string | undefined;
   /** Served canonical model id (fallback: requested), or "unknown". */
   readonly model?: string | undefined;
+  /** Caller key LABEL (never the key value); defaults to "unknown". */
+  readonly keyLabel?: string | undefined;
+  /** Virtual tier name, or "direct" for a direct model; defaults to "direct". */
+  readonly tier?: string | undefined;
   /** HTTP status code of the inference response. */
   readonly status: number;
   readonly inputTokens?: number | undefined;
@@ -115,12 +142,16 @@ export interface MetricsObservation {
  */
 export class MetricsRegistry {
   readonly #requests = new Map<string, number>();
-  readonly #requestLabels = new Map<string, ModelKey & { status: string }>();
+  readonly #requestLabels = new Map<string, RequestLabels>();
   readonly #tokens = new Map<string, TokenCounters>();
-  readonly #tokenLabels = new Map<string, ModelKey>();
+  readonly #tokenLabels = new Map<string, SeriesLabels>();
   readonly #failovers = new Map<string, number>();
+  readonly #failoverLabels = new Map<string, ModelKey>();
   /** Admitted sanitized provider\0model keys (bounds cardinality). */
   readonly #labelKeys = new Set<string>();
+  /** Admitted sanitized key_label\0tier keys per request/token family. */
+  readonly #requestKeyTierKeys = new Set<string>();
+  readonly #tokenKeyTierKeys = new Set<string>();
   #latencySum = 0;
   #latencyCount = 0;
   #ttfbSum = 0;
@@ -137,7 +168,10 @@ export class MetricsRegistry {
     this.#tokens.clear();
     this.#tokenLabels.clear();
     this.#failovers.clear();
+    this.#failoverLabels.clear();
     this.#labelKeys.clear();
+    this.#requestKeyTierKeys.clear();
+    this.#tokenKeyTierKeys.clear();
     this.#latencySum = 0;
     this.#latencyCount = 0;
     this.#ttfbSum = 0;
@@ -152,7 +186,7 @@ export class MetricsRegistry {
    * the admission decision here (and reusing the returned pair for every
    * family) ensures request/token/failover series for the same model agree.
    */
-  #admitLabel(provider: string, model: string): ModelKey {
+  #admitModel(provider: string, model: string): ModelKey {
     const key = `${provider}\u0000${model}`;
     if (this.#labelKeys.has(key)) return { provider, model };
     if (this.#labelKeys.size >= MAX_MODEL_LABELS - 1) return OVERFLOW_LABEL;
@@ -161,18 +195,37 @@ export class MetricsRegistry {
   }
 
   /**
+   * Admit a sanitized (key_label, tier) pair into one family's bounded set, or
+   * collapse it to the shared overflow bucket once the cap is reached.
+   */
+  #admitKeyTier(keys: Set<string>, keyLabel: string, tier: string): KeyTier {
+    const key = `${keyLabel}\u0000${tier}`;
+    if (keys.has(key)) return { keyLabel, tier };
+    if (keys.size >= MAX_KEY_TIER_LABELS - 1) return OVERFLOW_KEY_TIER;
+    keys.add(key);
+    return { keyLabel, tier };
+  }
+
+  /**
    * Record one inference request completion: `ccpp_requests_total`,
    * latency sum/count, and failover attempts beyond the first.
    */
   observeRequest(obs: MetricsObservation): void {
-    const { provider, model } = this.#admitLabel(
+    const { provider, model } = this.#admitModel(
       sanitizeLabel(obs.provider),
       sanitizeLabel(obs.model),
     );
+    const { keyLabel, tier } = this.#admitKeyTier(
+      this.#requestKeyTierKeys,
+      sanitizeLabel(obs.keyLabel),
+      sanitizeLabel(obs.tier, "direct"),
+    );
     const status = sanitizeStatus(obs.status);
-    const key = `${provider}\u0000${model}\u0000${status}`;
+    const key = `${provider}\u0000${model}\u0000${status}\u0000${keyLabel}\u0000${tier}`;
     this.#requests.set(key, (this.#requests.get(key) ?? 0) + 1);
-    if (!this.#requestLabels.has(key)) this.#requestLabels.set(key, { provider, model, status });
+    if (!this.#requestLabels.has(key)) {
+      this.#requestLabels.set(key, { provider, model, status, keyLabel, tier });
+    }
     // Only a real latency observation moves the sum/count; an absent/NaN/negative
     // latency must not fabricate a 0ms observation.
     if (obs.latencyMs !== undefined && Number.isFinite(obs.latencyMs) && obs.latencyMs >= 0) {
@@ -187,7 +240,7 @@ export class MetricsRegistry {
     if (extra > 0) {
       const fkey = `${provider}\u0000${model}`;
       this.#failovers.set(fkey, (this.#failovers.get(fkey) ?? 0) + extra);
-      if (!this.#tokenLabels.has(fkey)) this.#tokenLabels.set(fkey, { provider, model });
+      if (!this.#failoverLabels.has(fkey)) this.#failoverLabels.set(fkey, { provider, model });
     }
   }
 
@@ -199,19 +252,31 @@ export class MetricsRegistry {
   observeTokens(
     obs: Pick<
       MetricsObservation,
-      "provider" | "model" | "inputTokens" | "outputTokens" | "cacheReadTokens" | "thinkingTokens"
+      | "provider"
+      | "model"
+      | "keyLabel"
+      | "tier"
+      | "inputTokens"
+      | "outputTokens"
+      | "cacheReadTokens"
+      | "thinkingTokens"
     >,
   ): void {
-    const { provider, model } = this.#admitLabel(
+    const { provider, model } = this.#admitModel(
       sanitizeLabel(obs.provider),
       sanitizeLabel(obs.model),
     );
-    const key = `${provider}\u0000${model}`;
+    const { keyLabel, tier } = this.#admitKeyTier(
+      this.#tokenKeyTierKeys,
+      sanitizeLabel(obs.keyLabel),
+      sanitizeLabel(obs.tier, "direct"),
+    );
+    const key = `${provider}\u0000${model}\u0000${keyLabel}\u0000${tier}`;
     let counters = this.#tokens.get(key);
     if (counters === undefined) {
       counters = { input: 0, output: 0, cacheRead: 0, thinking: 0 };
       this.#tokens.set(key, counters);
-      this.#tokenLabels.set(key, { provider, model });
+      this.#tokenLabels.set(key, { provider, model, keyLabel, tier });
     }
     counters.input += nonNegative(obs.inputTokens);
     counters.output += nonNegative(obs.outputTokens);
@@ -242,14 +307,14 @@ export class MetricsRegistry {
   render(cooldownKeys = 0): string {
     const lines: string[] = [];
     lines.push(
-      "# HELP ccpp_requests_total Inference requests completed, by provider, served model and HTTP status.",
+      "# HELP ccpp_requests_total Inference requests completed, by provider, served model, HTTP status, key label and tier.",
     );
     lines.push("# TYPE ccpp_requests_total counter");
     for (const [key, value] of this.#requests) {
       const l = this.#requestLabels.get(key);
       if (!l) continue;
       lines.push(
-        `ccpp_requests_total{provider="${escapeLabelValue(l.provider)}",model="${escapeLabelValue(l.model)}",status="${l.status}"} ${value}`,
+        `ccpp_requests_total{provider="${escapeLabelValue(l.provider)}",model="${escapeLabelValue(l.model)}",status="${l.status}",key_label="${escapeLabelValue(l.keyLabel)}",tier="${escapeLabelValue(l.tier)}"} ${value}`,
       );
     }
 
@@ -260,22 +325,22 @@ export class MetricsRegistry {
     }[] = [
       {
         name: "ccpp_tokens_input_total",
-        help: "Input tokens reported by upstreams, by provider and served model.",
+        help: "Input tokens reported by upstreams, by provider, served model, key label and tier.",
         pick: (c) => c.input,
       },
       {
         name: "ccpp_tokens_output_total",
-        help: "Output tokens reported by upstreams, by provider and served model.",
+        help: "Output tokens reported by upstreams, by provider, served model, key label and tier.",
         pick: (c) => c.output,
       },
       {
         name: "ccpp_tokens_cache_read_total",
-        help: "Cache-read input tokens reported by upstreams.",
+        help: "Cache-read input tokens reported by upstreams, by provider, model, key label and tier.",
         pick: (c) => c.cacheRead,
       },
       {
         name: "ccpp_tokens_thinking_total",
-        help: "Thinking/reasoning tokens reported by upstreams (output_tokens_details.thinking_tokens).",
+        help: "Thinking/reasoning tokens reported by upstreams (output_tokens_details.thinking_tokens), by provider, model, key label and tier.",
         pick: (c) => c.thinking,
       },
     ];
@@ -286,7 +351,7 @@ export class MetricsRegistry {
         const l = this.#tokenLabels.get(key);
         if (!l) continue;
         lines.push(
-          `${family.name}{provider="${escapeLabelValue(l.provider)}",model="${escapeLabelValue(l.model)}"} ${family.pick(counters)}`,
+          `${family.name}{provider="${escapeLabelValue(l.provider)}",model="${escapeLabelValue(l.model)}",key_label="${escapeLabelValue(l.keyLabel)}",tier="${escapeLabelValue(l.tier)}"} ${family.pick(counters)}`,
         );
       }
     }
@@ -316,7 +381,7 @@ export class MetricsRegistry {
     );
     lines.push("# TYPE ccpp_failover_attempts_total counter");
     for (const [key, value] of this.#failovers) {
-      const l = this.#tokenLabels.get(key);
+      const l = this.#failoverLabels.get(key);
       if (!l) continue;
       lines.push(
         `ccpp_failover_attempts_total{provider="${escapeLabelValue(l.provider)}",model="${escapeLabelValue(l.model)}"} ${value}`,
