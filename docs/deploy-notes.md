@@ -212,3 +212,62 @@ and the Owner's explicit go while the Owner is present.
   recurrence). Live checks on the deployed head remain for the owner's manual
   rollout (413 over 600000 and per-key bands; 413/504/502/Retry-After contract
   probes; `x-ccpp-served-model` header).
+
+## 2026-12-30 — Milestone 5: telemetry — JSON logs, metadata record, metrics, TTFB, capture defaults (R10, R17–R21)
+
+- **Branch:** `feat/m5-telemetry` (not deployed to production; rollout is
+  manual by the owner per the 2026-12-29 directive).
+- **Summary:**
+  - JSON logs (R19): one JSON object per line
+    `{ts, level, msg, ...fields}` (stdout debug/info, stderr warn/error); inside a
+    request scope every line auto-carries `requestId` and caller `keyLabel`
+    (`callerKeyLabel`, when set); explicit fields win; serving provider key
+    remains `key` (`provider/label`).
+  - `request_metadata` record (R17/R10/R20): new SQLite table (no migration)
+    written by the writer worker/inline path; one row per authenticated
+    inference request (`/v1/messages`, `/api/chat`), success or failure,
+    **independent of `logging.capture.*`** (capture modules default OFF, R21).
+    Fields: caller/serving key labels, requested/served model, provider, tier,
+    status, error_class, `requested_effort`/`effective_effort`,
+    input/output/cache-read/cache-creation/thinking tokens,
+    estimated_input_tokens (guard estimate), exact_input_tokens (near-limit
+    count), TTFB, latency, failover attempts, streamed, backend/path; no
+    prompt/body/header content. Retention uses `logging.retentionDays` (0 =
+    keep).
+  - Response observer (single tee): pull-driven, byte-identical stream, TTFB at
+    first chunk forwarded to client, usage parsed from JSON/SSE (incl.
+    cache_creation/thinking); capture-on path shares the same tee (no double
+    tee); client cancel still records metadata/metrics; exactly one metric
+    observation per /v1/messages + /api/chat request (success or failure,
+    capture/logging on/off); server completion log gains `ttfbMs`.
+  - Metrics (R18–R20): `ccpp_requests_total{provider,model,status,key_label,tier}`
+    and token families gain `key_label`/`tier` (defaults unknown/direct),
+    shared 100-pair `(key_label,tier)` admission (overflow `other`/`other`)
+    alongside the existing 200-pair model cap; global
+    `ccpp_ttfb_ms_sum`/`ccpp_ttfb_ms_count` (finite non-negative only).
+  - `/api/logs/metadata` (admin key, admin listener): `days` 1..90 default 7,
+    `key`/`tier` exact filters, `limit` 1..5000 default 500, `offset` ≥ 0 →
+    `{days, limit, offset, rows, total, byKey}`; summary per key/tier incl.
+    tokens, averages, errors, requested/effective effort.
+  - Log permissions (R21): logging root/session dirs 0700, all written files
+    0600 (bodies, index.db + WAL/SHM/journal, spool, cooldown state,
+    upstream-error files), startup + 6h sweep tighten existing trees
+    (symlinks skipped), disabled store touches nothing.
+  - Capture defaults: `DEFAULT_LOG_CAPTURE` and `config.example.jsonc` all
+    false (systemPrompts/chatTurns/upstreamErrors).
+  - Carry-over: pre-routing failure rows (e.g. 413 key limit) now carry the
+    canonical requested model id.
+- **Docs:** AGENTS.md telemetry/logging section and `docs/interfaces.md`
+  route table hand-updated (no doc generator; full sync Tasks 6.1/6.4).
+- **Prerequisites:** _TBD at deploy time (production declaration keeps
+  `logging.enabled: true` with capture all false; ensure `./logs` mounted and
+  writable)._
+- **Rollback:** _TBD at deploy time (revert branch; `request_metadata` is a
+  new table ignored by older code; older log format text lines return)._
+- **Verification:** DoD green on head `57b5ee3`:
+  `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
+  → 2229 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %).
+  Live verification remains for the owner's manual rollout (JSON log lines
+  with keyLabel, `/api/logs/metadata` rows with capture off and
+  requested/effective effort per DeepSeek level, `/metrics` labels + TTFB,
+  log modes 0700/0600).
