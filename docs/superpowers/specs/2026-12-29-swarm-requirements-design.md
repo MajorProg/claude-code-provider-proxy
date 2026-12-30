@@ -17,7 +17,7 @@ requirements into one shippable design.
 | H1 | 2026-12-29 | Keep the four existing virtual tiers (Meta/Ember removed everywhere) **and** add `ds-max` / `ds-high` / `ds-low` tiers backed by DeepSeek provider clones with provider-default effort. Selected option included the opus-like/fable-like candidates zai glm-5.4 first, deepseek-flash backup, eurouter kimi-k3.1-pro third — this third candidate extends the R2 mapping and is recorded as a dated Owner decision; compliance confirms legal basis under H2 before rollout. |
 | H2 | 2026-12-27 / 2026-12-29 | Legal gate: no Meta/Ember lane. DeepSeek and z.ai stay (development under conditions). |
 | H3 | 2026-12-29 | Native TLS in ccpp (`Bun.serve` `tls`), no Caddy. |
-| H4 | 2026-12-29 | The ccpp agent builds and rolls to `.90` **only** after the full gate is green, an independent review of the implementation delta, and the Owner's explicit go while the Owner is present. Preparation (runbook, declaration, file list) is allowed before that; no production change without the explicit go. |
+| H4 | 2026-12-29 | **Owner-manual rollout (directive 2026-12-29):** the ccpp agent never builds or changes `.90`; it prepares the runbook, declaration and file list only. The Owner performs the rollout on `.90` manually (next morning per the directive) using the prepared runbook. No production change by the agent without a fresh explicit instruction for that specific action. |
 | R4/R5/R7 | 2026-12-29 | Full effort implementation including provider defaults/DeepSeek clones. |
 | R23 | 2026-12-29 | Separate admin listener on its own port with TLS and its own admin credential; inference keys never authorize management. |
 | R12 | 2026-12-29 | Exact `countTokens` only near a limit (estimate ≥ 90 % of an applicable limit); otherwise estimate, and always record estimate + upstream-reported input tokens for calibration. |
@@ -680,13 +680,14 @@ Extend `MetricsRegistry` (in-memory, bounded):
   update step for the affected docs and records the deviation ("no generator;
   hand-updated in the milestone that changes the surface") in the deploy note.
 
-### 7. Rollout to `.90` — prepared runbook, gated execution (H4)
+### 7. Rollout to `.90` — runbook prepared by the agent, executed by the Owner (H4)
 
-Section 7 is a **runbook for preparation**; execution happens only after the
-H4 gate: full green DoD on the final head, independent review of the
-implementation delta `e2ad057..<head>`, the swarm-side readiness (#1092 /
-§8), and the Owner's explicit go **while the Owner is present**. No swarm role
-builds, deploys or rolls out ccpp; ccpp runs on `.90` and only there.
+Section 7 is a **runbook for the Owner**; the ccpp agent prepares it and does
+not execute any `.90` step (Owner directive 2026-12-29: manual rollout by the
+Owner). Execution requires the full green DoD on the final head, an
+independent review of the implementation delta `e2ad057..<head>`, and the
+swarm-side readiness (#1092 / §8). No swarm role builds, deploys or rolls out
+ccpp; ccpp runs on `.90` and only there.
 
 Preparation (may be done before the go):
 1. Runbook package: exact file list with paths/owners/modes on `.90`
@@ -700,7 +701,7 @@ Preparation (may be done before the go):
    `IP:192.168.1.90` (issuer/custody decided with the Owner; cert/key paths
    noted for local trust and for swarm hosts).
 
-Execution (ONLY after the explicit Owner go, Owner present):
+Execution (performed by the Owner, manually — the agent does not run these):
 4. Backups: tag current `.90` image as rollback tag; copy
    `config.local.jsonc`, `.env`, compose file to timestamped backups on NAS;
    backup local `~/.claude/settings.json`.

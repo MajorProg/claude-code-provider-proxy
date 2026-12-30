@@ -395,7 +395,7 @@ Branch: `feat/m6-declaration-rollout`.
 - [ ] Update docs: `AGENTS.md`, `docs/VIRTUAL_MODELS.md`, affected hand-maintained `docs/*.md` (`architecture`, `components`, `interfaces`, `workflows`, `data_models`, `threat_model`); add note in deploy notes that ccpp has no docs generator and docs are hand-updated (#1090).
 - [ ] Full `bun run format && bun run typecheck && bun run lint && bun run test:coverage`; [ ] independent review subagent on the whole branch; [ ] push to origin; [ ] merge branches/PRs; [ ] verify only `main` remains (delete branches, prune worktrees).
 
-### Task 6.5: Production rollout to `.90` — prepared runbook, gated execution (H4)
+### Task 6.5: Production rollout runbook for the Owner — agent prepares only (Owner directive 2026-12-29)
 
 **Preparation (allowed before the go; no production change):**
 - [ ] Runbook package in the deploy note: exact secret/TLS file list (paths, owner 1002:10, modes 0600), backup commands, rollback tag/commands, verification commands, deploy-note template; **no secrets** in repo/notes/logs.
@@ -403,7 +403,7 @@ Branch: `feat/m6-declaration-rollout`.
 - [ ] Certificate plan with the Owner: private CA + server cert SAN `IP:192.168.1.90` (issuer/custody decided with Owner); plan CA/role-key distribution to swarm hosts (Owner/swarm step per §8).
 - [ ] Swarm-side readiness checklist (§8) handed to the Owner/swarm: role key paths (13 role keys + owner), CA trust/base URL for every role host, drift check via `/v1/tiers`, 502/504/429 handling, `/metrics` scrape with admin key.
 
-**Execution — ONLY after ALL H4 gates: final head green DoD, independent review of delta `e2ad057..<head>`, swarm side ready, and the Owner's explicit go while the Owner is present:**
+**Execution — performed by the Owner manually (the agent does NOT build, deploy or change `.90`; steps below are the runbook the Owner executes):**
 - [ ] Backups: tag current `.90` image as rollback tag; copy `config.local.jsonc`, `.env`, compose file to timestamped backups on NAS; backup local `~/.claude/settings.json`.
 - [ ] Secrets: create `/volume1/docker/ccpp/secrets/` files (mode 0600, owner 1002:10) for provider keys, inbound owner key (same value as current so existing Claude Code token keeps working), admin key, **13 role key files**, TLS key; never print values; `.env` gets only `*_PATH`/`*_FILE` paths.
 - [ ] TLS: generate/install CA + server cert (SAN `IP:192.168.1.90`, openssl) at `/app/tls` paths; CA cert available locally and path documented in deploy note for swarm hosts.
