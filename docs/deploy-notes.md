@@ -273,10 +273,12 @@ and the Owner's explicit go while the Owner is present.
   writable)._
 - **Rollback:** _TBD at deploy time (revert branch; `request_metadata` is a
   new table ignored by older code; older log format text lines return)._
-- **Verification:** DoD green on head `57b5ee3`:
-  `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
-  → 2229 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %).
-  Live verification remains for the owner's manual rollout (JSON log lines
-  with keyLabel, `/api/logs/metadata` rows with capture off and
-  requested/effective effort per DeepSeek level, `/metrics` labels + TTFB,
-  log modes 0700/0600).
+- **Verification:** DoD green at branch head `c1cda27` / docs commit on top of
+  `c1cda27`: `bun run format && bun run typecheck && bun run lint &&
+  bun run test:coverage` → 2231 pass / 51 skip / 0 fail, coverage gate OK
+  (59 src files 100 %/100 %). Includes the whole-branch review fixes (TTFB at
+  first non-ping data event/chunk, parse-failure warns quote no body token,
+  pre-routing 413 rows carry raw `estimated_input_tokens`). Live verification
+  remains for the owner's manual rollout (JSON log lines with keyLabel,
+  `/api/logs/metadata` rows with capture off and requested/effective effort per
+  DeepSeek level, `/metrics` labels + TTFB, log modes 0700/0600).
