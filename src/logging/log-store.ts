@@ -45,11 +45,16 @@ import type { UpstreamError } from "../errors.ts";
 import { IndexDb, type ListTurnsOptions } from "./index-db.ts";
 import type {
   AnalyticsRow,
+  ListRequestMetadataOptions,
   OptimizerAnalytics,
   PromptSurface,
   PromptVersionMeta,
   PromptVersionRecord,
   PromptVersionStats,
+  RequestMetadataFilters,
+  RequestMetadataList,
+  RequestMetadataRecord,
+  RequestMetadataSummary,
   SessionSummary,
   TurnMeta,
   TurnOptimizerRecord,
@@ -67,7 +72,7 @@ import { createWriter, type TurnWriter, type WriterMode } from "./writer.ts";
  * Re-export the turn record shape so this module stays a single import site for
  * the log subsystem (capture helpers and tests import `TurnRecord` from here).
  */
-export type { TurnRecord } from "./log-types.ts";
+export type { RequestMetadataRecord, TurnRecord } from "./log-types.ts";
 
 /** Index database filename, resolved under `logging.dir`. */
 const INDEX_FILE = "index.db";
@@ -419,6 +424,7 @@ export class LogStore {
           ? { ...base, promptVersion: surface.hash }
           : base;
       const job: WriterJob = {
+        kind: "turn",
         turn: withVersion,
         seq,
         promptSurface: surface,
@@ -466,6 +472,40 @@ export class LogStore {
   recordPromptSurface(surface: PromptSurface): void {
     if (!this.capturesPrompts()) return;
     this.writer?.writePrompt(surface);
+  }
+
+  /**
+   * Enqueue one always-on request-metadata row (spec §4.2). Enqueue-only, like
+   * {@link recordTurn}: no disk/SQLite work on the caller's thread. Persisted
+   * whenever the store is enabled, independent of `logging.capture.*`. A
+   * disabled store is a silent no-op; a store torn down mid-request drops the
+   * row cleanly (debug-logged), never throws.
+   */
+  recordRequestMetadata(record: RequestMetadataRecord): void {
+    const writer = this.writer;
+    if (!writer) return;
+    if (!this.isEnabled()) {
+      if (this.enabled) {
+        logger.debug("log-store dropped request metadata after teardown", {
+          requestId: record.requestId,
+        });
+      }
+      return;
+    }
+    try {
+      writer.write({ kind: "metadata", record });
+    } catch (err) {
+      // Enqueue is in-memory; a throw here is a bug, not I/O — still never fatal.
+      logger.error("log-store failed to enqueue request metadata", {
+        requestId: record.requestId,
+        message: errorMessage(err),
+      });
+    }
+  }
+
+  /** Whether request-metadata persistence is active (same gate as `isEnabled`). */
+  metadataEnabled(): boolean {
+    return this.isEnabled();
   }
 
   /**
@@ -662,6 +702,47 @@ export class LogStore {
       return reader.analytics(days, now);
     } catch (err) {
       logger.warn("log-store failed to compute analytics", { message: errorMessage(err) });
+      return [];
+    }
+  }
+
+  /**
+   * Page of always-on request-metadata rows in the `days` window (newest
+   * first), with the full filtered total. Empty when disabled or on read error.
+   */
+  async listRequestMetadata(
+    opts: ListRequestMetadataOptions,
+    now: Date = new Date(),
+  ): Promise<RequestMetadataList> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return { rows: [], total: 0 };
+    try {
+      return reader.listRequestMetadata(opts, now);
+    } catch (err) {
+      logger.warn("log-store failed to list request metadata", {
+        message: errorMessage(err),
+      });
+      return { rows: [], total: 0 };
+    }
+  }
+
+  /**
+   * Summary of request-metadata rows grouped by (caller_key_label, tier) over
+   * the `days` window. Empty when disabled or on read error.
+   */
+  async summarizeRequestMetadata(
+    days: number,
+    filters: RequestMetadataFilters = {},
+    now: Date = new Date(),
+  ): Promise<RequestMetadataSummary[]> {
+    const reader = this.reader;
+    if (!reader || !this.enabled) return [];
+    try {
+      return reader.summarizeRequestMetadata(days, filters, now);
+    } catch (err) {
+      logger.warn("log-store failed to summarize request metadata", {
+        message: errorMessage(err),
+      });
       return [];
     }
   }

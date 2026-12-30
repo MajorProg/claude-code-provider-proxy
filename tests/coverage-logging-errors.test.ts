@@ -356,6 +356,7 @@ describe("writer: failure-swallowing paths", () => {
     const w = new InlineWriter(writerConfig());
     try {
       w.write({
+        kind: "turn",
         turn: turn("s1"),
         seq: 1,
         promptSurface: null,
@@ -374,6 +375,7 @@ describe("writer: failure-swallowing paths", () => {
     const w = new InlineWriter(writerConfig({ retentionDays: 1 }));
     const old = turn("s1", { requestedAt: "2020-01-01T00:00:00.000Z" });
     (w as unknown as { write: (j: unknown) => void }).write({
+      kind: "turn",
       turn: old,
       seq: 1,
       promptSurface: null,

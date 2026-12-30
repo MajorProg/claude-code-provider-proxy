@@ -141,6 +141,7 @@ describe("schema + pragmas", () => {
       "prompt_parts",
       "prompt_version_content",
       "prompt_versions",
+      "request_metadata",
       "sessions",
       "sqlite_sequence",
       "turn_optimizer",
@@ -157,6 +158,8 @@ describe("schema + pragmas", () => {
       .sort();
     // idx_turns_session_seq is deliberately ABSENT — it duplicated the auto-index.
     expect(indexes).toEqual([
+      "idx_request_metadata_caller_key",
+      "idx_request_metadata_requested_at",
       "idx_turns_model_served",
       "idx_turns_prompt_version",
       "idx_turns_requested_at",

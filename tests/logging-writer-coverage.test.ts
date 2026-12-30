@@ -29,7 +29,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { IndexDb } from "../src/logging/index-db.ts";
-import type { TurnRecord, WriterConfig, WriterJob } from "../src/logging/log-types.ts";
+import type { TurnJob, TurnRecord, WriterConfig, WriterJob } from "../src/logging/log-types.ts";
 import { computePromptSurface } from "../src/logging/prompt-surface.ts";
 import {
   createWriter,
@@ -95,8 +95,9 @@ function turn(sessionId: string, over: Partial<TurnRecord> = {}): TurnRecord {
   };
 }
 
-function job(sessionId: string, seq: number, over: Partial<WriterJob> = {}): WriterJob {
+function job(sessionId: string, seq: number, over: Partial<TurnJob> = {}): WriterJob {
   return {
+    kind: "turn",
     turn: turn(sessionId),
     seq,
     promptSurface: null,
@@ -210,6 +211,59 @@ describe("writer-worker: the WriterRequest handler", () => {
     expect(db.listSessions()).toEqual([]);
     db.close();
     send({ type: "close", id: 14 });
+  });
+
+  test("a metadata message writes a request_metadata row", () => {
+    send({ type: "init", config: config() });
+    sent = [];
+    const record = {
+      requestId: "req-worker-1",
+      requestedAt: new Date().toISOString(),
+      callerKeyLabel: "inference-key",
+      modelRequested: "virtual.anthropic.global.opus-like",
+      modelServed: "zai.anthropic.global.model-x",
+      tier: "opus-like",
+      status: 200,
+      requestedEffort: "high",
+      effectiveEffort: "max",
+      inputTokens: 12,
+      outputTokens: 3,
+      ttfbMs: 25,
+      latencyMs: 40,
+      failoverAttempts: 1,
+      streamed: true,
+    };
+    send({ type: "metadata", id: 20, record });
+    expect(sent).toEqual([{ type: "written", id: 20 }]);
+    send({ type: "flush", id: 21 });
+    expect(sent.at(-1)?.type).toBe("flushed");
+    const db = reader();
+    const listed = db.listRequestMetadata({ days: 7, limit: 10, offset: 0 });
+    expect(listed.total).toBe(1);
+    expect(listed.rows[0]?.requestId).toBe("req-worker-1");
+    expect(listed.rows[0]?.requestedEffort).toBe("high");
+    expect(listed.rows[0]?.effectiveEffort).toBe("max");
+    expect(listed.rows[0]?.ttfbMs).toBe(25);
+    db.close();
+    send({ type: "close", id: 22 });
+  });
+
+  test("a metadata message before init is refused with an error response", () => {
+    send({ type: "init", config: config() });
+    send({ type: "close", id: 1 });
+    sent = [];
+    send({
+      type: "metadata",
+      id: 2,
+      record: {
+        requestId: "req-before-init",
+        requestedAt: new Date().toISOString(),
+        callerKeyLabel: "inference-key",
+        modelRequested: "m",
+        failoverAttempts: 0,
+      },
+    });
+    expect(sent).toEqual([{ type: "error", id: 2, message: "metadata received before init" }]);
   });
 
   test("a prompt before init is refused with an error response", () => {

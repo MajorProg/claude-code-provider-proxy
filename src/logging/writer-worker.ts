@@ -82,6 +82,16 @@ function handle(msg: WriterRequest): void {
       post({ type: "written", id: msg.id });
       return;
     }
+    case "metadata": {
+      const active = core;
+      if (!active) {
+        post({ type: "error", id: msg.id, message: "metadata received before init" });
+        return;
+      }
+      active.apply({ kind: "metadata", id: msg.id, record: msg.record });
+      post({ type: "written", id: msg.id });
+      return;
+    }
     case "flush": {
       const active = core;
       if (active) active.flushBatch();

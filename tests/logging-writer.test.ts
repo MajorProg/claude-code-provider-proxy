@@ -25,6 +25,7 @@ import { dirname, join, resolve } from "node:path";
 import { IndexDb } from "../src/logging/index-db.ts";
 import type {
   PromptSurface,
+  TurnJob,
   TurnRecord,
   WriterConfig,
   WriterJob,
@@ -85,8 +86,9 @@ function turn(sessionId: string, over: Partial<TurnRecord> = {}): TurnRecord {
   };
 }
 
-function job(sessionId: string, seq: number, over: Partial<WriterJob> = {}): WriterJob {
+function job(sessionId: string, seq: number, over: Partial<TurnJob> = {}): WriterJob {
   return {
+    kind: "turn",
     turn: turn(sessionId),
     seq,
     promptSurface: null,

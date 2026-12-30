@@ -48,6 +48,7 @@ import {
   ERROR_CLASSES,
   type ErrorClass,
   type FailoverEvent,
+  type ListRequestMetadataOptions,
   type OptimizerAnalytics,
   type OptimizerArmStats,
   type PromptPartRef,
@@ -55,6 +56,11 @@ import {
   type PromptVersionRecord,
   type PromptVersionStats,
   type PromptVersionWrite,
+  type RequestMetadataFilters,
+  type RequestMetadataList,
+  type RequestMetadataRecord,
+  type RequestMetadataRow,
+  type RequestMetadataSummary,
   type SessionSummary,
   type ToolCallShape,
   TURN_OPTIMIZER_ARMS,
@@ -205,9 +211,48 @@ const SCHEMA_SQL: readonly string[] = [
      tool_results_pruned INTEGER NOT NULL,
      frontier INTEGER NOT NULL
    )`,
+  // Always-on request metadata (spec §4.2): one content-free row per
+  // authenticated inference request, success or error. A NEW table — no column
+  // migration for pre-existing index.db files (`CREATE TABLE IF NOT EXISTS`
+  // adds it on open). Persisted whenever `logging.enabled` is true,
+  // independent of `logging.capture.*`; pruned by the same `retentionDays`
+  // window as turn bodies.
+  `CREATE TABLE IF NOT EXISTS request_metadata (
+     request_id TEXT PRIMARY KEY,
+     requested_at TEXT NOT NULL,
+     responded_at TEXT,
+     session_id TEXT,
+     caller_key_label TEXT NOT NULL,
+     serving_key_label TEXT,
+     model_requested TEXT NOT NULL,
+     model_served TEXT,
+     provider TEXT,
+     tier TEXT,
+     status INTEGER,
+     error_class TEXT,
+     requested_effort TEXT,
+     effective_effort TEXT,
+     input_tokens INTEGER,
+     output_tokens INTEGER,
+     cache_read_tokens INTEGER,
+     cache_creation_tokens INTEGER,
+     thinking_tokens INTEGER,
+     estimated_input_tokens INTEGER,
+     exact_input_tokens INTEGER,
+     ttfb_ms INTEGER,
+     latency_ms INTEGER,
+     failover_attempts INTEGER NOT NULL DEFAULT 0,
+     streamed INTEGER,
+     backend TEXT,
+     translation_path TEXT
+   )`,
   "CREATE INDEX IF NOT EXISTS idx_turns_requested_at ON turns(requested_at)",
   "CREATE INDEX IF NOT EXISTS idx_turns_prompt_version ON turns(prompt_version)",
   "CREATE INDEX IF NOT EXISTS idx_turns_model_served ON turns(model_served)",
+  `CREATE INDEX IF NOT EXISTS idx_request_metadata_requested_at
+     ON request_metadata(requested_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_request_metadata_caller_key
+     ON request_metadata(caller_key_label)`,
 ];
 
 /**
@@ -444,6 +489,51 @@ const SQL_REDERIVE_SESSION = `INSERT INTO sessions (session_id, first_seen, last
     last_seen = excluded.last_seen,
     turns = excluded.turns`;
 
+/* ------------------------------------------------------------------ *
+ * request_metadata SQL (spec §4.2)
+ * ------------------------------------------------------------------ */
+
+/** Column list shared by the request_metadata read queries (spec §4.2 order). */
+const REQUEST_METADATA_COLUMNS = `request_id, requested_at, responded_at, session_id,
+  caller_key_label, serving_key_label, model_requested, model_served, provider, tier,
+  status, error_class, requested_effort, effective_effort, input_tokens, output_tokens,
+  cache_read_tokens, cache_creation_tokens, thinking_tokens, estimated_input_tokens,
+  exact_input_tokens, ttfb_ms, latency_ms, failover_attempts, streamed, backend,
+  translation_path`;
+
+/**
+ * INSERT OR REPLACE is the idempotent upsert for a metadata row: the same
+ * request_id replaces its row (a retried write / spool replay never
+ * duplicates), and a different request_id inserts a new row.
+ */
+const SQL_INSERT_REQUEST_METADATA = `INSERT OR REPLACE INTO request_metadata (
+  ${REQUEST_METADATA_COLUMNS}
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`;
+
+const SQL_PRUNE_REQUEST_METADATA = "DELETE FROM request_metadata WHERE requested_at < ?";
+
+/**
+ * Summary aggregation by (caller_key_label, tier). `errors` mirrors
+ * `analytics`: rows with a non-NULL `error_class`. Averages use SQLite AVG
+ * (NULL observations ignored; 0 when the bucket has none). Efforts are the
+ * distinct non-null values per bucket, sorted and comma-joined in JS.
+ */
+const SQL_SUMMARY_REQUEST_METADATA = `SELECT caller_key_label AS keyLabel,
+    tier AS tier,
+    COUNT(*) AS requests,
+    COALESCE(SUM(input_tokens), 0) AS inputTokens,
+    COALESCE(SUM(output_tokens), 0) AS outputTokens,
+    COALESCE(SUM(cache_read_tokens), 0) AS cacheReadTokens,
+    COALESCE(SUM(cache_creation_tokens), 0) AS cacheCreationTokens,
+    COALESCE(SUM(thinking_tokens), 0) AS thinkingTokens,
+    AVG(estimated_input_tokens) AS avgEstimatedInputTokens,
+    AVG(input_tokens) AS avgInputTokens,
+    AVG(ttfb_ms) AS avgTtfbMs,
+    COALESCE(SUM(CASE WHEN error_class IS NOT NULL THEN 1 ELSE 0 END), 0) AS errors,
+    GROUP_CONCAT(DISTINCT requested_effort) AS requestedEffort,
+    GROUP_CONCAT(DISTINCT effective_effort) AS effectiveEffort
+  FROM request_metadata`;
+
 const SQL_LIST_SESSIONS = `SELECT s.session_id AS id, s.turns AS turnCount,
     COALESCE(SUM(t.input_tokens), 0) AS inputTokens,
     COALESCE(SUM(t.output_tokens), 0) AS outputTokens,
@@ -674,6 +764,53 @@ interface TurnDbRow {
   subagent_of: number | null;
 }
 
+interface RequestMetadataDbRow {
+  request_id: string;
+  requested_at: string;
+  responded_at: string | null;
+  session_id: string | null;
+  caller_key_label: string;
+  serving_key_label: string | null;
+  model_requested: string;
+  model_served: string | null;
+  provider: string | null;
+  tier: string | null;
+  status: number | null;
+  error_class: string | null;
+  requested_effort: string | null;
+  effective_effort: string | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cache_read_tokens: number | null;
+  cache_creation_tokens: number | null;
+  thinking_tokens: number | null;
+  estimated_input_tokens: number | null;
+  exact_input_tokens: number | null;
+  ttfb_ms: number | null;
+  latency_ms: number | null;
+  failover_attempts: number;
+  streamed: number | null;
+  backend: string | null;
+  translation_path: string | null;
+}
+
+interface RequestMetadataSummaryDbRow {
+  keyLabel: string;
+  tier: string | null;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  thinkingTokens: number;
+  avgEstimatedInputTokens: number | null;
+  avgInputTokens: number | null;
+  avgTtfbMs: number | null;
+  errors: number;
+  requestedEffort: string | null;
+  effectiveEffort: string | null;
+}
+
 interface PromptVersionMetaDbRow {
   hash: string;
   created_at: string | null;
@@ -826,6 +963,75 @@ function toTurnMeta(r: TurnDbRow): TurnMeta {
   };
 }
 
+/** Build the WHERE clause shared by the request_metadata list/summary reads. */
+function buildMetadataWhere(
+  cutoff: string,
+  keyLabel: string | undefined,
+  tier: string | undefined,
+): { readonly sql: string; readonly params: readonly string[] } {
+  const clauses = ["requested_at >= ?"];
+  const params = [cutoff];
+  if (keyLabel !== undefined) {
+    clauses.push("caller_key_label = ?");
+    params.push(keyLabel);
+  }
+  if (tier !== undefined) {
+    clauses.push("tier = ?");
+    params.push(tier);
+  }
+  return { sql: clauses.join(" AND "), params };
+}
+
+/** Round an AVG() result to the nearest integer; 0 when no observation. */
+function roundAvg(value: number | null): number {
+  return value === null ? 0 : Math.round(value);
+}
+
+/**
+ * Format a `GROUP_CONCAT(DISTINCT effort)` result as a deterministic,
+ * lexicographically sorted comma-joined list (null when no value).
+ */
+function joinEfforts(raw: string | null): string | null {
+  if (raw === null) return null;
+  const values = raw.split(",").filter((v) => v.length > 0);
+  if (values.length === 0) return null;
+  values.sort();
+  return values.join(",");
+}
+
+/** Map a `request_metadata` row to the public {@link RequestMetadataRow} shape. */
+function toRequestMetadataRow(r: RequestMetadataDbRow): RequestMetadataRow {
+  return {
+    requestId: r.request_id,
+    requestedAt: r.requested_at,
+    respondedAt: r.responded_at,
+    sessionId: r.session_id,
+    callerKeyLabel: r.caller_key_label,
+    servingKeyLabel: r.serving_key_label,
+    modelRequested: r.model_requested,
+    modelServed: r.model_served,
+    provider: r.provider,
+    tier: r.tier,
+    status: r.status,
+    errorClass: asErrorClass(r.error_class),
+    requestedEffort: r.requested_effort,
+    effectiveEffort: r.effective_effort,
+    inputTokens: r.input_tokens,
+    outputTokens: r.output_tokens,
+    cacheReadTokens: r.cache_read_tokens,
+    cacheCreationTokens: r.cache_creation_tokens,
+    thinkingTokens: r.thinking_tokens,
+    estimatedInputTokens: r.estimated_input_tokens,
+    exactInputTokens: r.exact_input_tokens,
+    ttfbMs: r.ttfb_ms,
+    latencyMs: r.latency_ms,
+    failoverAttempts: r.failover_attempts,
+    streamed: r.streamed === null ? null : r.streamed === 1,
+    backend: r.backend,
+    translationPath: r.translation_path,
+  };
+}
+
 /** Map a `prompt_versions` row to the public {@link PromptVersionMeta} shape. */
 function toPromptVersionMeta(r: PromptVersionMetaDbRow): PromptVersionMeta {
   return {
@@ -891,6 +1097,7 @@ function toPromptVersionWrite(rec: PromptPersist): PromptVersionWrite {
 type SpoolEntry =
   | { readonly kind: "turns"; readonly rows: readonly TurnRow[] }
   | { readonly kind: "prompt_versions"; readonly records: readonly PromptPersist[] }
+  | { readonly kind: "request_metadata"; readonly records: readonly RequestMetadataRecord[] }
   | { readonly kind: "sessions"; readonly sessionIds: readonly string[] };
 
 /** Parse one spool line into a typed entry, or null when unusable. */
@@ -908,6 +1115,7 @@ function parseSpoolEntry(raw: string): SpoolEntry | null {
   // Legacy lines carry inline systemJson/toolsJson/injectedJson; new lines carry
   // system/tools/injected part refs. Both are re-normalized on apply.
   if (kind === "prompt_versions") return { kind, records: payload as PromptPersist[] };
+  if (kind === "request_metadata") return { kind, records: payload as RequestMetadataRecord[] };
   if (kind === "sessions") return { kind, sessionIds: payload as string[] };
   return null;
 }
@@ -923,7 +1131,9 @@ function serializeSpoolEntry(entry: SpoolEntry): string {
       ? entry.rows
       : entry.kind === "prompt_versions"
         ? entry.records
-        : entry.sessionIds;
+        : entry.kind === "request_metadata"
+          ? entry.records
+          : entry.sessionIds;
   return JSON.stringify({ kind: entry.kind, payload });
 }
 
@@ -993,8 +1203,26 @@ export class IndexDb {
    * transaction, so a flush is a single commit rather than one per kind. Never
    * throws — on failure BOTH entry kinds are spooled, so replay is unchanged.
    */
-  commitFlush(rows: readonly TurnRow[], prompts: readonly PromptPersist[]): TurnBatchResult {
-    return this.#writeBatch(rows, prompts);
+  commitFlush(
+    rows: readonly TurnRow[],
+    prompts: readonly PromptPersist[],
+    metadata: readonly RequestMetadataRecord[] = [],
+  ): TurnBatchResult {
+    return this.#writeBatch(rows, prompts, metadata);
+  }
+
+  /**
+   * Insert (or replace, by `request_id`) one always-on request-metadata row in
+   * one transaction. Idempotent: `INSERT OR REPLACE` means a retried write
+   * replaces the same row rather than duplicating it. Never throws — on any
+   * SQLite error the row is spooled and replayed on the next open.
+   */
+  insertRequestMetadata(row: RequestMetadataRecord): void {
+    try {
+      this.#transaction(() => this.#insertMetadataInner(row));
+    } catch (err) {
+      this.#spool({ kind: "request_metadata", records: [row] }, err);
+    }
   }
 
   /**
@@ -1069,6 +1297,82 @@ export class IndexDb {
       WHERE session_id = ? AND requested_at >= ? ORDER BY seq ${direction} LIMIT ? OFFSET ?`;
     const rows = this.#prep(sql).all(sessionId, sinceIso, limit, offset) as TurnDbRow[];
     return rows.map(toTurnMeta);
+  }
+
+  /**
+   * List `request_metadata` rows in the UTC-day-aligned `days` window (clamped
+   * 1..90, non-finite -> 7, same window as {@link analytics}), newest
+   * `requested_at` first with `request_id` as the deterministic tie-breaker.
+   * Optional `keyLabel` / `tier` filters are exact. `limit` is bounded to
+   * 0..5000 (non-finite -> 500) and `offset` clamped to >= 0; `total` is the
+   * full count for the same window + filters (unaffected by pagination).
+   */
+  listRequestMetadata(
+    opts: ListRequestMetadataOptions,
+    now: Date = new Date(),
+  ): RequestMetadataList {
+    const cutoff = analyticsWindowStart(opts.days, now);
+    const where = buildMetadataWhere(cutoff, opts.keyLabel, opts.tier);
+    const totalRow = this.#prep(
+      `SELECT COUNT(*) AS total FROM request_metadata WHERE ${where.sql}`,
+    ).get(...where.params) as { total: number } | null;
+    const total = totalRow?.total ?? 0;
+    const limit = Number.isFinite(opts.limit)
+      ? Math.min(5000, Math.max(0, Math.floor(opts.limit)))
+      : 500;
+    const offset = Number.isFinite(opts.offset) ? Math.max(0, Math.floor(opts.offset)) : 0;
+    const rows = this.#prep(
+      `SELECT ${REQUEST_METADATA_COLUMNS} FROM request_metadata
+        WHERE ${where.sql} ORDER BY requested_at DESC, request_id ASC LIMIT ? OFFSET ?`,
+    ).all(...where.params, limit, offset) as RequestMetadataDbRow[];
+    return { rows: rows.map(toRequestMetadataRow), total };
+  }
+
+  /**
+   * Aggregate `request_metadata` by (caller_key_label, tier) over the same UTC
+   * window as {@link listRequestMetadata}, with the same exact filters. Ordered
+   * by keyLabel ASC then tier ASC (SQLite NULL tier sorts first). See
+   * {@link RequestMetadataSummary} for the averages/errors/effort rules.
+   */
+  summarizeRequestMetadata(
+    days: number,
+    filters: RequestMetadataFilters = {},
+    now: Date = new Date(),
+  ): RequestMetadataSummary[] {
+    const cutoff = analyticsWindowStart(days, now);
+    const where = buildMetadataWhere(cutoff, filters.keyLabel, filters.tier);
+    const rows = this.#prep(
+      `${SQL_SUMMARY_REQUEST_METADATA} WHERE ${where.sql}
+        GROUP BY caller_key_label, tier
+        ORDER BY caller_key_label ASC, tier ASC`,
+    ).all(...where.params) as RequestMetadataSummaryDbRow[];
+    return rows.map((r) => ({
+      keyLabel: r.keyLabel,
+      tier: r.tier,
+      requests: r.requests,
+      inputTokens: r.inputTokens,
+      outputTokens: r.outputTokens,
+      cacheReadTokens: r.cacheReadTokens,
+      cacheCreationTokens: r.cacheCreationTokens,
+      thinkingTokens: r.thinkingTokens,
+      avgEstimatedInputTokens: roundAvg(r.avgEstimatedInputTokens),
+      avgInputTokens: roundAvg(r.avgInputTokens),
+      avgTtfbMs: roundAvg(r.avgTtfbMs),
+      errors: r.errors,
+      requestedEffort: joinEfforts(r.requestedEffort),
+      effectiveEffort: joinEfforts(r.effectiveEffort),
+    }));
+  }
+
+  /**
+   * Delete `request_metadata` rows with `requested_at < cutoffIso`, returning
+   * the number of rows deleted. The caller owns the retention policy
+   * (`retentionDays == 0` keeps everything); throws on a SQLite error so the
+   * writer's best-effort sweep can log it.
+   */
+  pruneRequestMetadata(cutoffIso: string): number {
+    const info = this.#prep(SQL_PRUNE_REQUEST_METADATA).run(cutoffIso);
+    return info.changes;
   }
 
   /** One turn by `(sessionId, seq)`, or null when absent. */
@@ -1434,21 +1738,67 @@ export class IndexDb {
    * a replay re-applies exactly what the old per-kind spooling would have. Never
    * throws.
    */
-  #writeBatch(rows: readonly TurnRow[], prompts: readonly PromptPersist[]): TurnBatchResult {
-    if (rows.length === 0 && prompts.length === 0) {
+  #writeBatch(
+    rows: readonly TurnRow[],
+    prompts: readonly PromptPersist[],
+    metadata: readonly RequestMetadataRecord[] = [],
+  ): TurnBatchResult {
+    if (rows.length === 0 && prompts.length === 0 && metadata.length === 0) {
       return { ids: [], sessions: new Map() };
     }
     try {
       return this.#transaction(() => {
         const result = this.#commitTurnsInner(rows);
         this.#commitPromptsInner(prompts);
+        this.#commitMetadataInner(metadata);
         return result;
       });
     } catch (err) {
       if (rows.length > 0) this.#spool({ kind: "turns", rows }, err);
       if (prompts.length > 0) this.#spool({ kind: "prompt_versions", records: prompts }, err);
+      if (metadata.length > 0) {
+        this.#spool({ kind: "request_metadata", records: metadata }, err);
+      }
       return { ids: [], sessions: new Map() };
     }
+  }
+
+  /** Insert/replace one request_metadata row (no transaction; throws). */
+  #insertMetadataInner(row: RequestMetadataRecord): void {
+    this.#prep(SQL_INSERT_REQUEST_METADATA).run(
+      row.requestId,
+      row.requestedAt,
+      row.respondedAt ?? null,
+      row.sessionId ?? null,
+      row.callerKeyLabel,
+      row.servingKeyLabel ?? null,
+      row.modelRequested,
+      row.modelServed ?? null,
+      row.provider ?? null,
+      row.tier ?? null,
+      row.status ?? null,
+      row.errorClass ?? null,
+      row.requestedEffort ?? null,
+      row.effectiveEffort ?? null,
+      row.inputTokens ?? null,
+      row.outputTokens ?? null,
+      row.cacheReadTokens ?? null,
+      row.cacheCreationTokens ?? null,
+      row.thinkingTokens ?? null,
+      row.estimatedInputTokens ?? null,
+      row.exactInputTokens ?? null,
+      row.ttfbMs ?? null,
+      row.latencyMs ?? null,
+      row.failoverAttempts,
+      row.streamed == null ? null : row.streamed ? 1 : 0,
+      row.backend ?? null,
+      row.translationPath ?? null,
+    );
+  }
+
+  /** Insert/replace a batch of request_metadata rows (no transaction; throws). */
+  #commitMetadataInner(records: readonly RequestMetadataRecord[]): void {
+    for (const row of records) this.#insertMetadataInner(row);
   }
 
   /** Wrap {@link #commitTurnsInner} in its own transaction (spool replay). */
@@ -1608,6 +1958,9 @@ export class IndexDb {
         break;
       case "prompt_versions":
         this.#commitPrompts(entry.records);
+        break;
+      case "request_metadata":
+        this.#transaction(() => this.#commitMetadataInner(entry.records));
         break;
       case "sessions":
         this.#upsertSessions(entry.sessionIds);

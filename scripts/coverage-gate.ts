@@ -160,7 +160,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/logging/index-db.ts",
-    lines: "1402-1403",
+    lines: "1706-1707",
     reason:
       "Statement.finalize() failure guard in IndexDb.close(): clean cached statements on a " +
       "live handle finalize without throwing, and close() is idempotent (#closed), so the " +

@@ -38,6 +38,8 @@ import type {
   PromptPartRef,
   PromptSurface,
   PromptVersionWrite,
+  RequestMetadataRecord,
+  TurnJob,
   TurnOptimizerStats,
   TurnRecord,
   TurnTelemetry,
@@ -69,6 +71,9 @@ const MAX_SEEN_SURFACES = 512;
 
 /** Retention sweep cadence (ms); unref'd, so it never holds the process open. */
 const PRUNE_TICK_MS = 6 * 60 * 60 * 1000;
+
+/** Milliseconds in a day, for the retention cutoff math. */
+const MS_PER_DAY = 86_400_000;
 
 /** Extension of a zstd-compressed, self-contained turn payload. */
 const TURN_EXT_ZST = ".json.zst";
@@ -131,7 +136,7 @@ export interface TurnJobMeta {
 }
 
 /** One job as it crosses into a writer core (in-thread or across the worker). */
-export type WireJob = WireTurnJob | WirePromptJob;
+export type WireJob = WireTurnJob | WirePromptJob | WireMetadataJob;
 
 export interface WireTurnJob {
   readonly kind: "turn";
@@ -153,6 +158,13 @@ export interface WirePromptJob {
   readonly surface: PromptSurface;
 }
 
+/** An always-on request-metadata row: no body, nothing to compress. */
+export interface WireMetadataJob {
+  readonly kind: "metadata";
+  readonly id: number;
+  readonly record: RequestMetadataRecord;
+}
+
 /** Main thread -> writer worker. */
 export type WriterRequest =
   | { readonly type: "init"; readonly config: WriterConfig }
@@ -164,6 +176,7 @@ export type WriterRequest =
       readonly turn: TurnRecord | null;
     }
   | { readonly type: "prompt"; readonly id: number; readonly surface: PromptSurface }
+  | { readonly type: "metadata"; readonly id: number; readonly record: RequestMetadataRecord }
   | { readonly type: "flush"; readonly id: number }
   | { readonly type: "prune"; readonly id: number }
   | { readonly type: "close"; readonly id: number };
@@ -193,7 +206,7 @@ export interface WriterStats {
   readonly flushCount: number;
   /**
    * Committed work units: turn rows (body written, or shed when over the
-   * per-turn cap) plus prompt-library sightings.
+   * per-turn cap), prompt-library sightings and request-metadata rows.
    */
   readonly writtenCount: number;
   /**
@@ -398,7 +411,7 @@ function partRef(content: string): PromptPartRef {
 }
 
 /** Project a turn into the small, clone-safe index metadata. */
-function buildMeta(job: WriterJob, bodyState: BodyState): TurnJobMeta {
+function buildMeta(job: TurnJob, bodyState: BodyState): TurnJobMeta {
   const t = job.turn;
   return {
     sessionId: t.sessionId,
@@ -434,7 +447,7 @@ function buildMeta(job: WriterJob, bodyState: BodyState): TurnJobMeta {
  * the row is marked `shed`; the metadata is always produced. Nothing is
  * serialized here — the record object itself travels to the core.
  */
-function buildWireJob(id: number, job: WriterJob, shed: boolean): WireJob {
+function buildWireJob(id: number, job: TurnJob, shed: boolean): WireJob {
   const dropBody = shed || job.bodyState === "shed";
   const bodyState: BodyState = dropBody ? "shed" : job.bodyState;
   return {
@@ -475,6 +488,8 @@ export class WriterCore {
   #batchIds: number[] = [];
   /** Prompt-only jobs staged for this batch (no turn row accompanies them). */
   #promptJobs = 0;
+  /** Request-metadata rows staged for this batch (metadata-only, no body). */
+  #metadata: RequestMetadataRecord[] = [];
   #prompts = new Map<string, PromptVersionWrite>();
   #seen = new Map<string, { createdAt: string; seenCount: number }>();
   #flushCount = 0;
@@ -513,6 +528,17 @@ export class WriterCore {
       this.#recordPrompt(job.surface, now);
       this.#batchIds.push(job.id);
       this.#promptJobs += 1;
+      return false;
+    }
+    if (job.kind === "metadata") {
+      // Metadata has no body: staged as-is and committed in the same
+      // transaction as any turn rows in this batch. Never shed at this layer.
+      this.#metadata.push(job.record);
+      this.#batchIds.push(job.id);
+      if (this.#metadata.length >= DEFAULT_MAX_BATCH_TURNS) {
+        this.flushBatch();
+        return true;
+      }
       return false;
     }
     const { meta } = job;
@@ -588,17 +614,21 @@ export class WriterCore {
    * one commit per kind.
    */
   flushBatch(): void {
-    if (this.#turns.length === 0 && this.#prompts.size === 0) return;
+    if (this.#turns.length === 0 && this.#prompts.size === 0 && this.#metadata.length === 0) {
+      return;
+    }
     const turns = this.#turns;
     const ids = this.#batchIds;
     const prompts = [...this.#prompts.values()];
-    const committed = turns.length + this.#promptJobs;
+    const metadata = this.#metadata;
+    const committed = turns.length + this.#promptJobs + metadata.length;
     this.#turns = [];
     this.#batchIds = [];
     this.#promptJobs = 0;
     this.#prompts = new Map();
+    this.#metadata = [];
     try {
-      this.#db.commitFlush(turns, prompts);
+      this.#db.commitFlush(turns, prompts, metadata);
       this.#flushCount += 1;
       // The ids are reported only after the rows are durable (inserted, or
       // spooled for replay by IndexDb), so a caller may safely retire them.
@@ -628,6 +658,13 @@ export class WriterCore {
       //    crashed before deleting their files. Those rows are no longer selected
       //    by pruneBodiesOlderThan, so delete their files here too.
       pruned += this.#deleteOrphanedBodies();
+      // 3. Metadata rows share the same retention window (rolling cutoff,
+      //    matching pruneBodiesOlderThan).
+      const cutoff = new Date(Date.now() - days * MS_PER_DAY).toISOString();
+      const prunedMeta = this.#db.pruneRequestMetadata(cutoff);
+      if (prunedMeta > 0) {
+        logger.info("turn writer pruned request metadata rows", { pruned: prunedMeta });
+      }
     } catch (err) {
       logger.warn("turn writer retention sweep failed", { error: errorMessage(err) });
     }
@@ -801,7 +838,28 @@ export class InlineWriter implements TurnWriter {
 
   write(job: WriterJob): void {
     if (this.#state !== "open") {
-      logger.warn("turn writer is not open; dropping turn", { session: job.turn.sessionId });
+      if (job.kind === "metadata") {
+        logger.warn("turn writer is not open; dropping metadata", {
+          requestId: job.record.requestId,
+        });
+      } else {
+        logger.warn("turn writer is not open; dropping turn", { session: job.turn.sessionId });
+      }
+      return;
+    }
+    if (job.kind === "metadata") {
+      // Metadata-only: zero body bytes, so the in-flight byte budget never
+      // sheds it. Only the bounded queue depth can drop it (with a warn).
+      if (this.#depth >= DEFAULT_MAX_QUEUE_DEPTH) {
+        this.#shedCount += 1;
+        logger.warn("turn writer queue saturated; dropping metadata", {
+          requestId: job.record.requestId,
+        });
+        return;
+      }
+      const wire: WireJob = { kind: "metadata", id: this.#nextId++, record: job.record };
+      this.#depth += 1;
+      this.#chain = this.#chain.then(() => this.#consume(wire, 0));
       return;
     }
     const shed =
@@ -967,7 +1025,30 @@ export class WorkerWriter implements TurnWriter {
       return;
     }
     if (this.#state !== "open") {
-      logger.warn("turn writer is not open; dropping turn", { session: job.turn.sessionId });
+      if (job.kind === "metadata") {
+        logger.warn("turn writer is not open; dropping metadata", {
+          requestId: job.record.requestId,
+        });
+      } else {
+        logger.warn("turn writer is not open; dropping turn", { session: job.turn.sessionId });
+      }
+      return;
+    }
+    if (job.kind === "metadata") {
+      // Metadata-only: zero body bytes, so the body budget never sheds it.
+      // Only the bounded queue depth can drop it (with a warn).
+      if (this.#uncommitted.size >= DEFAULT_MAX_QUEUE_DEPTH) {
+        this.#shedCount += 1;
+        logger.warn("turn writer queue saturated; dropping metadata", {
+          requestId: job.record.requestId,
+        });
+        return;
+      }
+      const wire: WireJob = { kind: "metadata", id: this.#nextId++, record: job.record };
+      const env: Envelope = { wire, bytes: 0, bodySent: false };
+      this.#queued.push(env);
+      this.#uncommitted.set(wire.id, env);
+      this.#pump();
       return;
     }
     const shed =
@@ -1199,6 +1280,15 @@ export class WorkerWriter implements TurnWriter {
           type: "prompt",
           id: wire.id,
           surface: wire.surface,
+        } satisfies WriterRequest);
+        continue;
+      }
+      if (wire.kind === "metadata") {
+        // No body, nothing to encode: the record is structured-cloned as-is.
+        worker.postMessage({
+          type: "metadata",
+          id: wire.id,
+          record: wire.record,
         } satisfies WriterRequest);
         continue;
       }

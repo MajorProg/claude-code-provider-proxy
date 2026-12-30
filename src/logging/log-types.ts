@@ -456,15 +456,144 @@ export interface SessionSummary {
 }
 
 /**
- * One unit of deferred work handed to the writer. Built on the request path
- * (which does NO disk I/O, sqlite, or compression) and consumed by the writer,
- * which owns the compression, the turn file and the SQLite rows.
- *
- * A prompt-library sighting with no turn travels separately (see
- * `TurnWriter.writePrompt`), because capture is modular: the library can be
- * recorded while chat-turn capture is off, leaving no turn row and no body.
+ * Writer input for one always-on request-metadata row (`request_metadata`,
+ * spec §4.2): one row per authenticated inference request, success or error,
+ * with no prompt/body/header content. Persisted when `logging.enabled` is true
+ * independently of `logging.capture.*`. Field names mirror the SQLite columns
+ * (snake_case in SQL -> camelCase here); every nullable column may be omitted
+ * and is normalized to NULL. The required fields map to the NOT NULL columns.
  */
-export interface WriterJob {
+export interface RequestMetadataRecord {
+  readonly requestId: string;
+  readonly requestedAt: string;
+  readonly callerKeyLabel: string;
+  readonly modelRequested: string;
+  readonly failoverAttempts: number;
+  readonly respondedAt?: string | null;
+  readonly sessionId?: string | null;
+  readonly servingKeyLabel?: string | null;
+  readonly modelServed?: string | null;
+  readonly provider?: string | null;
+  /** Virtual tier name, or null when the request was direct. */
+  readonly tier?: string | null;
+  readonly status?: number | null;
+  readonly errorClass?: ErrorClass | null;
+  /** Client-sent effort only (`output_config.effort` / `ccpp_reasoning_effort`). */
+  readonly requestedEffort?: string | null;
+  /** Effort actually emitted after precedence/mapping. */
+  readonly effectiveEffort?: string | null;
+  readonly inputTokens?: number | null;
+  readonly outputTokens?: number | null;
+  readonly cacheReadTokens?: number | null;
+  readonly cacheCreationTokens?: number | null;
+  readonly thinkingTokens?: number | null;
+  readonly estimatedInputTokens?: number | null;
+  readonly exactInputTokens?: number | null;
+  readonly ttfbMs?: number | null;
+  readonly latencyMs?: number | null;
+  readonly streamed?: boolean | null;
+  readonly backend?: string | null;
+  readonly translationPath?: string | null;
+}
+
+/**
+ * One `request_metadata` row read back from the index (mirrors its columns).
+ * Required columns are non-null; nullable columns are `| null`; `streamed` is
+ * the 0/1 column surfaced as a boolean (null when never set).
+ */
+export interface RequestMetadataRow {
+  readonly requestId: string;
+  readonly requestedAt: string;
+  readonly respondedAt: string | null;
+  readonly sessionId: string | null;
+  readonly callerKeyLabel: string;
+  readonly servingKeyLabel: string | null;
+  readonly modelRequested: string;
+  readonly modelServed: string | null;
+  readonly provider: string | null;
+  readonly tier: string | null;
+  readonly status: number | null;
+  readonly errorClass: ErrorClass | null;
+  readonly requestedEffort: string | null;
+  readonly effectiveEffort: string | null;
+  readonly inputTokens: number | null;
+  readonly outputTokens: number | null;
+  readonly cacheReadTokens: number | null;
+  readonly cacheCreationTokens: number | null;
+  readonly thinkingTokens: number | null;
+  readonly estimatedInputTokens: number | null;
+  readonly exactInputTokens: number | null;
+  readonly ttfbMs: number | null;
+  readonly latencyMs: number | null;
+  readonly failoverAttempts: number;
+  readonly streamed: boolean | null;
+  readonly backend: string | null;
+  readonly translationPath: string | null;
+}
+
+/**
+ * One summary bucket of `request_metadata`, grouped by
+ * (caller_key_label, tier) over the whole `days` window (the row list is
+ * paginated separately; `byKey` always summarizes the full window).
+ *   - `errors` counts rows with a non-NULL `error_class` (mirrors `analytics`).
+ *   - averages ignore NULL observations and round to the nearest integer
+ *     (0 when the bucket has none).
+ *   - `requestedEffort` / `effectiveEffort` list the DISTINCT non-null effort
+ *     values observed in the bucket, lexicographically sorted and comma-joined
+ *     (e.g. `"high,low"`), or null when no row carried a value. This keeps a
+ *     mixed-effort bucket lossless enough to audit precedence without
+ *     inventing a single "typical" effort.
+ */
+export interface RequestMetadataSummary {
+  readonly keyLabel: string;
+  readonly tier: string | null;
+  readonly requests: number;
+  readonly inputTokens: number;
+  readonly outputTokens: number;
+  readonly cacheReadTokens: number;
+  readonly cacheCreationTokens: number;
+  readonly thinkingTokens: number;
+  readonly avgEstimatedInputTokens: number;
+  readonly avgInputTokens: number;
+  readonly avgTtfbMs: number;
+  readonly errors: number;
+  readonly requestedEffort: string | null;
+  readonly effectiveEffort: string | null;
+}
+
+/** Options for listing `request_metadata` rows (days window + exact filters). */
+export interface ListRequestMetadataOptions {
+  /** UTC-day-aligned window length, clamped 1..90 (non-finite -> 7). */
+  readonly days: number;
+  /** Exact `caller_key_label` filter when provided. */
+  readonly keyLabel?: string;
+  /** Exact `tier` filter when provided. */
+  readonly tier?: string;
+  /** Max rows returned (default 500, max 5000). */
+  readonly limit: number;
+  /** Rows to skip (>= 0). */
+  readonly offset: number;
+}
+
+/** Page of `request_metadata` rows plus the full filtered-window total. */
+export interface RequestMetadataList {
+  readonly rows: RequestMetadataRow[];
+  readonly total: number;
+}
+
+/** Exact filters for {@link RequestMetadataSummary} aggregation. */
+export interface RequestMetadataFilters {
+  readonly keyLabel?: string;
+  readonly tier?: string;
+}
+
+/**
+ * A turn job handed to the writer. Built on the request path (which does NO
+ * disk I/O, sqlite, or compression) and consumed by the writer, which owns the
+ * compression, the turn file and the SQLite rows.
+ */
+export interface TurnJob {
+  readonly kind: "turn";
   readonly turn: TurnRecord;
   /** 1-based sequence assigned to this turn within its session. */
   readonly seq: number;
@@ -475,6 +604,24 @@ export interface WriterJob {
   /** Credential-pool transitions observed while serving this turn. */
   readonly failoverEvents: readonly FailoverEvent[];
 }
+
+/**
+ * An always-on request-metadata job: no body, no compression. It rides the
+ * same writer queue/batch as turn jobs (resolved implementation choice) so a
+ * metadata row commits in the same SQLite transaction pattern.
+ */
+export interface MetadataJob {
+  readonly kind: "metadata";
+  readonly record: RequestMetadataRecord;
+}
+
+/**
+ * One unit of deferred work handed to the writer: a turn job or a metadata
+ * job. A prompt-library sighting with no turn travels separately (see
+ * `TurnWriter.writePrompt`), because capture is modular: the library can be
+ * recorded while chat-turn capture is off, leaving no turn row and no body.
+ */
+export type WriterJob = TurnJob | MetadataJob;
 
 /**
  * Writer configuration, resolved from `logging.*` at LogStore construction. The
