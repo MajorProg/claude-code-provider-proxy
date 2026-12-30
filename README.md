@@ -244,8 +244,8 @@ machine-readable `/status.json` with it. Prometheus metrics are at `/metrics`
 token analytics at `/api/logs/analytics?days=7`; the always-on (capture-independent)
 request metadata — requested/effective effort, token usage, TTFB per request —
 is at admin `GET /api/logs/metadata`. Successful `/v1/messages` responses carry
-`x-ccpp-served-model: <served canonical id>`.
-(also rendered as the Analytics tab on the `/logs` page). Dedicated endpoints
+`x-ccpp-served-model: <served canonical id>` (the Analytics tab on the
+`/logs` page renders the same aggregates). Dedicated endpoints
 `GET /v1/models` and `GET /v1/tiers` on the inference listener return the
 inference-key-gated catalog and tier routing view (for drift checks).
 

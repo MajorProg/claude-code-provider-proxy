@@ -71,8 +71,10 @@ services:
       # declaration's CCPP_ADMIN_KEY_PATH name, both -> secrets/admin_key.
       ADMIN_KEY_FILE: "${ADMIN_KEY_FILE:-}"
       CCPP_ADMIN_KEY_PATH: "${CCPP_ADMIN_KEY_PATH:-/app/secrets/admin_key}"
-      # Server TLS (admin inherits server.tls in the declaration). Missing
-      # files degrade with a warning; production ships real cert/key in ./tls.
+      # Server TLS (admin inherits server.tls in the declaration). Missing or
+      # unreadable cert/key files are a ConfigError at boot (loadTlsMaterial
+      # fails closed — the server never falls back to plaintext); production
+      # ships real cert/key in ./tls (step 4 of docs/rollout-runbook.md).
       TLS_CERT_PATH: "${TLS_CERT_PATH:-/app/tls/server.crt}"
       TLS_KEY_PATH: "${TLS_KEY_PATH:-/app/tls/server.key}"
       # 13 swarm role key files (one distinct owner-only key per role).

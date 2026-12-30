@@ -64,6 +64,7 @@ Record the output tail in the deploy note. If any step is red, stop — do not r
 cd /volume1/docker/ccpp
 TS=$(date +%Y%m%d-%H%M%S)
 mkdir -p "backups/$TS"
+chmod 700 "backups/$TS"   # the backup holds the OLD .env with inline secret values — owner-only
 cp -p config.local.jsonc .env docker-compose.yml "backups/$TS/" 2>/dev/null
 # also back up Dockerfile + logs index/cooldown state if present:
 cp -p Dockerfile "backups/$TS/" 2>/dev/null
@@ -113,8 +114,8 @@ Create the dirs first:
 ```bash
 cd /volume1/docker/ccpp
 mkdir -p secrets/keys tls logs
-chown 1002:10 secrets secrets/keys tls
-chmod 700 secrets secrets/keys tls
+chown 1002:10 secrets secrets/keys tls logs
+chmod 700 secrets secrets/keys tls logs
 ```
 
 ### 3.1 Provider credential files — from the *current* `.env` values, on `.90`, unread
@@ -125,7 +126,9 @@ live `.env` uses a variant:
 
 ```bash
 cd /volume1/docker/ccpp
-extract() { sed -n "s/^$1=//p" .env | head -1 | tr -d '\r\n' > "$2"; }
+umask 077   # secret files are created 0600 from the first write (chmod in §3.4 is belt-and-braces)
+# extract strips one pair of surrounding single/double quotes if the old .env quoted the value
+extract() { sed -n "s/^$1=//p" .env | head -1 | tr -d '\r\n' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" > "$2"; }
 extract BEDROCK_API_KEY          secrets/bedrock_api_key
 extract DEEPSEEK_API_KEY         secrets/deepseek_api_key
 extract ZAI_API_KEY              secrets/zai_api_key_primary
@@ -293,20 +296,24 @@ docker compose up -d --build
 docker compose ps           # wait until the container reports (healthy)
 ```
 
-Offline config sanity before/after start (from the synced checkout on `.90`,
-with the rewritten `.env` in that dir — exit 0 expected):
-
-```bash
-bun run cli doctor --config /volume1/docker/ccpp/config.local.jsonc
-echo "doctor exit: $?"
-```
-
 Wait healthy (HTTPS `HEAD /api/hello` → 204; `--cacert` once the CA is trusted,
 `-k` only for this first loopback probe):
 
 ```bash
 curl -skI https://127.0.0.1:8787/api/hello | head -1     # expect: HTTP/… 204
 curl -sk https://127.0.0.1:8787/api/hello                # expect: {"status":"ok","version":…,"commit":"<head-sha>"}
+```
+
+Then run doctor **inside the container** — never on the NAS host: the host may
+have no Bun, and the rewritten `.env` holds container-absolute
+`/app/secrets|tls/...` paths that only exist inside the image. (The CLI ships
+in the image at `src/cli/` — `bun run cli` = `bun run src/cli/index.ts`;
+doctor's `checkDocker` is warn-only, `--config` mode skips the admin probe,
+and file-mode checks run as the container runtime UID):
+
+```bash
+docker compose exec proxy bun run cli doctor --config /app/config.local.jsonc
+echo "doctor exit: $?"   # expect 0 (warnings allowed; any ERROR line exits 1)
 ```
 
 ---
@@ -318,7 +325,9 @@ with the CA trusted; keep the existing token (the owner inference key value did
 not change in step 3.2):
 
 ```bash
-cp -p ~/.claude/settings.json ~/.claude/settings.json.bak-$(date +%Y%m%d-%H%M%S)
+SETTINGS_BAK=~/.claude/settings.json.bak-$(date +%Y%m%d-%H%M%S)
+cp -p ~/.claude/settings.json "$SETTINGS_BAK"
+echo "settings backup: $SETTINGS_BAK"   # note this path — rollback (§9) restores it
 # edit ~/.claude/settings.json env block:
 #   "ANTHROPIC_BASE_URL": "https://192.168.1.90:8787",
 #   "ANTHROPIC_AUTH_TOKEN": "<unchanged owner inference key>",
@@ -391,26 +400,68 @@ docker inspect claude-code-provider-proxy --format '{{range .Config.Env}}{{print
 
 ### 7.5 413 limits — over the DeepSeek 600000 window and over a role-key band
 
-Estimate ruler: `ceil(bytes/2) × 1.1` → 600k tokens ≈ 1.09 MB of JSON; the
-`compliance` role band (200000) ≈ 364 KB. Body must carry a valid canonical
-`model` (400 runs before the 413 key check):
+Two enforcement layers can fire, and the probes are sized for both:
+
+- **Byte estimate** (`ceil(bytes/2) × 1.1`, pre-routing): a per-key
+  `contextWindowTokens` breach is rejected 413 `request_too_large` naming the
+  key label + limit **before any upstream call** — deterministic, no billing.
+- **R12 exact count** (DeepSeek `countTokens`): at ≥90% of a limit/window the
+  proxy calls `count_tokens` once; exact > key limit → 413 naming the label,
+  exact > candidate window → candidate skipped (all skipped → 413). Repeated
+  `"xxxx…"` filler tokenizes far below its byte estimate and can slip under
+  the exact count and be forwarded as a real (billed) generation — so the
+  filler is natural English sized to exceed the band in **real** tokens, and
+  probe A first previews the exact count via `count_tokens` (no generation).
+
+Assumes `python3` on `.90` for JSON assembly (fallback: build the same bodies
+with `jq -Rs` from the filler files). ~103 chars / ~24 tokens per sentence
+line (~4.3 chars/token): 30000 lines ≈ 3.1 MB ≈ 720k real tokens (> 600000
+window); 10000 lines ≈ 1.0 MB ≈ 240k real tokens (> 200000 compliance band).
 
 ```bash
-python3 - <<'PY'
+SENT='The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet river valley.'
+yes "$SENT" | head -n 30000 > /tmp/ccpp-filler-big.txt     # 600k-window probe body
+yes "$SENT" | head -n 10000 > /tmp/ccpp-filler-role.txt    # 200k-band probe body
+python3 - <<'PYEOF'
 import json
-body={"model":"deepseek.anthropic.global.deepseek-flash","max_tokens":8,
-      "messages":[{"role":"user","content":"x"*1200000}]}
-open("/tmp/ccpp-big.json","w").write(json.dumps(body))
-PY
-curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
-  --data @/tmp/ccpp-big.json $BASE/v1/messages | jq .
-# expect: HTTP 413 request_too_large (over the 600000 deepseek candidate window)
-
-ROLE_KEY=$(cat /volume1/docker/ccpp/secrets/keys/compliance)   # band 200000
-curl -s -H "Authorization: Bearer $ROLE_KEY" -H 'content-type: application/json' \
-  --data @/tmp/ccpp-big.json $BASE/v1/messages | jq .
-# expect: HTTP 413 request_too_large naming key label "compliance" + limit 200000
+for src, dst in [("/tmp/ccpp-filler-big.txt", "/tmp/ccpp-big.json"),
+                 ("/tmp/ccpp-filler-role.txt", "/tmp/ccpp-role.json")]:
+    body = {"model": "deepseek.anthropic.global.deepseek-flash", "max_tokens": 8,
+            "messages": [{"role": "user", "content": open(src).read()}]}
+    open(dst, "w").write(json.dumps(body))
+PYEOF
 ```
+
+Probe A — exact count first (no generation), then the message probe:
+
+```bash
+curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+  --data @/tmp/ccpp-big.json $BASE/v1/messages/count_tokens | jq .
+# expect: input_tokens > 600000 (if not, the filler under-tokenized — enlarge
+# it and re-count; do NOT send the message probe until the count exceeds)
+
+curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $OWNER_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-big.json $BASE/v1/messages | jq .
+# expect: HTTP 413 request_too_large (exact count exceeds the 600000 window)
+```
+
+Probe B — role-key band (byte-estimate layer, fires before routing):
+
+```bash
+ROLE_KEY=$(cat /volume1/docker/ccpp/secrets/keys/compliance)   # band 200000
+curl -s -w '\nHTTP %{http_code}\n' -H "Authorization: Bearer $ROLE_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-role.json $BASE/v1/messages | jq .
+# expect: HTTP 413 request_too_large, message naming key "compliance" and
+# limit 200000, e.g. `Request exceeds contextWindowTokens of key "compliance"
+# (estimated NNN tokens, limit 200000)`
+```
+
+**Interpreting a 200:** if probe A answers 200 instead of 413, the exact count
+came in **under** the band — that is the guard working as designed (estimate
+over-triggered, exact count cleared it), **not** a guard failure. Confirm via
+the metadata row (`exactInputTokens`, §7.6), enlarge the filler, and re-probe
+until the count exceeds 600000; only then is the 413 proven. Never accept a
+200 on the oversized body as a pass.
 
 ### 7.6 Metadata rows (capture off) incl. requested/effective effort per DeepSeek level
 
@@ -475,13 +526,15 @@ curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json
 # note. Client-side WebFetch (a custom tool executed by Claude Code) is unaffected.
 ```
 
-### 7.9 Log modes + doctor exit 0
+### 7.9 Log modes + doctor exit 0 (in-container)
 
 ```bash
 stat -c '%a %n' /volume1/docker/ccpp/logs          # expect 700
 find /volume1/docker/ccpp/logs -type f ! -perm 600 | head   # expect no output
-# (run from the synced checkout on .90, with the rewritten .env present:)
-bun run cli doctor --config deploy/config.jsonc ; echo "doctor exit: $?"   # expect 0
+# doctor runs INSIDE the container (host has no Bun; .env paths are
+# container-absolute /app/... and only resolve there):
+docker compose exec proxy bun run cli doctor --config /app/config.local.jsonc
+echo "doctor exit: $?"   # expect 0 (warnings allowed; any ERROR line exits 1)
 ```
 
 If every check passes, record the verification results (no secret values) in
@@ -514,6 +567,23 @@ If every check passes, record the verification results (no secret values) in
 
 ## 9. Rollback
 
+**First restore the local client** (`local:`, the machine whose
+`~/.claude/settings.json` step 6 rewrote to HTTPS). If it is left pointing at
+`https://192.168.1.90:8787` with `NODE_EXTRA_CA_CERTS`, Claude Code will keep
+trying HTTPS against the restored old (HTTP) container:
+
+```bash
+SETTINGS_BAK=$(ls -t ~/.claude/settings.json.bak-* | head -1)   # the §6 backup
+cp -p "$SETTINGS_BAK" ~/.claude/settings.json
+jq -r '.env.ANTHROPIC_BASE_URL, .env.NODE_EXTRA_CA_CERTS' ~/.claude/settings.json
+# expect: the OLD base URL (pre-rollout value) and NODE_EXTRA_CA_CERTS absent/null.
+# Restoring the pre-edit backup removes the §6 NODE_EXTRA_CA_CERTS entry; if you
+# had added NODE_EXTRA_CA_CERTS outside that backup, remove it from the env block
+# (or unset it in the shell env) by hand and restart Claude Code.
+```
+
+Then roll back the server:
+
 ```bash
 cd /volume1/docker/ccpp
 TS=<the timestamp recorded in step 1>
@@ -534,3 +604,5 @@ curl -skI https://127.0.0.1:8787/api/hello | head -1   # old behavior may be HTT
 - Secret files under `secrets/`/`tls/` are inert after rollback (old compose
   does not mount them); delete `secrets/keys/*` role files only deliberately —
   they are the only copy of the generated role keys.
+- Local client: verify Claude Code starts against the restored settings (old
+  base URL, no `NODE_EXTRA_CA_CERTS` requirement) before declaring rollback done.

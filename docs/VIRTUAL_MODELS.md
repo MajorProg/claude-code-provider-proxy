@@ -8,7 +8,8 @@ DeepSeek clone tiers, `cloneOf` providers and `blockedModels` — see
 `server-dispatch`/`capture-wiring`/`cli-*`). The engine lives in `src/failover.ts`;
 tier expansion in `src/router.ts` (`routeCandidates`/`virtualTierStatuses`);
 pools validate/serialize in `src/config.ts`. This file is hand-maintained
-(the rest of `docs/` is generated code-summary output).
+— like the rest of `docs/`, which has **no doc generator** in this repo
+(see the deviation notes in `docs/deploy-notes.md`).
 
 ## Problem
 

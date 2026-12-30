@@ -617,7 +617,8 @@ Extend `MetricsRegistry` (in-memory, bounded):
     source, and credential cooldown/quota/account-scoped state is keyed by the
     base `credentialScope` (`cloneOf ?? provider`) so a 429 benches all clones
     together; eurouter, gemini, mistral (each with explicit `reasoning.wire`,
-    `none` unless verified), zai (zaiWire + reasoning); **no meta provider**.
+    `none` unless verified), zai (zaiWire + reasoning) *(superseded for the
+    deploy declaration by the 2026-12-30 amendment below)*; **no meta provider**.
     **DeepSeek native model id (#1086):** verified with one live request on
     2026-12-29 — `deepseek-flash` is a valid native id (`POST
     api.deepseek.com/anthropic/v1/messages` with `model: "deepseek-flash"` →
@@ -647,6 +648,21 @@ Extend `MetricsRegistry` (in-memory, bounded):
   - `admin`: port 8788, owner admin key file ref, TLS inherited;
   - `server.tls`: cert/key file refs; `server.port` 8787;
   - `logging`: enabled true, capture all false, dir `./logs`.
+- **Amendment 2026-12-30 (supersedes the declaration bullet above where they
+  disagree):** in `deploy/config.jsonc` as shipped, **zai is on the native
+  Anthropic wire** — `type: "anthropic"`, `https://api.z.ai/api/anthropic`,
+  bearer, `countTokens: true`, `accountScoped: true` — with
+  `reasoning: {wire: "none"}` (coordinator ruling for live parity with the
+  pre-M6 production config: same canonical ids/backends, discovery and tier
+  candidates unchanged). Consequences, intentional and **not** a regression
+  (identical to pre-M3 live behavior): an explicit client effort control on a
+  zai candidate is rejected `400` naming the provider, and a role key's
+  `defaultEffort` is inert for the zai candidate — it applies only when
+  failover reaches a DeepSeek candidate (whose
+  `anthropic_reasoning_effort` wire carries it). The `zaiWire` OpenAI-wire
+  mode (`openai_reasoning_effort`, preserved thinking — §2 above) remains an
+  **opt-in capability** for a `type: "openai"` z.ai provider (commented
+  alternative in `config.example.jsonc`), not used by the declaration.
 - **Compose/env**: compose passes only `*_FILE` path variables (never secret
   values) + non-secret settings; mounts `./secrets:/app/secrets:ro` and
   `./tls:/app/tls:ro`; publishes inference port and admin port on `${BIND_IP}`
