@@ -31,8 +31,11 @@ graph LR
 Claude Code is configured with `ANTHROPIC_BASE_URL` pointing at the proxy and
 `ANTHROPIC_AUTH_TOKEN` set to an **inference key**. The proxy serves **two
 listeners** (`startListeners` in `server.ts`): the inference listener
-(8787, `server.tls` when configured) and the admin listener (8788, only when
-an `admin` block is configured). Each listener has its own handler
+(8787, `server.tls` when configured without `tlsPort`) and the admin listener
+(8788, only when an `admin` block is configured). In dual-listener mode
+(`server.tls` + `server.tlsPort`, production 8789) a third socket serves the
+SAME inference handler over HTTPS on `tlsPort` while 8787 stays plain HTTP
+(explicit Owner choice for unchanged home settings; startup warning). Each listener has its own handler
 (`createFetchHandler(getRuntime, reloadRuntime, surface)`) and declarative
 route table (`INFERENCE_ROUTES` / `ADMIN_ROUTES`), which match the method +
 path to a `Route`, apply that route's auth/CSRF gates, and dispatch to a
@@ -348,9 +351,13 @@ replaced — all without a process restart.
   the browser calls a server-side `/api/chat` endpoint — no credential is ever
   placed in the HTML.
 - **LAN-only network exposure**: the container listens on `0.0.0.0` internally
-  (both listeners), but Docker publishes both ports only on `${BIND_IP}` (LAN
+  (all listeners), but Docker publishes the three ports (8787 plain inference,
+  8789 HTTPS inference, 8788 admin) only on `${BIND_IP}` (LAN
   IPv4) and `127.0.0.1` — never `0.0.0.0` host-side — keeping the service off
   VPN/public interfaces at the network layer. Native TLS (`server.tls` /
   `admin.tls`, admin inherits `server.tls` when unset) terminates on the
   listeners themselves; a non-loopback admin bind requires TLS (without it the
   admin bind is downgraded to loopback with a warning — see `startListeners`).
+  Hard rule R25 has one explicit Owner-accepted exception: dual mode's plain
+  HTTP inference listener on 8787 (home settings unchanged; swarm must use
+  HTTPS on 8789).

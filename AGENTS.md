@@ -84,8 +84,9 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
 ### Key entry points
 - **`src/server.ts` → `main()`** — loads config, builds the `Runtime`
   (token provider + discovery + catalog + log store), starts the INFERENCE
-  listener (`PORT`, default 8787) and optional ADMIN listener (`ADMIN_PORT`,
-  default 8788) through `startListeners`, and owns the config hot-reload
+  listener (`PORT`, default 8787), the optional dual-mode HTTPS INFERENCE
+  listener (`server.tlsPort`, e.g. 8789) and optional ADMIN listener
+  (`ADMIN_PORT`, default 8788) through `startListeners`, and owns the config hot-reload
   (`reloadRuntime`, serialized, atomic). `createFetchHandler(getRuntime,
   reloadRuntime, surface)` builds one handler per surface (`"inference"` |
   `"admin"`) backed by the declarative `INFERENCE_ROUTES` / `ADMIN_ROUTES`
@@ -117,8 +118,9 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `PROXY_INBOUND_KEY_FILE` / `ADMIN_KEY_FILE` to `.env`, and auto-derives
   `BIND_IP`; the legacy inline `PROXY_INBOUND_KEY` still works with a warning
   (and `setup`/`up` migrate it to the file form). CLI `.env` knobs for the
-  split listeners: `PORT` (inference, 8787), `ADMIN_PORT` (admin, 8788) and
-  admin client overrides `CCPP_ADMIN_URL` / `CCPP_TLS_CA_FILE`; `status`,
+  split listeners: `PORT` (inference, 8787; host-side `TLS_INFERENCE_PORT`
+  maps the dual-mode HTTPS inference port, default 8789), `ADMIN_PORT` (admin,
+  8788) and admin client overrides `CCPP_ADMIN_URL` / `CCPP_TLS_CA_FILE`; `status`,
   `ping`, and `doctor` talk to the admin listener (`https://` when TLS / CA is
   configured) using the key read at call time from `ADMIN_KEY_FILE`.
   `doctor --config <path>` validates a specific config file offline (env =
@@ -127,10 +129,15 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   warning, legacy `${VAR}` → warning; Bedrock is optional, so its missing env/
   file is a `bedrock disabled` warning while loose permissions stay an
   error), TLS files readable (warning when
-  `server.tls` absent), admin keys + TLS/loopback rule, external providers
+  `server.tls` absent), admin keys + TLS/loopback rule, a WARN informational
+  dual-listener line when `server.tls` + `server.tlsPort` are configured
+  (plain HTTP inference explicitly enabled on host:port; non-loopback notes the
+  LAN plaintext exception and points TLS clients to https://host:tlsPort —
+  never an error), external providers
   missing `contextWindows` (warning), `blockedModels` matches in
   `virtualModels`/providers (**error**), log dirs 0700 / files 0600 under
-  `logging.dir` (error when looser), and listener/port conflicts; it also shows
+  `logging.dir` (error when looser), and listener/port conflicts (incl.
+  `tlsPort` range/conflicts and `tlsPort` requiring `server.tls`); it also shows
   the version+commit and env/config paths. The pure seam
   `doctorConfigDiagnostics(config, env, opts)` is exported for tests; plain
   `doctor` additionally prints the soft admin reachability probe (never fails
@@ -159,9 +166,11 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   explicit `.ts` import extensions and `import type` for type-only imports.
   Strict flags include `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`.
   `include` covers `src`, `tests`, **and** `scripts`.
-- **Docker/compose (production shape, mirrored to .90)**: both listener
-  ports are published only on `${BIND_IP}` (LAN) + `127.0.0.1`, never
-  `0.0.0.0` host-side. Compose requires `BIND_IP` and
+- **Docker/compose (production shape, mirrored to .90)**: all THREE listener
+  ports — 8787 plain HTTP inference, 8789 HTTPS inference, 8788 admin — are
+  published only on `${BIND_IP}` (LAN) + `127.0.0.1`, never
+  `0.0.0.0` host-side (compose `TLS_INFERENCE_PORT` defaults the host-side
+  HTTPS inference mapping to 8789). Compose requires `BIND_IP` and
   `PROXY_INBOUND_KEY_FILE` (both `:?`-gated; `setup`/`up` migrate a
   legacy-only `.env`). The `environment` block carries ONLY `*_PATH`/`*_FILE`
   path indirections — every `deploy/config.jsonc` ref defaults to its
@@ -184,9 +193,11 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `./logs` persists. In `--local` mode `BIND_IP` becomes the server `HOST`
   bind. The base image is digest-pinned (`oven/bun:1.4.5-alpine@sha256:…`),
   `config.example.jsonc` ships in the image for the missing-config bootstrap,
-  and both the Dockerfile `HEALTHCHECK` and compose healthcheck assert a 2xx
-  `HEAD /api/hello`/HTTPS-capable health probe (204/200) rather than merely
-  any HTTP response.
+  `EXPOSE 8787 8788 8789`, and both the Dockerfile `HEALTHCHECK` and compose
+  healthcheck (byte-identical) assert a 2xx `HEAD /api/hello` probe: HTTPS on
+  the TLS inference port 8789 first (`rejectUnauthorized: false`,
+  self-signed accepted on loopback), falling back to plain HTTP on 8787 so
+  dev configs without `server.tls` still pass.
 - **Config**: `config.local.jsonc` (JSONC) with `${ENV}` interpolation — bare
   `${VAR}` unset/empty resolves EMPTY with a load warning (missing info
   degrades: provider/region goes inactive, never a boot crash; warning names
@@ -210,7 +221,16 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `blockedModels` is a glob list (`*`/`?`) on full canonical ids; blocked
   models never route and are filtered from discovery/listings. `server.tls` /
   `admin.tls` (`{certFile, keyFile}`, owner-only key file, read at boot) enable
-  native HTTPS; optional `admin: {port, host?, tls?, keys}` defines the admin
+  native HTTPS. Optional `server.tlsPort` (integer 1..65535, requires
+  `server.tls`, must differ from `server.port` and `admin.port`; config-only,
+  no env override; serialized/round-tripped) enables DUAL inference listeners:
+  `server.tlsPort` serves the SAME inference handler over HTTPS with
+  `server.tls`, while `server.port` serves plain HTTP (explicit Owner choice
+  for home settings; `startListeners` logs a startup warning naming host:port,
+  mentioning LAN plaintext when non-loopback; doctor emits a WARN
+  informational line, never an error). Without `tlsPort`, `server.tls` keeps
+  the original single-listener behavior (inference on `server.port` is HTTPS).
+  Optional `admin: {port, host?, tls?, keys}` defines the admin
   listener and its separate key pool (`keys` entries are
   `{label, key|keyFile}` with unique labels; no ephemeral admin key). **Boot
   never fails for missing info**: a missing config file
@@ -236,9 +256,13 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   rollout** (H4 directive 2026-12-29 — no agent builds/changes `.90`). Every
   provider credential is a `${*_FILE}` ref; inbound/admin key files and TLS
   files are `${*_PATH}` path refs (no secret values anywhere). Contents:
-  `server` host `127.0.0.1` port 8787 with `tls` (`TLS_CERT_PATH`/
-  `TLS_KEY_PATH`); `admin` port 8788 with one owner admin key file (inherits
-  server TLS); no `meta` provider plus `blockedModels: ["meta.*",
+  `server` host `127.0.0.1` port 8787 plain HTTP + `tlsPort` 8789 HTTPS with
+  `tls` (`TLS_CERT_PATH`/`TLS_KEY_PATH`) — explicit dual-listener Owner
+  decision 2026-12-30 so home `~/.claude/settings.json` stays unchanged
+  (`http://192.168.1.90:8787`) while swarm clients use
+  `https://192.168.1.90:8789` + CA; `admin` port 8788 HTTPS with one owner
+  admin key file (inherits server TLS); no `meta` provider plus
+  `blockedModels: ["meta.*",
   "*muse-ember*"]` (R2/H2); providers `bedrock`, `deepseek` (+ `reasoning:
   {wire:"anthropic_reasoning_effort"}` and `contextWindows` 600000) with
   `cloneOf` clones `deepseek-max`/`deepseek-high`/`deepseek-low`
@@ -762,8 +786,8 @@ rule (never invent a window).
   embedded-restore for URLs) so a save never bakes a resolved secret into
   `config.local.jsonc`. `GET /api/config` still returns resolved values for
   display only.
-- **LAN-only bind.** The container listens on `0.0.0.0` (both listeners)
-  internally, but the host publishes both ports **only** on `${BIND_IP}` (LAN
+- **LAN-only bind.** The container listens on `0.0.0.0` (all listeners)
+  internally, but the host publishes the three ports **only** on `${BIND_IP}` (LAN
   IPv4) + `127.0.0.1` — never `0.0.0.0` host-side. Compose requires `BIND_IP`; the Bun CLI
   auto-derives it (RFC-1918, physical interface, excluding VPN/virtual NICs)
   and writes it to `.env`. In `--local` mode it becomes the server `HOST`
@@ -783,6 +807,15 @@ rule (never invent a window).
   (`server.tls`, optionally overridden by `admin.tls`) is required for any
   non-loopback admin bind; without TLS the admin listener is loopback-only
   (non-loopback binds are downgraded to `127.0.0.1` with a warning).
+  **Dual-listener inference (`server.tlsPort`, explicit Owner decision
+  2026-12-30):** hard rule R25 (TLS on every listener) has one explicitly
+  Owner-accepted exception: the production declaration sets
+  `server.tlsPort: 8789` alongside `server.tls`, so 8789 serves HTTPS for
+  swarm clients while `server.port` 8787 serves the SAME inference handler
+  over plain HTTP so the home `~/.claude/settings.json` stays unchanged
+  (`http://192.168.1.90:8787`). A startup warning names the plain-HTTP
+  host:port (LAN plaintext when non-loopback); admin remains HTTPS on 8788.
+  Swarm clients MUST use `https://192.168.1.90:8789` (+ CA trust).
 - **Prompt caching.** Provider-native prompt caching needs no code: the
   passthrough path forwards `cache_control` markers verbatim, and OpenAI-type
   providers cache automatically. Gateway-side semantic response caching is

@@ -1084,7 +1084,18 @@ export const DEFAULT_TOKEN_OPTIMIZATION: TokenOptimizationConfig = {
 };
 
 export interface ProxyConfig {
-  readonly server: { readonly host: string; readonly port: number; readonly tls?: TlsConfig };
+  readonly server: {
+    readonly host: string;
+    readonly port: number;
+    /**
+     * Optional dual-listener mode: when set (requires `tls`), `port` serves
+     * the inference surface over plain HTTP while this port serves the same
+     * inference surface over HTTPS using `server.tls` (explicit Owner choice
+     * for LAN home clients whose settings stay unchanged).
+     */
+    readonly tlsPort?: number;
+    readonly tls?: TlsConfig;
+  };
   readonly inboundAuth: InboundAuthConfig;
   /** Optional admin listener config (R23); absent = no admin listener. */
   readonly admin?: AdminConfig;
@@ -1488,7 +1499,7 @@ function validateTls(raw: unknown, where: string, ctx: ValidationContext): TlsCo
 function validateServer(
   raw: unknown,
   ctx: ValidationContext,
-): { host: string; port: number; tls?: TlsConfig } {
+): { host: string; port: number; tlsPort?: number; tls?: TlsConfig } {
   assert(isRecord(raw), "config.server must be an object");
   const host = assertNonEmptyString(
     decodeMarkers(assertNonEmptyString(raw.host, "config.server.host"), ctx.table),
@@ -1510,7 +1521,28 @@ function validateServer(
     "config.server.port must be an integer in (0, 65536)",
   );
   const tls = raw.tls === undefined ? undefined : validateTls(raw.tls, "config.server.tls", ctx);
-  return { host, port, ...(tls !== undefined ? { tls } : {}) };
+  let tlsPort: number | undefined;
+  if (raw.tlsPort !== undefined) {
+    assert(
+      typeof raw.tlsPort === "number" &&
+        Number.isInteger(raw.tlsPort) &&
+        raw.tlsPort > 0 &&
+        raw.tlsPort < 65536,
+      "config.server.tlsPort must be an integer in (0, 65536)",
+    );
+    assert(
+      tls !== undefined,
+      "config.server.tlsPort requires config.server.tls (dual HTTP/HTTPS inference listeners)",
+    );
+    assert(raw.tlsPort !== port, "config.server.tlsPort must differ from config.server.port");
+    tlsPort = raw.tlsPort;
+  }
+  return {
+    host,
+    port,
+    ...(tlsPort !== undefined ? { tlsPort } : {}),
+    ...(tls !== undefined ? { tls } : {}),
+  };
 }
 
 /**
@@ -2668,6 +2700,12 @@ function validateConfigWithContext(raw: unknown, ctx: ValidationContext): ProxyC
   const server = validateServer(raw.server, ctx);
   const inboundAuth = validateInboundAuth(raw.inboundAuth, ctx);
   const admin = raw.admin === undefined ? undefined : validateAdmin(raw.admin, ctx);
+  if (server.tlsPort !== undefined && admin !== undefined) {
+    assert(
+      server.tlsPort !== admin.port,
+      "config.server.tlsPort must differ from config.admin.port",
+    );
+  }
 
   const primaryRegionRaw =
     typeof raw.primaryRegion === "string"
@@ -3745,6 +3783,7 @@ export function serializeConfig(
     server: {
       host: config.server.host,
       port: config.server.port,
+      ...(config.server.tlsPort !== undefined ? { tlsPort: config.server.tlsPort } : {}),
       ...(config.server.tls ? { tls: serializeTls(config.server.tls) } : {}),
     },
     inboundAuth: {

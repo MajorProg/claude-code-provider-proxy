@@ -110,10 +110,11 @@ describe("deploy/config.jsonc — declaration loads cleanly", () => {
     expect(cfg.loadWarnings).toBeUndefined();
   });
 
-  test("server TLS uses the TLS_*_PATH path refs; admin inherits TLS on port 8788", () => {
+  test("server TLS uses the TLS_*_PATH path refs; tlsPort 8789 dual inference; admin inherits TLS on 8788", () => {
     expect(cfg.server).toEqual({
       host: "127.0.0.1",
       port: 8787,
+      tlsPort: 8789,
       tls: {
         certFile: envValue("TLS_CERT_PATH"),
         keyFile: envValue("TLS_KEY_PATH"),

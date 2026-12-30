@@ -224,9 +224,11 @@ export interface StartListenersOptions {
   readonly serve?: ServeFn | typeof Bun.serve;
 }
 
-/** Both listener servers returned by {@link startListeners}. */
+/** Listener servers returned by {@link startListeners}. */
 export interface StartedListeners {
   readonly inference: ListenerServer;
+  /** Dual-listener mode only: HTTPS inference listener on `server.tlsPort`. */
+  readonly inferenceTls?: ListenerServer;
   readonly admin?: ListenerServer;
 }
 
@@ -248,6 +250,11 @@ function bunServe(options: ServeOptions): ListenerServer {
  * - Inference binds `resolveBindHost(config.server.host, HOST)` on
  *   `PORT` (env override) else `config.server.port`, with TLS material from
  *   `config.server.tls`. Without TLS it stays HTTP with a warning.
+ * - Dual-listener mode (`server.tls` + `server.tlsPort`): `server.port` serves
+ *   the SAME inference handler over plain HTTP (explicit Owner choice for
+ *   unchanged home settings; a startup warning names host:port) while an
+ *   additional HTTPS inference listener serves on `server.tlsPort` using
+ *   `server.tls`. Clients needing TLS use the tlsPort listener.
  * - Admin binds `resolveBindHost(config.admin.host ?? config.server.host,
  *   ADMIN_HOST)` on `ADMIN_PORT` (env override) else `config.admin.port`, with
  *   TLS from `admin.tls ?? server.tls`. When no TLS is configured the admin
@@ -262,13 +269,33 @@ export function startListeners(opts: StartListenersOptions): StartedListeners {
   const env = opts.env ?? Bun.env;
   const serveFn = (opts.serve ?? bunServe) as ServeFn;
 
-  // Resolve BOTH listeners (ports, hosts, TLS files, warnings) before binding
-  // either one, so an invalid admin env/TLS config never leaves a half-started
-  // inference listener behind.
+  // Resolve ALL listeners (ports, hosts, TLS files, warnings) before binding
+  // any one of them, so an invalid second listener/TLS config never leaves a
+  // half-started server behind.
   const inferenceBind = resolveBindHost(config.server.host, env.HOST);
   const inferencePort = parsePortOverride(env.PORT, config.server.port, "PORT");
   const serverTlsCfg = config.server.tls;
-  const inferenceTls = serverTlsCfg === undefined ? undefined : loadTlsMaterial(serverTlsCfg);
+
+  let inferenceTlsPlan: { hostname: string; port: number; tls: TlsMaterial } | undefined;
+  let inferenceTlsMaterial: TlsMaterial | undefined;
+  if (serverTlsCfg !== undefined) {
+    const material = loadTlsMaterial(serverTlsCfg);
+    if (config.server.tlsPort !== undefined) {
+      if (config.server.tlsPort === inferencePort) {
+        throw new Error(
+          `config.server.tlsPort ${config.server.tlsPort} conflicts with the inference port ${inferencePort}`,
+        );
+      }
+      inferenceTlsPlan = {
+        hostname: inferenceBind.host,
+        port: config.server.tlsPort,
+        tls: material,
+      };
+    } else {
+      // Single-listener mode: inference on server.port speaks HTTPS.
+      inferenceTlsMaterial = material;
+    }
+  }
 
   let adminPlan: { hostname: string; port: number; tls: TlsMaterial | undefined } | undefined;
   const adminCfg = config.admin;
@@ -292,6 +319,11 @@ export function startListeners(opts: StartListenersOptions): StartedListeners {
       }
     }
     const adminPort = parsePortOverride(env.ADMIN_PORT, adminCfg.port, "ADMIN_PORT");
+    if (inferenceTlsPlan !== undefined && inferenceTlsPlan.port === adminPort) {
+      throw new Error(
+        `config.server.tlsPort ${inferenceTlsPlan.port} conflicts with the admin port ${adminPort}`,
+      );
+    }
     const adminTls = adminTlsCfg === undefined ? undefined : loadTlsMaterial(adminTlsCfg);
     adminPlan = { hostname: adminHost, port: adminPort, tls: adminTls };
   }
@@ -303,6 +335,17 @@ export function startListeners(opts: StartListenersOptions): StartedListeners {
   }
   if (serverTlsCfg === undefined) {
     logger.warn("inference listener without TLS; HTTP is for local development only");
+  } else if (inferenceTlsPlan !== undefined) {
+    const hostPort = `${inferenceTlsPlan.hostname}:${inferencePort}`;
+    if (isLoopbackHost(inferenceTlsPlan.hostname)) {
+      logger.warn(
+        `plain HTTP inference listener enabled on ${hostPort} (dual-listener mode; HTTPS inference is on ${inferenceTlsPlan.hostname}:${inferenceTlsPlan.port})`,
+      );
+    } else {
+      logger.warn(
+        `plain HTTP inference listener enabled on ${hostPort} — LAN plaintext (explicit dual-listener mode); TLS clients must use https://${inferenceTlsPlan.hostname}:${inferenceTlsPlan.port}`,
+      );
+    }
   }
 
   const inference = serveFn({
@@ -310,8 +353,19 @@ export function startListeners(opts: StartListenersOptions): StartedListeners {
     port: inferencePort,
     fetch: inferenceHandler,
     idleTimeout: 0,
-    ...(inferenceTls !== undefined ? { tls: inferenceTls } : {}),
+    ...(inferenceTlsMaterial !== undefined ? { tls: inferenceTlsMaterial } : {}),
   });
+
+  let inferenceTls: ListenerServer | undefined;
+  if (inferenceTlsPlan !== undefined) {
+    inferenceTls = serveFn({
+      hostname: inferenceTlsPlan.hostname,
+      port: inferenceTlsPlan.port,
+      fetch: inferenceHandler,
+      idleTimeout: 0,
+      tls: inferenceTlsPlan.tls,
+    });
+  }
 
   let admin: ListenerServer | undefined;
   if (adminPlan !== undefined) {
@@ -323,7 +377,11 @@ export function startListeners(opts: StartListenersOptions): StartedListeners {
       ...(adminPlan.tls !== undefined ? { tls: adminPlan.tls } : {}),
     });
   }
-  return { inference, ...(admin !== undefined ? { admin } : {}) };
+  return {
+    inference,
+    ...(inferenceTls !== undefined ? { inferenceTls } : {}),
+    ...(admin !== undefined ? { admin } : {}),
+  };
 }
 
 /**
@@ -355,6 +413,7 @@ export function listenerTopologyKey(
   return JSON.stringify([
     inferenceHost,
     inferencePort,
+    config.server.tlsPort ?? null,
     serverTls?.certFile ?? null,
     serverTls?.keyFile ?? null,
     admin === undefined
@@ -2955,6 +3014,8 @@ export interface SignalEmitter {
 /** Options for {@link installShutdownHandlers} (all injectable for tests). */
 export interface ShutdownOptions {
   readonly server: StoppableServer;
+  /** Optional dual-mode HTTPS inference listener stopped in the same shutdown. */
+  readonly inferenceTlsServer?: StoppableServer;
   /** Optional second listener (the admin listener) stopped in the same shutdown. */
   readonly adminServer?: StoppableServer;
   readonly logStore: LogStore;
@@ -2977,7 +3038,9 @@ export function installShutdownHandlers(
   const handler = (): void => {
     if (fired) return;
     fired = true;
-    const servers = opts.adminServer !== undefined ? [opts.server, opts.adminServer] : opts.server;
+    const servers: StoppableServer[] = [opts.server];
+    if (opts.inferenceTlsServer !== undefined) servers.push(opts.inferenceTlsServer);
+    if (opts.adminServer !== undefined) servers.push(opts.adminServer);
     void shutdownGracefully(servers, opts.logStore, opts.timeoutMs).then(() => opts.exit(0));
   };
   processLike.on("SIGINT", handler);
@@ -3065,27 +3128,40 @@ async function main(): Promise<void> {
 
   const inferenceHandler = createFetchHandler(() => runtime, reloadRuntime, "inference");
   const adminHandler = createFetchHandler(() => runtime, reloadRuntime, "admin");
-  const { inference: server, admin: adminServer } = startListeners({
+  const {
+    inference: server,
+    inferenceTls: inferenceTlsServer,
+    admin: adminServer,
+  } = startListeners({
     config: initialConfig,
     inferenceHandler,
     adminHandler,
     env: Bun.env,
   });
 
-  // Graceful shutdown: stop accepting on BOTH listeners + flush/close the log
-  // store (bounded) before exiting, so queued turn metadata and body files are
-  // not dropped.
+  // Graceful shutdown: stop accepting on ALL listeners (plain inference,
+  // optional HTTPS inference, admin) + flush/close the log store (bounded)
+  // before exiting, so queued turn metadata and body files are not dropped.
   installShutdownHandlers({
     server,
+    ...(inferenceTlsServer !== undefined ? { inferenceTlsServer } : {}),
     ...(adminServer !== undefined ? { adminServer } : {}),
     logStore: runtime.logStore,
     exit: process.exit,
   });
 
-  const inferenceScheme = initialConfig.server.tls !== undefined ? "https" : "http";
+  const dualInference =
+    initialConfig.server.tls !== undefined && initialConfig.server.tlsPort !== undefined;
+  const inferenceScheme =
+    initialConfig.server.tls !== undefined && !dualInference ? "https" : "http";
   console.log(
     `claude-code-provider-proxy listening on ${inferenceScheme}://${server.hostname}:${server.port}`,
   );
+  if (inferenceTlsServer !== undefined) {
+    console.log(
+      `Inference TLS listener listening on https://${inferenceTlsServer.hostname}:${inferenceTlsServer.port}`,
+    );
+  }
   if (adminServer !== undefined) {
     const adminTls = initialConfig.admin?.tls ?? initialConfig.server.tls;
     const adminScheme = adminTls !== undefined ? "https" : "http";

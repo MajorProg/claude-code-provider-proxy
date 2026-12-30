@@ -2305,7 +2305,96 @@ describe("validateConfig — server.tls + admin listener config (R23/R25)", () =
   });
 });
 
+describe("validateConfig — server.tlsPort dual HTTP/HTTPS inference listeners", () => {
+  const TLS_RAW = { certFile: "/run/tls/cert.pem", keyFile: "/run/tls/key.pem" };
+  const ADMIN_KEYS_RAW = [{ label: "owner", key: "admin-secret-123" }];
+
+  test("accepts tlsPort with server.tls; distinct from server.port and admin.port", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW, tlsPort: 8789 },
+      admin: { port: 8788, keys: ADMIN_KEYS_RAW },
+    });
+    expect(cfg.server.tlsPort).toBe(8789);
+    expect(cfg.server.tls).toEqual(TLS_RAW);
+  });
+
+  test("rejects tlsPort without server.tls", () => {
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        server: { ...structuredClone(VALID_RAW.server), tlsPort: 8789 },
+      }),
+    ).toThrow(/config\.server\.tlsPort requires config\.server\.tls/);
+  });
+
+  test("rejects out-of-range / non-integer tlsPort", () => {
+    for (const tlsPort of [0, 65536, -1, 1.5, "8789", null]) {
+      expect(() =>
+        validateConfig({
+          ...structuredClone(VALID_RAW),
+          server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW, tlsPort },
+        }),
+      ).toThrow(/config\.server\.tlsPort must be an integer in \(0, 65536\)/);
+    }
+  });
+
+  test("rejects tlsPort equal to server.port or admin.port", () => {
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW, tlsPort: 8787 },
+      }),
+    ).toThrow(/tlsPort must differ from config\.server\.port/);
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW, tlsPort: 8788 },
+        admin: { port: 8788, keys: ADMIN_KEYS_RAW },
+      }),
+    ).toThrow(/tlsPort must differ from config\.admin\.port/);
+    // The default admin port 8788 also conflicts.
+    expect(() =>
+      validateConfig({
+        ...structuredClone(VALID_RAW),
+        server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW, tlsPort: 8788 },
+        admin: { keys: ADMIN_KEYS_RAW },
+      }),
+    ).toThrow(/tlsPort must differ from config\.admin\.port/);
+  });
+
+  test("keeps the old single-listener TLS shape when tlsPort is absent", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      server: { ...structuredClone(VALID_RAW.server), tls: TLS_RAW },
+    });
+    expect("tlsPort" in cfg.server).toBe(false);
+    expect(cfg.server.tlsPort).toBeUndefined();
+  });
+});
+
 describe("serializeConfig — server.tls / admin round-trip (R23/R25)", () => {
+  test("serializes server.tlsPort and round-trips; absent tlsPort stays omitted", () => {
+    const cfg = validateConfig({
+      ...structuredClone(VALID_RAW),
+      server: {
+        ...structuredClone(VALID_RAW.server),
+        tls: { certFile: "/tls/cert.pem", keyFile: "/tls/key.pem" },
+        tlsPort: 8789,
+      },
+    });
+    const out = serializeConfig(cfg, {});
+    expect(out.server).toEqual({
+      host: "127.0.0.1",
+      port: 8787,
+      tlsPort: 8789,
+      tls: { certFile: "/tls/cert.pem", keyFile: "/tls/key.pem" },
+    });
+    expect(validateConfig(out)).toEqual(cfg);
+    const plain = serializeConfig(validateConfig(structuredClone(VALID_RAW)), {});
+    expect((plain.server as Record<string, unknown>).tlsPort).toBeUndefined();
+  });
+
   test("serializes server.tls + admin and re-validates to the same config", () => {
     const cfg = validateConfig({
       ...structuredClone(VALID_RAW),

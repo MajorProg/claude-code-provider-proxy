@@ -12,8 +12,9 @@ import { describe, expect, test } from "bun:test";
  *   default where the declaration uses a bare ref) and documented in
  *   .env.example — the drift that silently benched provider keys before;
  * - no secret-value env name is mapped;
- * - both listeners (8787 inference, ADMIN_PORT admin) publish on BIND_IP
- *   + loopback only, never 0.0.0.0 host-side;
+ * - all three listeners (8787 plain inference, 8789 HTTPS inference,
+ *   ADMIN_PORT admin) publish on BIND_IP + loopback only, never 0.0.0.0
+ *   host-side;
  * - secrets/tls mounts are read-only, the config mount stays read-write.
  */
 import { readFileSync } from "node:fs";
@@ -122,13 +123,15 @@ describe("docker-compose carries no secret values (production shape)", () => {
 });
 
 describe("docker-compose ports and volumes (production shape)", () => {
-  test("inference and admin publish on BIND_IP + loopback, never 0.0.0.0 host-side", () => {
+  test("all three inference/admin listeners publish on BIND_IP + loopback, never 0.0.0.0 host-side", () => {
     expect(compose).toContain("${PORT:-8787}:8787");
+    expect(compose).toContain("${TLS_INFERENCE_PORT:-8789}:8789");
     expect(compose).toContain("${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}");
     expect(compose).toContain("127.0.0.1:${PORT:-8787}:8787");
+    expect(compose).toContain("127.0.0.1:${TLS_INFERENCE_PORT:-8789}:8789");
     expect(compose).toContain("127.0.0.1:${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}");
-    // BIND_IP gates both LAN mappings.
-    expect(compose.split("${BIND_IP:?").length - 1).toBe(2);
+    // BIND_IP gates all three LAN mappings.
+    expect(compose.split("${BIND_IP:?").length - 1).toBe(3);
     expect(compose).not.toContain('"0.0.0.0:');
   });
 
@@ -141,8 +144,8 @@ describe("docker-compose ports and volumes (production shape)", () => {
 });
 
 describe("Dockerfile production shape", () => {
-  test("exposes both the inference and admin ports", () => {
-    expect(dockerfile).toContain("EXPOSE 8787 8788");
+  test("exposes all three ports: plain inference, admin, and HTTPS inference", () => {
+    expect(dockerfile).toContain("EXPOSE 8787 8788 8789");
   });
 
   test("does not bake the deploy declaration into the image (runtime mount)", () => {
@@ -150,22 +153,27 @@ describe("Dockerfile production shape", () => {
   });
 });
 
-describe("HTTPS-capable /api/hello healthchecks (Task 2.4)", () => {
+describe("HTTPS-capable /api/hello healthchecks (Task 2.4 + dual-listener)", () => {
+  const HEALTHCHECK_CODE =
+    "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)";
+
   function assertHttpsProbe(text: string): void {
-    expect(text).toContain("https://127.0.0.1:8787/api/hello");
+    expect(text).toContain("https://127.0.0.1:8789/api/hello");
     expect(text).toContain("method: 'HEAD'");
     expect(text).toContain("rejectUnauthorized: false");
     // Still 2xx-only.
     expect(text).toContain("process.exit(ok ? 0 : 1)");
   }
 
-  test("Dockerfile HEALTHCHECK probes HTTPS with an HTTP fallback on loopback", () => {
+  test("Dockerfile HEALTHCHECK probes HTTPS on 8789 with an HTTP 8787 fallback", () => {
     assertHttpsProbe(dockerfile);
     expect(dockerfile).toContain("http://127.0.0.1:8787/api/hello");
+    expect(dockerfile).toContain(HEALTHCHECK_CODE);
   });
 
-  test("docker-compose healthcheck probes HTTPS with an HTTP fallback on loopback", () => {
+  test("docker-compose healthcheck probes HTTPS on 8789 with an HTTP 8787 fallback", () => {
     assertHttpsProbe(compose);
     expect(compose).toContain("http://127.0.0.1:8787/api/hello");
+    expect(compose).toContain(HEALTHCHECK_CODE);
   });
 });

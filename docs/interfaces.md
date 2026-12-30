@@ -6,14 +6,20 @@ APIs, internal interfaces (DI seams), and external integration points.
 
 ## HTTP API (inbound)
 
-The proxy runs **two listeners** (`startListeners` in `src/server.ts`), each with
-its own `createFetchHandler(getRuntime, reloadRuntime, surface)` and declarative
-route table:
+The proxy runs **two listeners** (three sockets in dual-listener mode) via
+`startListeners` in `src/server.ts`, each with its own
+`createFetchHandler(getRuntime, reloadRuntime, surface)` and declarative route
+table:
 
-- **Inference listener** (`PORT`, default 8787; native HTTPS when `server.tls` is
-  configured): serves only `POST /v1/messages`, `POST /v1/messages/count_tokens`,
-  `GET /v1/models`, `GET /v1/tiers` (all inference-key gated) and the public
-  `HEAD|GET /api/hello`. Everything else → `404`.
+- **Inference listener** (`PORT`, default 8787; native HTTPS when `server.tls`
+  is configured without `tlsPort`): serves only `POST /v1/messages`,
+  `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /v1/tiers` (all
+  inference-key gated) and the public `HEAD|GET /api/hello`. Everything else →
+  `404`. **Dual-listener mode** (`server.tls` + `server.tlsPort`, e.g. 8789):
+  an additional HTTPS inference listener serves the SAME handler on `tlsPort`
+  with `server.tls`, while `PORT` serves plain HTTP (startup warning naming
+  host:port; explicit operator/Owner choice, e.g. 8787 plain for unchanged home
+  settings + 8789 HTTPS for swarm clients).
 - **Admin listener** (`ADMIN_PORT`, default 8788; `admin.tls ?? server.tls`,
   optional `admin` block): serves the management/observability surface. Without
   an `admin` block no admin listener starts and every admin route returns `404`
@@ -120,12 +126,14 @@ it must match the server's origin. Failure throws `UnauthorizedError` → `401`.
 listener surface (`Surface = "inference" | "admin"`), matching requests against
 `INFERENCE_ROUTES` or `ADMIN_ROUTES`. Each listener has its own handler and
 credential gate (`authenticateInbound` on inference, `authenticateAdmin` on
-admin). `startListeners(opts)` binds the inference listener and (only when
-`config.admin` is set) the admin listener, returning `{ inference, admin? }`; it
+admin). `startListeners(opts)` binds the inference listener, an additional
+HTTPS inference listener (only in dual-listener mode: `server.tls` +
+`server.tlsPort`) and the admin listener (only when `config.admin` is set),
+returning `{ inference, inferenceTls?, admin? }`; it
 accepts an injectable `serve` seam for tests and loads TLS material from
 `server.tls` / `admin.tls`. `listenerTopologyKey(config, env)` detects listener
-changes on hot-reload (the reload saves + logs `restart required for listener
-changes` while existing listeners keep serving).
+changes (incl. `tlsPort` / dual mode) on hot-reload (the reload saves + logs
+`restart required for listener changes` while existing listeners keep serving).
 
 ### `Route`
 ```ts
@@ -178,14 +186,26 @@ interface StartListenersOptions { config: ProxyConfig; inferenceHandler: Listene
                                   adminHandler: ListenerHandler;
                                   env?: Readonly<Record<string, string | undefined>>;
                                   serve?: ServeFn | typeof Bun.serve }
-interface StartedListeners { inference: ListenerServer; admin?: ListenerServer }
+interface StartedListeners {
+  inference: ListenerServer;
+  inferenceTls?: ListenerServer;   // dual mode: HTTPS on server.tlsPort
+  admin?: ListenerServer;
+}
 ```
 `createFetchHandler(getRuntime, reloadRuntime, surface)` returns the per-surface
 handler; `startListeners` binds them (`env.HOST`/`PORT` for inference,
-`env.ADMIN_HOST`/`ADMIN_PORT` for admin, `admin.tls ?? server.tls`); a
+`env.ADMIN_HOST`/`ADMIN_PORT` for admin, `admin.tls ?? server.tls`); in dual
+mode (`server.tls` + `server.tlsPort`) `PORT` is plain HTTP and `inferenceTls`
+serves HTTPS on `server.tlsPort` (same handler; a startup warning names the
+plain-HTTP host:port; `tlsPort` must not collide with the inference/admin
+ports, and all listener plans are resolved before any serve call); a
 non-loopback admin bind without effective TLS is downgraded to `127.0.0.1`
 with a warning, and an explicit `ADMIN_HOST` env wins over the all-interfaces
-downgrade. `CCPP_VERSION`/`CCPP_COMMIT` (reported by `/api/hello`) are build
+downgrade. `shutdownGracefully`/`installShutdownHandlers` stop all three
+servers. `doctorConfigDiagnostics` emits a WARN informational line in dual mode
+(plain HTTP explicitly enabled; never an error) and errors on `tlsPort`
+range/conflict/`tlsPort` without `server.tls`.
+`CCPP_VERSION`/`CCPP_COMMIT` (reported by `/api/hello`) are build
 args baked into the image ENV — compose never maps them in `environment:`.
 
 ## Internal interfaces (dependency-injection seams)

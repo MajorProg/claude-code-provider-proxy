@@ -23,6 +23,7 @@ requirements into one shippable design.
 | R12 | 2026-12-29 | Exact `countTokens` only near a limit (estimate ≥ 90 % of an applicable limit); otherwise estimate, and always record estimate + upstream-reported input tokens for calibration. |
 | Approach | 2026-12-29 | Layered branches/PRs on `main`, each with green DoD (100 % line/function coverage) + independent subagent review; one production rollout at the end, gated by H4. |
 | Live probes | 2026-12-29 | Tests and live probes use DeepSeek flash only; every other model needs the Owner's personal approval. |
+| H5 | 2026-12-30 | **Home settings unchanged — dual inference listeners:** the Owner's `~/.claude/settings.json` must remain unchanged (`http://192.168.1.90:8787`, plain HTTP LAN). Production therefore serves BOTH inference schemes simultaneously: plain HTTP inference on `server.port` 8787 (home) + HTTPS inference on `server.tlsPort` 8789 for the swarm (explicit Owner-accepted R25 exception for 8787) + admin HTTPS on 8788. See the 2026-12-30 amendment below (§1.5/§7). |
 
 ## Hard rules (from handoff + #1055 constraints)
 
@@ -860,3 +861,56 @@ the artifacts, the swarm/Owner configures the role sessions:
 - `x-ccpp-served-model` also on `/api/chat`; metadata endpoint query params:
   `days` clamp 1..90, `limit` 1..5000 default 500, `offset` ≥ 0, `key`/`tier`
   exact string filters.
+
+---
+
+## Amendment 2026-12-30 — dual inference listeners (H5; supersedes parts of §1.5 / §7)
+
+**Owner decision (2026-12-30, recorded as H5 above):**
+
+- The Owner requires `~/.claude/settings.json` to remain **unchanged**: the
+  home Claude Code keeps calling `http://192.168.1.90:8787` (plain HTTP LAN,
+  no CA/TLS override in settings).
+- The swarm still requires TLS (hard rule R25, H3 native TLS). Therefore BOTH
+  inference schemes are supported simultaneously:
+  - **8787 plain HTTP inference** on `server.port` — same inference handler,
+    explicitly configured for home clients; this is an **explicitly
+    Owner-accepted exception to R25 for 8787**;
+  - **8789 HTTPS inference** on the new `server.tlsPort` — same inference
+    handler with `server.tls`, for swarm clients
+    (`https://192.168.1.90:8789` + private CA trust);
+  - **8788 admin HTTPS** — unchanged, inherits `server.tls`.
+- **Semantics (§1.5 amendment):**
+  - `server.tls` present + `server.tlsPort` absent: UNCHANGED (inference on
+    `server.port` uses TLS).
+  - `server.tls` present + `server.tlsPort` present (dual mode): `tlsPort`
+    serves the inference surface over HTTPS with `server.tls`; `server.port`
+    serves the same handler over plain HTTP with a startup warning naming the
+    plain-HTTP host:port (non-loopback notes LAN plaintext). Admin remains
+    `admin.tls ?? server.tls` (HTTPS).
+  - `server.tlsPort` without `server.tls` → structural config error.
+    `tlsPort` must be an integer 1..65535, distinct from `server.port` and
+    `admin.port` (config-validation errors), is serialized/round-tripped, and
+    is config-only (no env override; declaration literal `8789`; compose
+    host-side mapping `TLS_INFERENCE_PORT` defaults to 8789).
+  - `startListeners` returns `{ inference, inferenceTls?, admin? }`;
+    `listenerTopologyKey` includes `tlsPort`/dual mode (changing it triggers
+    `restart required for listener changes`); shutdown stops all three
+    listeners; all listener plans resolve before any serve call (no
+    half-start). Doctor emits a WARN informational dual-mode line (never an
+    error; doctor still exits 0) and errors on `tlsPort` range/conflicts or
+    `tlsPort` without `server.tls`.
+- **Compose/Dockerfile amendment:** publish THREE ports on `${BIND_IP:?}` +
+  `127.0.0.1` (8787 plain inference, 8789 HTTPS inference, 8788 admin);
+  `EXPOSE 8787 8788 8789`; both healthchecks probe HTTPS on 8789
+  (`rejectUnauthorized: false`, 2xx-only `HEAD /api/hello`) first, falling
+  back to plain HTTP on 8787; compose `environment:` stays secret-free (no new
+  env vars for dual mode).
+- **Rollout §7 amendment:** the home client step no longer modifies
+  `~/.claude/settings.json` (no `NODE_EXTRA_CA_CERTS` needed for 8787); the
+  swarm handoff base URL is `https://192.168.1.90:8789` (+ CA trust); rollback
+  needs no settings restore; verification covers HTTP 8787 and HTTPS 8789
+  (both `/api/hello` + inference), admin HTTPS 8788 with admin key, three
+  published ports, and in-container doctor exit 0 with the dual-mode warning.
+- **H4 unchanged:** rollout stays Owner-manual; the agent never touches `.90`
+  (the agent prepares this add-on + updated declaration/runbook only).

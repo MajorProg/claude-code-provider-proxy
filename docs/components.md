@@ -106,7 +106,10 @@ hot-reload. Routing is **declarative per-surface route tables** (`INFERENCE_ROUT
 request against its surface's table, applies the route's auth/CSRF gates
 (against that surface's key pool), then invokes the handler with a
 per-request `RouteContext`. `startListeners` binds the inference listener
-(always) and the admin listener (only with an `admin` block), loading native
+(always), an additional HTTPS inference listener on `server.tlsPort` in
+dual-listener mode (`server.tls` + `tlsPort`; `server.port` then serves plain
+HTTP for the same handler with a startup warning), and the admin listener
+(only with an `admin` block), loading native
 TLS (`server.tls` / `admin.tls`) and downgrading a non-loopback admin bind
 to loopback when no effective TLS is configured.
 
@@ -119,8 +122,9 @@ to loopback when no effective TLS is configured.
   runtime; `reloadRuntime` validates + persists + rebuilds. Listener changes
   on reload are detected by `listenerTopologyKey` (save + `restart required
   for listener changes` log; existing listeners keep serving).
-- `startListeners(opts)` — bind inference (+ admin when configured) listeners
-  via an injectable `serve` seam; returns `{ inference, admin? }`.
+- `startListeners(opts)` — bind inference (+ HTTPS inference on `tlsPort` in
+  dual mode, + admin when configured) listeners via an injectable `serve`
+  seam; returns `{ inference, inferenceTls?, admin? }`.
 - `withServedModel(response, servedModel)` — stamps `x-ccpp-served-model:
   <served canonical id>` on successful `/v1/messages` and `/api/chat`
   responses (post-failover candidate, streaming-safe, never on errors).

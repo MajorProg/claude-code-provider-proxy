@@ -22,15 +22,18 @@ sequenceDiagram
     BR->>CM: initial discovery (never fatal; per-source SourceStatus)
     CM-->>BR: CatalogManager (refresh scheduled, unref'd timer)
     BR-->>M: Runtime {config, tokenProvider|null, catalogManager, logStore}
-    M->>M: startListeners(...) — inference HOST:PORT (+ admin when configured, TLS via server.tls/admin.tls)
+    M->>M: startListeners(...) — inference HOST:PORT (+ HTTPS inference on tlsPort in dual mode, + admin when configured; TLS via server.tls/admin.tls)
 ```
 
-`startListeners` binds the inference listener always and the admin listener
-only when an `admin` block with usable keys is configured (no `admin` block →
-management routes 404 everywhere; non-loopback admin without effective TLS →
-downgraded to loopback with a warning). Listener changes on config reload are
-not rebound live (`listenerTopologyKey` → save + `restart required for
-listener changes`).
+`startListeners` binds the inference listener always, an extra HTTPS inference
+listener on `server.tlsPort` in dual-listener mode (`server.tls` + `tlsPort`;
+`server.port` then serves plain HTTP for the same inference handler with a
+startup warning — explicit Owner exception to R25 for home clients at 8787),
+and the admin listener only when an `admin` block with usable keys is
+configured (no `admin` block → management routes 404 everywhere; non-loopback
+admin without effective TLS → downgraded to loopback with a warning). Listener
+changes on config reload are not rebound live (`listenerTopologyKey` → save +
+`restart required for listener changes`).
 
 No discovery failure aborts startup — a failing Bedrock region (including the
 primary) or external provider is logged, marked `error`/`skipped` in the

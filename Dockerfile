@@ -38,14 +38,15 @@ RUN chmod -R a+rX /app
 # config.example.jsonc IS shipped as the bootstrap fallback for a missing config
 # (loadConfigResilient: real file -> copy example -> example in memory).
 
-EXPOSE 8787 8788
+EXPOSE 8787 8788 8789
 USER bun
 
 # Fail health when the proxy is not serving a 2xx probe (HEAD /api/hello -> 204).
-# HTTPS-capable: probes HTTPS first (self-signed certs accepted on loopback) and
-# falls back to HTTP for local dev configs without server.tls.
+# Probes HTTPS on the TLS inference port 8789 first (self-signed certs accepted
+# on loopback), falling back to plain HTTP on 8787 for dev configs without
+# server.tls.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD ["bun", "-e", "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8787/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)"]
+  CMD ["bun", "-e", "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)"]
 
 # The proxy reads CONFIG_PATH (default ./config.local.jsonc) and PORT/HOST.
 CMD ["bun", "run", "src/server.ts"]

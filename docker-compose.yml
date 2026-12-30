@@ -32,11 +32,15 @@ services:
     # interface only — the proxy is reachable on the LAN (and localhost, added
     # below) but NOT on any other interface (VPN, public), so it cannot be
     # accidentally internet-exposed. Set BIND_IP to your LAN IPv4 in .env.
-    # Four mappings: LAN IP + 127.0.0.1 for BOTH listeners — inference
-    # (PORT host-side -> 8787) and admin (ADMIN_PORT -> ADMIN_PORT).
+    # Six mappings: LAN IP + 127.0.0.1 for ALL THREE listeners — plain HTTP
+    # inference (PORT host-side -> 8787, home clients whose settings stay
+    # unchanged), HTTPS inference (TLS_INFERENCE_PORT host-side -> 8789, swarm
+    # clients), and admin (ADMIN_PORT -> ADMIN_PORT, HTTPS via server.tls).
     ports:
       - "${BIND_IP:?set BIND_IP to your host LAN IP in .env}:${PORT:-8787}:8787"
       - "127.0.0.1:${PORT:-8787}:8787"
+      - "${BIND_IP:?set BIND_IP to your host LAN IP in .env}:${TLS_INFERENCE_PORT:-8789}:8789"
+      - "127.0.0.1:${TLS_INFERENCE_PORT:-8789}:8789"
       - "${BIND_IP:?set BIND_IP to your host LAN IP in .env}:${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}"
       - "127.0.0.1:${ADMIN_PORT:-8788}:${ADMIN_PORT:-8788}"
     environment:
@@ -118,15 +122,15 @@ services:
       - ./tls:/app/tls:ro
     healthcheck:
       # Healthy only when the probe returns 2xx (HEAD /api/hello -> 204) — a
-      # 500/503/404 listener must not be considered healthy. HTTPS-capable:
-      # probes HTTPS first (self-signed certs accepted on loopback), falling
-      # back to HTTP for local dev configs without server.tls. Kept in sync
-      # with the Dockerfile HEALTHCHECK.
+      # 500/503/404 listener must not be considered healthy. Probes HTTPS on
+      # the TLS inference port 8789 first (self-signed certs accepted on
+      # loopback), falling back to plain HTTP on 8787 so dev configs without
+      # server.tls still pass. Kept in sync with the Dockerfile HEALTHCHECK.
       test:
         - "CMD"
         - "bun"
         - "-e"
-        - "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8787/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)"
+        - "const h=(u,t)=>fetch(u,{method: 'HEAD',...(t?{tls:{rejectUnauthorized: false}}:{})}); let ok=false; try{ok=(await h('https://127.0.0.1:8789/api/hello',true)).ok}catch{try{ok=(await h('http://127.0.0.1:8787/api/hello',false)).ok}catch{}} process.exit(ok ? 0 : 1)"
       interval: 30s
       timeout: 5s
       retries: 3

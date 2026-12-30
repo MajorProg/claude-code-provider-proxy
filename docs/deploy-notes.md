@@ -466,3 +466,82 @@ and the Owner's explicit go while the Owner is present.
   honest WebSearch/WebFetch check with Meta excluded, log modes 0700/0600,
   `doctor --config` exit 0).
 - DoD evidence: green on the final M6 branch head before merge (incl. docs-only review-fix commits `2a1d486`/`e015b7f`): `bun run format && bun run typecheck && bun run lint && bun run test:coverage` → 2307 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %)
+
+## 2026-12-30 — add-on: dual HTTP/HTTPS inference listeners (branch `feat/dual-inference-tls`)
+
+- **Branch:** `feat/dual-inference-tls` (base `main` @ `7936aec`; not deployed —
+  rollout remains Owner-manual per H4 directive 2026-12-29; the agent did not
+  touch `.90` in any way).
+- **Rationale (Owner directive 2026-12-30 / spec amendment H5):** the Owner's
+  home `~/.claude/settings.json` must remain unchanged (`http://192.168.1.90:8787`,
+  plain HTTP LAN, no CA/TLS override), while the swarm requires TLS (R25/H3).
+  Production therefore supports BOTH inference schemes simultaneously:
+  **8787 plain HTTP inference** (same handler; explicit Owner-accepted R25
+  exception, startup warning), **8789 HTTPS inference** on the new config
+  `server.tlsPort` (same handler, `server.tls`) for swarm clients
+  (`https://192.168.1.90:8789` + CA trust), and **8788 admin HTTPS** unchanged
+  (inherits `server.tls`).
+- **Implemented:**
+  - Config: `server.tlsPort` (integer 1..65535, requires `server.tls`, must
+    differ from `server.port`/`admin.port`; config-only, serialized and
+    round-tripped). Without `tlsPort`, `server.tls` keeps the original
+    single-listener HTTPS behavior on `server.port`.
+  - `src/server.ts::startListeners` returns `{ inference, inferenceTls?, admin? }`;
+    resolves all listener plans (and TLS material, env-override port conflict
+    checks) before any `serve` call; logs a startup warning
+    `plain HTTP inference listener enabled on <host>:<port>` (non-loopback adds
+    LAN plaintext + points TLS clients at `https://<host>:<tlsPort>`).
+    `listenerTopologyKey` includes `tlsPort`/dual mode (reload warns `restart
+    required for listener changes` when it changes); `installShutdownHandlers`
+    stops all three servers; `main()` logs `http://`/`https://` per listener.
+  - Doctor (`src/cli/index.ts::doctorConfigDiagnostics`): dual mode emits a
+    WARN informational line (loopback: plain HTTP enabled on host:port, HTTPS
+    on `https://host:tlsPort`; non-loopback notes LAN plaintext exception);
+    never an error (doctor exits 0). Listener diagnostics validate `tlsPort`
+    range, conflicts (incl. env `PORT`/`ADMIN_PORT` overlay) and
+    `tlsPort`-without-`server.tls`. Local `cmdUp` readiness probe is dual-aware
+    (probes plain HTTP on `PORT` when `tlsPort` is configured).
+  - `deploy/config.jsonc`: `server` host `127.0.0.1`, `port` 8787, `tlsPort`
+    8789, `tls` file refs; all providers/tiers/keys/blockedModels/logging
+    unchanged. `config.example.jsonc` documents the optional dual mode.
+  - Compose/Dockerfile: three ports published on `${BIND_IP:?}` + `127.0.0.1`
+    (8787 plain, 8789 HTTPS via `${TLS_INFERENCE_PORT:-8789}:8789`, 8788
+    admin); `EXPOSE 8787 8788 8789`; Dockerfile + compose healthchecks
+    byte-identical, probing HTTPS on 8789 first then plain HTTP on 8787
+    (2xx-only `HEAD /api/hello`). No new/changed secret env (compose
+    `environment:` stays secret-free; dual mode needs no new env var).
+  - Docs: `AGENTS.md` (ports, `server.tlsPort` dual semantics, doctor dual
+    warning, R25 explicit 8787 exception, declaration description),
+    `README.md`, `docs/interfaces.md`, `docs/architecture.md`,
+    `docs/workflows.md`, `docs/components.md`, `.env.example`,
+    `docs/rollout-runbook.md` (home settings unchanged + no settings restore
+    on rollback; swarm base URL `https://192.168.1.90:8789`; HTTP 8787 +
+    HTTPS 8789 + admin HTTPS 8788 verification; three-port publish check;
+    §7.5 413 probes consistently on HTTPS 8789 using `jq --rawfile`, no
+    `python3`), and a dated 2026-12-30 amendment (H5) in
+    `docs/superpowers/specs/2026-12-29-swarm-requirements-design.md`.
+  - Tests: config validation/serialization (requires tls, range, conflicts,
+    absent keeps old shape); `startListeners` dual fake-serve order/host/port/
+    TLS + env-port conflict pre-serve + real Bun.serve dual listeners +
+    subprocess dual smoke (HTTP 8787 + HTTPS 8789 + admin 8788, warning on
+    stderr); topology key on `tlsPort`; three-listener shutdown; doctor dual
+    warn + exit 0 + crafted listener errors; declaration (`tlsPort: 8789`);
+    compose/Dockerfile ports/EXPOSE/healthchecks; `cmdUp --local` dual
+    readiness; example docs coverage.
+- **Prerequisites:** _TBD at deploy time by Owner (Owner-manual rollout per
+  H4; updated `docs/rollout-runbook.md`: sync new `deploy/config.jsonc` +
+  compose/Dockerfile, rebuild image, three published ports on BIND_IP +
+  loopback, TLS files/CA unchanged from M6 plan; home settings untouched)._
+- **Rollback:** _TBD at deploy time by Owner (runbook §9: no local settings
+  restore needed — home settings were never modified; restore backed-up
+  config/`.env`/compose/Dockerfile and retag the previous image; swarm hosts
+  must revert from `https://192.168.1.90:8789` to their pre-rollout base URL)._
+- **Verification:** _Deploy-time TBD by Owner (runbook §7: HTTP 8787 and HTTPS
+  8789 `/api/hello` + inference, admin HTTPS 8788 with admin key, unauthorized
+  `/status.json` 404/401 checks, structured `/v1/tiers` drift check, 413
+  probes on HTTPS 8789, metadata/logs/metrics, three-port `docker port`/inspect
+  env path-only, in-container doctor exit 0 with dual-mode warning)._
+- DoD evidence: `bun run format && bun run typecheck && bun run lint && bun run test:coverage`
+  → 2327 pass / 51 skip / 0 fail, coverage gate OK (59 src files 100 %/100 %),
+  including the new dual-listener tests. Coverage allowlist updated only for
+  line shifts (server.ts main/guards + cli/index.ts boot guard); no new masks.

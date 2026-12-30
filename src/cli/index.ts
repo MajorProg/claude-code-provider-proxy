@@ -728,7 +728,9 @@ async function localUp(root: string, envPath: string, io: CliEnv = realCliEnv): 
   // Local mode binds the server directly to the LAN IP (or 127.0.0.1 fallback).
   const host = bind ?? "127.0.0.1";
   const config = await loadLocalConfig(root, envPath);
-  const inferenceTls = config?.server.tls !== undefined;
+  // Dual-listener mode (server.tls + tlsPort): server.port serves plain HTTP.
+  const dualInference = config?.server.tls !== undefined && config.server.tlsPort !== undefined;
+  const inferenceTls = config?.server.tls !== undefined && !dualInference;
 
   // Load .env values into the child environment (interpolated by config load).
   // Uses the same dotenv-compatible parser as the rest of the CLI.
@@ -1471,6 +1473,25 @@ function diagnoseTlsAndAdmin(
       line: "  TLS: server.tls not configured — inference listener serves plain HTTP (local development only).",
     });
   }
+  if (serverTls !== undefined && config.server.tlsPort !== undefined) {
+    const envHost = env.HOST;
+    const host =
+      envHost !== undefined && envHost !== "" ? envHost : config.server.host || "127.0.0.1";
+    const envPort = env.PORT;
+    const port = envPort !== undefined && envPort !== "" ? envPort : String(config.server.port);
+    const tlsPort = config.server.tlsPort;
+    if (isLoopbackBind(host)) {
+      out.push({
+        level: "warn",
+        line: `  TLS: dual-listener mode — plain HTTP inference explicitly enabled on ${host}:${port}; HTTPS inference is on https://${host}:${tlsPort}.`,
+      });
+    } else {
+      out.push({
+        level: "warn",
+        line: `  TLS: dual-listener mode — plain HTTP inference explicitly enabled on ${host}:${port} (LAN plaintext exception, explicit Owner choice); TLS clients must use https://${host}:${tlsPort}.`,
+      });
+    }
+  }
   const admin = config.admin;
   if (admin === undefined) {
     out.push({ level: "warn", line: "  Admin: not configured — management UI/API disabled." });
@@ -1732,12 +1753,32 @@ function diagnoseListeners(
   const envPort = readEnvPort(env.PORT, "PORT", fail);
   const inferencePort =
     envPort ?? (isValidPortNumber(config.server.port) ? config.server.port : undefined);
+  const rawTlsPort = config.server.tlsPort;
+  let tlsPort: number | undefined;
+  if (rawTlsPort !== undefined) {
+    if (!isValidPortNumber(rawTlsPort)) {
+      fail(
+        `  Listeners: config.server.tlsPort ${String(rawTlsPort)} is invalid (expected 1..65535).`,
+      );
+    } else {
+      tlsPort = rawTlsPort;
+    }
+    if (config.server.tls === undefined) {
+      fail("  Listeners: config.server.tlsPort requires server.tls.");
+    }
+  }
+  if (tlsPort !== undefined && inferencePort !== undefined && tlsPort === inferencePort) {
+    fail(
+      `  Listeners: config.server.tlsPort ${tlsPort} conflicts with inference port ${inferencePort}.`,
+    );
+  }
+  const tlsPortFragment = tlsPort !== undefined ? `, HTTPS inference port ${tlsPort}` : "";
   const admin = config.admin;
   if (admin === undefined) {
     if (!failed) {
       out.push({
         level: "ok",
-        line: `  Listeners: inference port ${inferencePort ?? config.server.port}; admin listener not configured.`,
+        line: `  Listeners: inference port ${inferencePort ?? config.server.port}${tlsPortFragment}; admin listener not configured.`,
       });
     }
     return;
@@ -1756,10 +1797,13 @@ function diagnoseListeners(
   if (inferencePort !== undefined && adminPort !== undefined && inferencePort === adminPort) {
     fail(`  Listeners: inference port ${inferencePort} conflicts with admin port ${adminPort}.`);
   }
+  if (tlsPort !== undefined && adminPort !== undefined && tlsPort === adminPort) {
+    fail(`  Listeners: config.server.tlsPort ${tlsPort} conflicts with admin port ${adminPort}.`);
+  }
   if (!failed) {
     out.push({
       level: "ok",
-      line: `  Listeners: inference port ${inferencePort}, admin port ${adminPort}.`,
+      line: `  Listeners: inference port ${inferencePort}${tlsPortFragment}, admin port ${adminPort}.`,
     });
   }
 }

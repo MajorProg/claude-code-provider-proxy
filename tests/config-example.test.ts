@@ -56,6 +56,11 @@ describe("config.example.jsonc (Task 1.4)", () => {
     expect(exampleConfig).toContain("canonical");
   });
 
+  test("documents the dual HTTP/HTTPS inference listener mode (server.tlsPort)", () => {
+    expect(exampleConfig).toContain("tlsPort");
+    expect(exampleConfig).toContain("8789");
+  });
+
   test("docs/deploy-notes.md scaffold exists with a Milestone 1 entry", () => {
     expect(existsSync("docs/deploy-notes.md")).toBe(true);
     const notes = readFileSync("docs/deploy-notes.md", "utf8");

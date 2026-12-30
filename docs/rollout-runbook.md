@@ -18,7 +18,8 @@ All commands below run **on `.90`** unless marked `local:`. Work in
 
 ### 0.1 Code gate — green DoD on the exact head
 
-`local:` from a clean checkout of `<head-sha>` on `feat/m6-declaration`:
+`local:` from a clean checkout of `<head-sha>` on `feat/dual-inference-tls`
+(the dual-listener add-on branch on top of M6 `main` @ `7936aec`):
 
 ```bash
 git rev-parse --short HEAD          # must print <head-sha>
@@ -39,7 +40,9 @@ Record the output tail in the deploy note. If any step is red, stop — do not r
   local clients keep working.
 - [ ] **CA trust + base URL on every swarm host**: CA cert distributed (step 4)
   and trusted (`NODE_EXTRA_CA_CERTS` or the OS trust store), and every role
-  session's `ANTHROPIC_BASE_URL` = `https://192.168.1.90:8787`.
+  session's `ANTHROPIC_BASE_URL` = `https://192.168.1.90:8789` (HTTPS inference
+  listener). The home Owner client keeps `http://192.168.1.90:8787` (plain HTTP
+  inference listener, settings unchanged, no CA needed).
 - [ ] **Drift check**: `GET /v1/tiers` with any inference key returns the tiers
   in config order (`sonnet-like`, `haiku-like`, `opus-like`, `fable-like`,
   `ds-max`, `ds-high`, `ds-low`) with `candidates`/`available`/`resolution`/
@@ -296,12 +299,19 @@ docker compose up -d --build
 docker compose ps           # wait until the container reports (healthy)
 ```
 
-Wait healthy (HTTPS `HEAD /api/hello` → 204; `--cacert` once the CA is trusted,
-`-k` only for this first loopback probe):
+Wait healthy (dual-listener mode: HTTPS inference on 8789, plain HTTP inference
+on 8787, admin HTTPS on 8788; `--cacert` once the CA is trusted, `-k` only for
+this first loopback probe):
 
 ```bash
-curl -skI https://127.0.0.1:8787/api/hello | head -1     # expect: HTTP/… 204
-curl -sk https://127.0.0.1:8787/api/hello                # expect: {"status":"ok","version":…,"commit":"<head-sha>"}
+docker port claude-code-provider-proxy
+# expect: 8787/tcp, 8788/tcp and 8789/tcp each bound to 192.168.1.90 AND 127.0.0.1
+curl -skI https://127.0.0.1:8789/api/hello | head -1     # expect: HTTP/… 204
+curl -sk https://127.0.0.1:8789/api/hello                # expect: {"status":"ok","version":…,"commit":"<head-sha>"}
+curl -sI http://127.0.0.1:8787/api/hello | head -1       # expect: HTTP/… 204 (plain HTTP inference)
+curl -s http://127.0.0.1:8787/api/hello                  # expect: same status ok JSON
+docker compose logs --tail 20 proxy | grep -i "plain HTTP inference"
+# expect: a startup warning line "plain HTTP inference listener enabled ..." (explicit owner choice)
 ```
 
 Then run doctor **inside the container** — never on the NAS host: the host may
@@ -314,29 +324,29 @@ and file-mode checks run as the container runtime UID):
 ```bash
 docker compose exec proxy bun run cli doctor --config /app/config.local.jsonc
 echo "doctor exit: $?"   # expect 0 (warnings allowed; any ERROR line exits 1)
+# expect a WARN informational line "dual-listener mode — plain HTTP inference
+# explicitly enabled ..." (non-loopback container bind notes the LAN plaintext
+# exception and points TLS clients at https://...:8789); it is NOT an error.
 ```
 
 ---
 
 ## 6. Local client (`~/.claude/settings.json` on the Owner's machine)
 
-`local:` back up first, then point Claude Code at the HTTPS inference listener
-with the CA trusted; keep the existing token (the owner inference key value did
-not change in step 3.2):
+**No settings change.** The production declaration keeps the plain HTTP
+inference listener on 8787, so the home `~/.claude/settings.json` stays exactly
+as it is today (`ANTHROPIC_BASE_URL=http://192.168.1.90:8787`, same owner
+inference key — the owner key value did not change in step 3.2). Leave it
+untouched; no `NODE_EXTRA_CA_CERTS` is needed for the home HTTP listener.
 
 ```bash
-SETTINGS_BAK=~/.claude/settings.json.bak-$(date +%Y%m%d-%H%M%S)
-cp -p ~/.claude/settings.json "$SETTINGS_BAK"
-echo "settings backup: $SETTINGS_BAK"   # note this path — rollback (§9) restores it
-# edit ~/.claude/settings.json env block:
-#   "ANTHROPIC_BASE_URL": "https://192.168.1.90:8787",
-#   "ANTHROPIC_AUTH_TOKEN": "<unchanged owner inference key>",
-#   "ANTHROPIC_API_KEY": "",
-#   plus env: "NODE_EXTRA_CA_CERTS": "<path to the distributed ca.crt on this machine>"
+# local: confirm the existing home config still points at the plain HTTP listener
+jq -r '.env.ANTHROPIC_BASE_URL' ~/.claude/settings.json
+# expect: http://192.168.1.90:8787 (unchanged)
 ```
 
-(Or `bun run cli config-claude --base-url https://192.168.1.90:8787` from a repo
-checkout, then add `NODE_EXTRA_CA_CERTS` by hand.)
+(Optional backup for peace of mind only — rollback (§9) does not need it because
+nothing was modified: `cp -p ~/.claude/settings.json ~/.claude/settings.json.bak-$(date +%Y%m%d-%H%M%S)`.)
 
 ---
 
@@ -347,48 +357,61 @@ Set shell vars **without echoing values** (read from the secret files):
 ```bash
 export OWNER_KEY=$(cat /volume1/docker/ccpp/secrets/proxy_inbound_key)
 export ADMIN_KEY=$(cat /volume1/docker/ccpp/secrets/admin_key)
-export BASE=https://192.168.1.90:8787 ADMIN=https://192.168.1.90:8788
-# trust the CA for 192.168.1.90 (or append --cacert tls/ca.crt to each curl below)
+export BASE=http://192.168.1.90:8787            # plain HTTP inference (home)
+export BASE_TLS=https://192.168.1.90:8789       # HTTPS inference (swarm)
+export ADMIN=https://192.168.1.90:8788          # admin HTTPS
+export CURL_CA="--cacert /volume1/docker/ccpp/tls/ca.crt"
+# (drop CURL_CA once the private CA is trusted in the system store; keep it on
+#  this .90 shell so the HTTPS checks below work with the private CA)
 ```
 
-### 7.1 Health, version/commit over HTTPS
+### 7.1 Health, version/commit over HTTP 8787 and HTTPS 8789
 
 ```bash
-curl -s $BASE/api/hello | jq .          # expect status ok, version = package.json, commit = <head-sha>
-curl -sI $BASE/api/hello | head -1      # expect 204
+curl -s $BASE/api/hello | jq .              # expect status ok, version = package.json, commit = <head-sha>
+curl -sI $BASE/api/hello | head -1          # expect 204 (plain HTTP inference, home)
+curl -s $CURL_CA $BASE_TLS/api/hello | jq . # expect the same status ok / version / commit
+curl -sI $CURL_CA $BASE_TLS/api/hello | head -1  # expect 204 (HTTPS inference, swarm)
 ```
 
 ### 7.2 `/v1/models` + `/v1/tiers` with the owner inference key (structured, not grep)
 
 ```bash
-curl -s -H "Authorization: Bearer $OWNER_KEY" $BASE/v1/tiers | jq -e '
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" $BASE_TLS/v1/tiers | jq -e '
   (.tiers | map(.name)) as $names
   | ($names | index("ds-max") and index("ds-high") and index("ds-low")
      and index("sonnet-like") and index("haiku-like") and index("opus-like") and index("fable-like"))'
-curl -s -H "Authorization: Bearer $OWNER_KEY" $BASE/v1/tiers | jq '
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" $BASE_TLS/v1/tiers | jq '
   [.tiers[].candidates[] | select(test("meta|muse-ember"))] | length'   # expect 0
-curl -s -H "Authorization: Bearer $OWNER_KEY" $BASE/v1/models | jq '
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" $BASE_TLS/v1/models | jq '
   [.data[].id | select(test("meta|muse-ember"))] | length'              # expect 0
-curl -s -H "Authorization: Bearer $OWNER_KEY" $BASE/v1/tiers | jq -r '
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" $BASE_TLS/v1/tiers | jq -r '
   .tiers[] | "\(.name): \(.candidates | join(", "))"'                    # expect ds-* candidates = matching clone ids
+# Both listeners share the same inference handler: the same probe over plain
+# HTTP 8787 must also answer (home client path):
+curl -s -H "Authorization: Bearer $OWNER_KEY" $BASE/v1/tiers | jq -e '.tiers | length > 0'
 ```
 
 ### 7.3 Auth separation (unauthenticated / cross-pool rejections)
 
 ```bash
-curl -s -o /dev/null -w '%{http_code}\n' $BASE/status.json
+curl -s $CURL_CA -o /dev/null -w '%{http_code}\n' $BASE_TLS/status.json
 # expect 404 (inference surface has no /status.json)
-curl -s -o /dev/null -w '%{http_code}\n' $ADMIN/status.json
+curl -s -o /dev/null -w '%{http_code}\n' $BASE/status.json
+# expect 404 on the plain HTTP inference listener too
+curl -s $CURL_CA -o /dev/null -w '%{http_code}\n' $ADMIN/status.json
 # expect 401 (admin without key)
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OWNER_KEY" $ADMIN/status.json
+curl -s $CURL_CA -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $OWNER_KEY" $ADMIN/status.json
 # expect 401 (inference key cannot call admin APIs)
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $ADMIN_KEY" \
+curl -s $CURL_CA -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $ADMIN_KEY" \
   -H 'content-type: application/json' -d '{"model":"virtual.anthropic.global.sonnet-like","max_tokens":4,"messages":[{"role":"user","content":"x"}]}' \
-  $BASE/v1/messages
+  $BASE_TLS/v1/messages
 # expect 401 (admin key cannot call /v1/messages)
+curl -s $CURL_CA -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $ADMIN_KEY" $ADMIN/status.json
+# expect 200 (authenticated admin HTTPS listener works)
 ```
 
-### 7.4 Container env shows only path names
+### 7.4 Container env shows only path names; three ports published
 
 ```bash
 docker inspect claude-code-provider-proxy --format '{{range .Config.Env}}{{println .}}{{end}}' \
@@ -396,6 +419,10 @@ docker inspect claude-code-provider-proxy --format '{{range .Config.Env}}{{print
 # expect: only *_FILE/*_PATH path refs + HOST/PORT/ADMIN_HOST/ADMIN_PORT/
 # CONFIG_PATH + baked CCPP_VERSION/CCPP_COMMIT (non-empty commit = <head-sha>).
 # NO *_API_KEY values, NO PROXY_INBOUND_KEY/ADMIN_KEY values, NO AWS_*.
+# (Dual mode adds no new env vars — tlsPort 8789 is literal in the declaration.)
+docker port claude-code-provider-proxy | sort
+# expect: 8787/tcp, 8788/tcp and 8789/tcp each on 192.168.1.90 AND 127.0.0.1
+# (never 0.0.0.0).
 ```
 
 ### 7.5 413 limits — over the DeepSeek 600000 window and over a role-key band
@@ -413,35 +440,35 @@ Two enforcement layers can fire, and the probes are sized for both:
   filler is natural English sized to exceed the band in **real** tokens, and
   probe A first previews the exact count via `count_tokens` (no generation).
 
-Assumes `python3` on `.90` for JSON assembly (fallback: build the same bodies
-with `jq -Rs` from the filler files). ~103 chars / ~24 tokens per sentence
-line (~4.3 chars/token): 30000 lines ≈ 3.1 MB ≈ 720k real tokens (> 600000
-window); 10000 lines ≈ 1.0 MB ≈ 240k real tokens (> 200000 compliance band).
+JSON bodies are assembled with `jq` (no `python3` dependency). ~103 chars /
+~24 tokens per sentence line (~4.3 chars/token): 30000 lines ≈ 3.1 MB ≈ 720k
+real tokens (> 600000 window); 10000 lines ≈ 1.0 MB ≈ 240k real tokens
+(> 200000 compliance band). All probes below use ONE listener consistently:
+the HTTPS inference listener `$BASE_TLS` (`https://192.168.1.90:8789`); the
+plain HTTP listener on 8787 runs the identical handler.
 
 ```bash
 SENT='The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet river valley.'
 yes "$SENT" | head -n 30000 > /tmp/ccpp-filler-big.txt     # 600k-window probe body
 yes "$SENT" | head -n 10000 > /tmp/ccpp-filler-role.txt    # 200k-band probe body
-python3 - <<'PYEOF'
-import json
-for src, dst in [("/tmp/ccpp-filler-big.txt", "/tmp/ccpp-big.json"),
-                 ("/tmp/ccpp-filler-role.txt", "/tmp/ccpp-role.json")]:
-    body = {"model": "deepseek.anthropic.global.deepseek-flash", "max_tokens": 8,
-            "messages": [{"role": "user", "content": open(src).read()}]}
-    open(dst, "w").write(json.dumps(body))
-PYEOF
+jq -n --rawfile content /tmp/ccpp-filler-big.txt \
+  '{model:"deepseek.anthropic.global.deepseek-flash",max_tokens:8,messages:[{role:"user",content:$content}]}' \
+  > /tmp/ccpp-big.json
+jq -n --rawfile content /tmp/ccpp-filler-role.txt \
+  '{model:"deepseek.anthropic.global.deepseek-flash",max_tokens:8,messages:[{role:"user",content:$content}]}' \
+  > /tmp/ccpp-role.json
 ```
 
 Probe A — exact count first (no generation), then the message probe:
 
 ```bash
-curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
-  --data @/tmp/ccpp-big.json $BASE/v1/messages/count_tokens | jq .
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+  --data @/tmp/ccpp-big.json $BASE_TLS/v1/messages/count_tokens | jq .
 # expect: input_tokens > 600000 (if not, the filler under-tokenized — enlarge
 # it and re-count; do NOT send the message probe until the count exceeds)
 
-CODE=$(curl -s -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $OWNER_KEY" \
-  -H 'content-type: application/json' --data @/tmp/ccpp-big.json $BASE/v1/messages)
+CODE=$(curl -s $CURL_CA -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $OWNER_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-big.json $BASE_TLS/v1/messages)
 jq . /tmp/ccpp-resp.json; echo "HTTP $CODE"
 # expect: HTTP 413 + request_too_large body (exact count exceeds the 600000 window)
 ```
@@ -450,8 +477,8 @@ Probe B — role-key band (byte-estimate layer, fires before routing):
 
 ```bash
 ROLE_KEY=$(cat /volume1/docker/ccpp/secrets/keys/compliance)   # band 200000
-CODE=$(curl -s -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $ROLE_KEY" \
-  -H 'content-type: application/json' --data @/tmp/ccpp-role.json $BASE/v1/messages)
+CODE=$(curl -s $CURL_CA -o /tmp/ccpp-resp.json -w '%{http_code}' -H "Authorization: Bearer $ROLE_KEY" \
+  -H 'content-type: application/json' --data @/tmp/ccpp-role.json $BASE_TLS/v1/messages)
 jq . /tmp/ccpp-resp.json; echo "HTTP $CODE"
 # expect: HTTP 413 request_too_large, message naming key "compliance" and
 # limit 200000, e.g. `Request exceeds contextWindowTokens of key "compliance"
@@ -472,14 +499,14 @@ an explicit effort, then read metadata:
 
 ```bash
 for T in ds-max ds-high ds-low; do
-  curl -s -o /dev/null -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+  curl -s $CURL_CA -o /dev/null -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
     -d "{\"model\":\"virtual.anthropic.global.$T\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
-    $BASE/v1/messages
+    $BASE_TLS/v1/messages
 done
-curl -s -o /dev/null -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+curl -s $CURL_CA -o /dev/null -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
   -d '{"model":"deepseek.anthropic.global.deepseek-flash","max_tokens":8,"ccpp_reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}' \
-  $BASE/v1/messages
-curl -s -H "Authorization: Bearer $ADMIN_KEY" "$ADMIN/api/logs/metadata?days=1&limit=20" | jq '
+  $BASE_TLS/v1/messages
+curl -s $CURL_CA -H "Authorization: Bearer $ADMIN_KEY" "$ADMIN/api/logs/metadata?days=1&limit=20" | jq '
   .rows[] | select(.modelRequested | test("deepseek|ds-")) |
   {callerKeyLabel, modelRequested, requestedEffort, effectiveEffort, tier, status, ttfbMs}'
 # expect: ds-max rows effectiveEffort "max", ds-high "high", ds-low "low";
@@ -492,13 +519,13 @@ curl -s -H "Authorization: Bearer $ADMIN_KEY" "$ADMIN/api/logs/metadata?days=1&l
 ```bash
 docker compose logs --since 2m claude-code-provider-proxy | tail -5
 # expect: one JSON object per line, fields include keyLabel; NO prompt/body text
-curl -s -H "Authorization: Bearer $ADMIN_KEY" $ADMIN/metrics \
+curl -s $CURL_CA -H "Authorization: Bearer $ADMIN_KEY" $ADMIN/metrics \
   | grep -E '^ccpp_(requests_total|ttfb_ms)' | head -8
 # expect: ccpp_requests_total{...key_label="owner",tier="ds-max"...} style labels
 #         and ccpp_ttfb_ms_sum / ccpp_ttfb_ms_count lines present
-curl -si -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+curl -si $CURL_CA -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
   -d '{"model":"virtual.anthropic.global.ds-low","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}' \
-  $BASE/v1/messages | grep -i '^x-ccpp-served-model:'
+  $BASE_TLS/v1/messages | grep -i '^x-ccpp-served-model:'
 # expect: x-ccpp-served-model: deepseek-low.anthropic.global.deepseek-flash (or the serving candidate)
 ```
 
@@ -506,23 +533,23 @@ curl -si -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/jso
 
 ```bash
 for T in sonnet-like haiku-like opus-like fable-like; do
-  curl -s -o /dev/null -w "$T %{http_code}\n" -H "Authorization: Bearer $OWNER_KEY" \
+  curl -s $CURL_CA -o /dev/null -w "$T %{http_code}\n" -H "Authorization: Bearer $OWNER_KEY" \
     -H 'content-type: application/json' \
     -d "{\"model\":\"virtual.anthropic.global.$T\",\"max_tokens\":8,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
-    $BASE/v1/messages
+    $BASE_TLS/v1/messages
 done     # expect 200 for each tier (existing sessions keep working)
 # thinking disabled/enabled/adaptive variants against a direct DeepSeek id:
 for THINK in '"thinking":{"type":"disabled"}' '"thinking":{"type":"enabled","budget_tokens":1024}' '"thinking":{"type":"adaptive"}'; do
-  curl -s -o /dev/null -w "$THINK %{http_code}\n" -H "Authorization: Bearer $OWNER_KEY" \
+  curl -s $CURL_CA -o /dev/null -w "$THINK %{http_code}\n" -H "Authorization: Bearer $OWNER_KEY" \
     -H 'content-type: application/json' \
     -d "{\"model\":\"deepseek.anthropic.global.deepseek-flash\",\"max_tokens\":16,$THINK,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}" \
-    $BASE/v1/messages
+    $BASE_TLS/v1/messages
 done     # record actual codes in the deploy note (200 expected; wire none-400 only where documented)
 # Server web_search tool: there is NO Meta provider after this rollout
 # (blockedModels) — record the ACTUAL behavior, do NOT re-enable Meta:
-curl -s -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
+curl -s $CURL_CA -H "Authorization: Bearer $OWNER_KEY" -H 'content-type: application/json' \
   -d '{"model":"deepseek.anthropic.global.deepseek-flash","max_tokens":64,"tools":[{"type":"web_search_20250305","name":"web_search"}],"messages":[{"role":"user","content":"search the web for today"}]}' \
-  $BASE/v1/messages | head -c 400; echo
+  $BASE_TLS/v1/messages | head -c 400; echo
 # expect (honest result): no server_tool_use from Meta; the upstream/provider
 # response (likely an error or plain text) is recorded verbatim in the deploy
 # note. Client-side WebFetch (a custom tool executed by Claude Code) is unaffected.
@@ -537,6 +564,9 @@ find /volume1/docker/ccpp/logs -type f ! -perm 600 | head   # expect no output
 # container-absolute /app/... and only resolve there):
 docker compose exec proxy bun run cli doctor --config /app/config.local.jsonc
 echo "doctor exit: $?"   # expect 0 (warnings allowed; any ERROR line exits 1)
+# expect a WARN informational line "dual-listener mode — plain HTTP inference
+# explicitly enabled ..." (non-loopback container bind notes the LAN plaintext
+# exception and points TLS clients at https://...:8789); it is NOT an error.
 ```
 
 If every check passes, record the verification results (no secret values) in
@@ -548,7 +578,8 @@ If every check passes, record the verification results (no secret values) in
 
 - [ ] Distribute **`tls/ca.crt` only** (public) to every swarm host; trust it
   (OS store or `NODE_EXTRA_CA_CERTS` pointing at it) and set every role
-  session's `ANTHROPIC_BASE_URL=https://192.168.1.90:8787`.
+  session's `ANTHROPIC_BASE_URL=https://192.168.1.90:8789` (HTTPS inference
+  listener). The home Owner client keeps `http://192.168.1.90:8787` unchanged.
 - [ ] Hand each role its key **by file path name** (values never travel through
   notes/tickets): `/volume1/docker/ccpp/secrets/keys/<role>` (0600, 1002:10) —
   orchestrator, worker-1..3, security-review, code-review, reliability,
@@ -569,20 +600,11 @@ If every check passes, record the verification results (no secret values) in
 
 ## 9. Rollback
 
-**First restore the local client** (`local:`, the machine whose
-`~/.claude/settings.json` step 6 rewrote to HTTPS). If it is left pointing at
-`https://192.168.1.90:8787` with `NODE_EXTRA_CA_CERTS`, Claude Code will keep
-trying HTTPS against the restored old (HTTP) container:
-
-```bash
-SETTINGS_BAK=$(ls -t ~/.claude/settings.json.bak-* | head -1)   # the §6 backup
-cp -p "$SETTINGS_BAK" ~/.claude/settings.json
-jq -r '.env.ANTHROPIC_BASE_URL, .env.NODE_EXTRA_CA_CERTS' ~/.claude/settings.json
-# expect: the OLD base URL (pre-rollout value) and NODE_EXTRA_CA_CERTS absent/null.
-# Restoring the pre-edit backup removes the §6 NODE_EXTRA_CA_CERTS entry; if you
-# had added NODE_EXTRA_CA_CERTS outside that backup, remove it from the env block
-# (or unset it in the shell env) by hand and restart Claude Code.
-```
+**No local-client settings restore is needed**: the home
+`~/.claude/settings.json` was never modified (it stays
+`http://192.168.1.90:8787`, no `NODE_EXTRA_CA_CERTS`), and the old container
+serves plain HTTP on 8787 just like before. If you took the optional backup in
+§6, keep or delete it freely — settings already match the pre-rollout value.
 
 Then roll back the server:
 
@@ -606,5 +628,9 @@ curl -skI https://127.0.0.1:8787/api/hello | head -1   # old behavior may be HTT
 - Secret files under `secrets/`/`tls/` are inert after rollback (old compose
   does not mount them); delete `secrets/keys/*` role files only deliberately —
   they are the only copy of the generated role keys.
-- Local client: verify Claude Code starts against the restored settings (old
-  base URL, no `NODE_EXTRA_CA_CERTS` requirement) before declaring rollback done.
+- Local client: settings are unchanged (home base URL
+  `http://192.168.1.90:8787`, no `NODE_EXTRA_CA_CERTS` requirement); verify
+  Claude Code starts against the restored old container before declaring
+  rollback done. Swarm hosts pointing at the HTTPS listener
+  `https://192.168.1.90:8789` must revert to the old base URL
+  (`http://192.168.1.90:8787` or their pre-rollout value).

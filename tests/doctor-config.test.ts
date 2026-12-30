@@ -834,6 +834,134 @@ describe("doctorConfigDiagnostics — listeners", () => {
   });
 });
 
+describe("doctorConfigDiagnostics — dual HTTP/HTTPS inference listeners (server.tlsPort)", () => {
+  test("warns (never errors) that plain HTTP inference is explicitly enabled on loopback", async () => {
+    const certPath = writeFileMode(join(dir, "dual-cert.pem"), "CERT", 0o644);
+    const keyPath = writeFileMode(join(dir, "dual-key.pem"), "KEY", 0o600);
+    const cfg = await loadRaw(
+      baseRaw({
+        server: {
+          host: "127.0.0.1",
+          port: 8787,
+          tlsPort: 8789,
+          tls: { certFile: certPath, keyFile: keyPath },
+        },
+        admin: { port: 8788, keys: [{ label: "owner", key: "k" }] },
+      }),
+      {},
+    );
+    const lines = doctorConfigDiagnostics(cfg, {}, { configPath: join(dir, "config.jsonc") });
+    expect(hasLine(lines, "warn", "plain HTTP inference")).toBe(true);
+    expect(hasLine(lines, "warn", "127.0.0.1:8787")).toBe(true);
+    expect(hasLine(lines, "warn", "https://127.0.0.1:8789")).toBe(true);
+    expect(lines.some((l) => l.level === "error")).toBe(false);
+    expect(hasLine(lines, "ok", "TLS: server.tls")).toBe(true);
+    expect(hasLine(lines, "ok", "Admin TLS: using server.tls")).toBe(true);
+    expect(
+      hasLine(
+        lines,
+        "ok",
+        "Listeners: inference port 8787, HTTPS inference port 8789, admin port 8788",
+      ),
+    ).toBe(true);
+  });
+
+  test("non-loopback dual mode warns of the LAN plaintext exception and points TLS clients at tlsPort", async () => {
+    const certPath = writeFileMode(join(dir, "dual-cert2.pem"), "CERT", 0o644);
+    const keyPath = writeFileMode(join(dir, "dual-key2.pem"), "KEY", 0o600);
+    const cfg = await loadRaw(
+      baseRaw({
+        server: {
+          host: "192.168.1.90",
+          port: 8787,
+          tlsPort: 8789,
+          tls: { certFile: certPath, keyFile: keyPath },
+        },
+        admin: { port: 8788, host: "192.168.1.90", keys: [{ label: "owner", key: "k" }] },
+      }),
+      {},
+    );
+    const lines = doctorConfigDiagnostics(cfg, {}, { configPath: join(dir, "config.jsonc") });
+    expect(hasLine(lines, "warn", "plain HTTP inference")).toBe(true);
+    expect(hasLine(lines, "warn", "192.168.1.90:8787")).toBe(true);
+    expect(hasLine(lines, "warn", "https://192.168.1.90:8789")).toBe(true);
+    expect(hasLine(lines, "warn", "LAN plaintext")).toBe(true);
+    expect(lines.some((l) => l.level === "error")).toBe(false);
+  });
+
+  test("uses HOST/PORT env overrides in the dual-mode warning", async () => {
+    const certPath = writeFileMode(join(dir, "dual-cert3.pem"), "CERT", 0o644);
+    const keyPath = writeFileMode(join(dir, "dual-key3.pem"), "KEY", 0o600);
+    const cfg = await loadRaw(
+      baseRaw({
+        server: {
+          host: "127.0.0.1",
+          port: 8787,
+          tlsPort: 8789,
+          tls: { certFile: certPath, keyFile: keyPath },
+        },
+      }),
+      {},
+    );
+    const lines = doctorConfigDiagnostics(cfg, { HOST: "10.0.0.5", PORT: "9000" });
+    expect(hasLine(lines, "warn", "plain HTTP inference")).toBe(true);
+    expect(hasLine(lines, "warn", "10.0.0.5:9000")).toBe(true);
+    expect(hasLine(lines, "warn", "https://10.0.0.5:8789")).toBe(true);
+    expect(hasLine(lines, "warn", "LAN plaintext")).toBe(true);
+  });
+
+  test("errors on invalid / conflicting tlsPort or tlsPort without server.tls (crafted configs)", () => {
+    const cfg = validateConfig(
+      baseRaw({
+        server: {
+          host: "127.0.0.1",
+          port: 8787,
+          tlsPort: 8789,
+          tls: { certFile: "/c", keyFile: "/k" },
+        },
+        admin: { port: 8788, keys: [{ label: "owner", key: "k" }] },
+      }),
+    );
+    const adminConflict = {
+      ...cfg,
+      server: { ...cfg.server, tlsPort: 8788 },
+    } as ProxyConfig;
+    expect(
+      hasLine(
+        doctorConfigDiagnostics(adminConflict, {}),
+        "error",
+        "tlsPort 8788 conflicts with admin port 8788",
+      ),
+    ).toBe(true);
+    expect(
+      hasLine(
+        doctorConfigDiagnostics(cfg, { PORT: "8789" }),
+        "error",
+        "tlsPort 8789 conflicts with inference port 8789",
+      ),
+    ).toBe(true);
+    const invalid = { ...cfg, server: { ...cfg.server, tlsPort: 70000 } } as ProxyConfig;
+    expect(
+      hasLine(
+        doctorConfigDiagnostics(invalid, {}),
+        "error",
+        "config.server.tlsPort 70000 is invalid",
+      ),
+    ).toBe(true);
+    const noTls = {
+      ...cfg,
+      server: { host: "127.0.0.1", port: 8787, tlsPort: 8789 },
+    } as ProxyConfig;
+    expect(
+      hasLine(
+        doctorConfigDiagnostics(noTls, {}),
+        "error",
+        "config.server.tlsPort requires server.tls",
+      ),
+    ).toBe(true);
+  });
+});
+
 // ---------------------------------------------------------------------------
 // parseArgs: --config flag
 // ---------------------------------------------------------------------------
@@ -923,6 +1051,7 @@ function buildCliConfigTree(
     bedrock?: "missing" | "loose";
     adminHost?: string;
     omitTls?: boolean;
+    dual?: boolean;
   } = {},
 ): CliConfigTree {
   const root = join(dir, "project");
@@ -949,6 +1078,7 @@ function buildCliConfigTree(
     server: {
       host: "127.0.0.1",
       port: 8787,
+      ...(options.dual === true && options.omitTls !== true ? { tlsPort: 8789 } : {}),
       ...(options.omitTls === true
         ? {}
         : { tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" } }),
@@ -1022,6 +1152,18 @@ describe("cli doctor --config", () => {
     expect(stdout).not.toContain(secretSentinel);
     expect(stderr).not.toContain(secretSentinel);
     expect(stderr).not.toContain("ERROR");
+  });
+
+  test("dual-listener declaration warns informationally about plain HTTP and exits 0", async () => {
+    const { root, configPath, secretSentinel } = buildCliConfigTree({ dual: true });
+    const { result, stdout, stderr } = await capture(() =>
+      main(["doctor", "--config", configPath], makeDoctorIo(), root),
+    );
+    expect(result).toBe(0);
+    expect(stdout).toContain("plain HTTP inference");
+    expect(stdout).toContain("HTTPS inference port 8789");
+    expect(stderr).not.toContain("ERROR");
+    expect(stdout + stderr).not.toContain(secretSentinel);
   });
 
   test("missing bedrock env var is a warning and still exits 0", async () => {

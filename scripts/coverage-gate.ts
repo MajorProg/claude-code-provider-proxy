@@ -91,7 +91,7 @@ const ALLOWLIST: readonly AllowEntry[] = [
   },
   {
     file: "src/cli/index.ts",
-    lines: "2057",
+    lines: "2101",
     reason:
       "The single `main().then(setExitCode).catch(cliErrorExit)` call inside the " +
       "`import.meta.main` boot guard. import.meta.main is false under bun:test (the module " +
@@ -110,18 +110,18 @@ const ALLOWLIST: readonly AllowEntry[] = [
   {
     file: "src/server.ts",
     lines:
-      "1386,1432,1517,2070-2072,2993,2997-2999,3001,3003-3009,3011-3017,3020-3033,3036," +
-      "3045-3060,3062-3063,3066-3073,3078-3083,3085-3094,3101,3103-3106",
+      "1445,1491,1576,2129-2131,3056,3060-3062,3064,3066-3072,3074-3080,3083-3096,3099," +
+      "3108-3123,3125-3126,3129-3140,3145-3151,3153-3163,3165-3170,3177,3179-3182",
     funcs: 3,
     reason:
-      "Line-scoped defensive/child-only guards only: line 1386 rethrows a non-ZipLimitError from " +
+      "Line-scoped defensive/child-only guards only: line 1445 rethrows a non-ZipLimitError from " +
       "buildZip (buildZip's only typed failure is ZipLimitError — pass-through for a programming " +
-      "error); line 1432 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
+      "error); line 1491 is the dev-sentinel branch's missing-AWS-credentials throw, unreachable " +
       "because resolveBedrockMode only enables the dev sentinel when AWS_ACCESS_KEY_ID + " +
-      "AWS_SECRET_ACCESS_KEY are present; line 1517 is the count_tokens exec defense-in-depth " +
+      "AWS_SECRET_ACCESS_KEY are present; line 1576 is the count_tokens exec defense-in-depth " +
       "guard after the plan was already filtered to countTokensPath-capable targets; lines " +
-      "2070-2072 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
-      "impractical to allocate in a hermetic test. Lines 2993-3106 are main(), the nested " +
+      "2129-2131 are the session-export cumulative byte cap (EXPORT_MAX_TOTAL_BYTES = 512 MiB), " +
+      "impractical to allocate in a hermetic test. Lines 3056-3182 are main(), the nested " +
       "reloadRuntime callback, and the import.meta.main boot-guard .catch arrow — the process " +
       "entrypoint is reachable only as a child process (exercised behaviourally in " +
       "tests/server-coverage.test.ts and tests/listener-tls.test.ts), which carries no in-process " +

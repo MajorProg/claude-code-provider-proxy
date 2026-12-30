@@ -5,9 +5,15 @@
   // contains NO secret values: every provider credential is a NAME_FILE ref
   // (the env var holds an owner-only 0400/0600 file path, read at call time)
   // and inbound/admin key files + TLS paths are plain *_PATH path refs.
+  // Dual-listener inference (explicit Owner decision 2026-12-30): 8787 serves
+  // plain HTTP so the home `~/.claude/settings.json` stays unchanged
+  // (http://192.168.1.90:8787); 8789 serves the same inference surface over
+  // HTTPS with server.tls for swarm clients (https://192.168.1.90:8789 + CA).
+  // R25 exception for the 8787 plain-HTTP listener is accepted by the Owner.
   "server": {
     "host": "127.0.0.1",
     "port": 8787,
+    "tlsPort": 8789,
     "tls": {
       "certFile": "${TLS_CERT_PATH}",
       "keyFile": "${TLS_KEY_PATH}"
@@ -15,8 +21,9 @@
   },
 
   // Admin listener (management UI/API, /status.json, /metrics): separate key
-  // pool, TLS inherited from server.tls (no admin.tls block), no host (compose
-  // may set ADMIN_HOST). Admin keys never authorize inference and vice versa.
+  // pool, HTTPS on 8788 via server.tls inherited (no admin.tls block), no host
+  // (compose may set ADMIN_HOST). Admin keys never authorize inference and
+  // vice versa.
   "admin": {
     "port": 8788,
     "keys": [{ "label": "owner", "keyFile": "${CCPP_ADMIN_KEY_PATH}" }]

@@ -23,10 +23,11 @@ translates each request to whatever wire format the chosen model needs.
   upstreams.
 - **Cross-platform Bun CLI** to set up, run (local or Docker), and inspect the
   proxy on macOS, Linux, and Windows.
-- **LAN-only by default, split listeners** — inference (8787) and admin (8788)
-  are separate listeners with separate key pools and optional native TLS; the
-  host-side publish binds only `BIND_IP` + loopback (never `0.0.0.0` host-side);
-  secrets live in owner-only key files or env refs, never baked into config.
+- **LAN-only by default, split listeners** — inference (8787; optional dual
+  HTTPS inference on `server.tlsPort` 8789) and admin (8788) are separate
+  listeners with separate key pools and optional native TLS; the host-side
+  publish binds only `BIND_IP` + loopback (never `0.0.0.0` host-side); secrets
+  live in owner-only key files or env refs, never baked into config.
 
 See [`docs/index.md`](docs/index.md) for a navigable code summary, and
 [`AGENTS.md`](AGENTS.md) for the binding project rules and live-verified
@@ -173,7 +174,11 @@ Precedence: `--base-url` flag > `CLAUDE_BASE_URL` in `.env` > the
   with a warning.
 - `ADMIN_KEY_FILE` — path to the admin key file (`secrets/admin_key`), used by
   the admin listener and the CLI (`status`/`ping`/`doctor`).
-- `PORT` — inference listener host port (default `8787`).
+- `PORT` — inference listener host port (default `8787`). In dual-listener
+  mode this host port serves plain HTTP inference.
+- `TLS_INFERENCE_PORT` — optional host-side port mapping for the dual-mode
+  HTTPS inference listener (default `8789`; container always listens on
+  `config.server.tlsPort` = 8789).
 - `ADMIN_PORT` — admin listener host port (default `8788`); optional overrides
   `CCPP_ADMIN_URL` (CLI target) and `CCPP_TLS_CA_FILE` (CA bundle for a
   private/self-signed admin certificate).
@@ -186,6 +191,15 @@ Precedence: `--base-url` flag > `CLAUDE_BASE_URL` in `.env` > the
   (`{ "certFile": "...", "keyFile": "..." }`, key file 0600/0400); the admin
   listener inherits `server.tls` and is loopback-only without TLS. A non-loopback
   admin bind requires TLS.
+- `server.tlsPort` in `config.local.jsonc` — optional dual HTTP/HTTPS
+  inference mode: with `server.tls` + `tlsPort` (e.g. 8789), `server.port`
+  (8787) serves the same inference handler over plain HTTP (startup warning;
+  explicit operator choice) while `tlsPort` serves HTTPS with `server.tls`.
+  The production declaration uses this so the home client keeps
+  `http://192.168.1.90:8787` (settings unchanged) while swarm clients use
+  `https://192.168.1.90:8789` (+ CA trust). Without `tlsPort`, `server.tls`
+  means HTTPS on `server.port` as before. `tlsPort` must be 1..65535 and
+  distinct from `server.port`/`admin.port`.
 
 ### External providers only (no Bedrock)
 
@@ -221,12 +235,18 @@ after such a save set keys via the UI (or re-add the reference).
 
 ### Registry page and listeners
 
-The proxy runs two listeners:
+The proxy runs two listeners (three sockets in dual-listener mode):
 
 - **Inference** (`PORT`, default 8787): `POST /v1/messages`,
   `POST /v1/messages/count_tokens`, `GET /v1/models`, `GET /v1/tiers`
   (inference-key gated), and public `HEAD|GET /api/hello`. Claude Code points
-  its `ANTHROPIC_BASE_URL` here (`https://` when `server.tls` is configured).
+  its `ANTHROPIC_BASE_URL` here (`https://` when `server.tls` is configured
+  without `tlsPort`). With `server.tlsPort` (e.g. 8789) set alongside
+  `server.tls`, the SAME inference surface is served over HTTPS on `tlsPort`
+  and over plain HTTP on `PORT` — the production declaration uses 8787 plain
+  HTTP for the home client whose `~/.claude/settings.json` stays
+  `http://192.168.1.90:8787`, and 8789 HTTPS for swarm clients
+  (`https://192.168.1.90:8789` + CA trust).
 - **Admin** (`ADMIN_PORT`, default 8788; optional `admin` block in config):
   the management surface — Web UI, `/status.json`, `/api/config*`,
   `/api/providers/status`, `/api/logs/*`, `/api/chat`, `/metrics` — gated by
@@ -365,8 +385,10 @@ See [`config.example.jsonc`](config.example.jsonc). Key fields:
 - `inboundAuth.keys` — legacy strings or objects `{label, key|keyFile,
   contextWindowTokens?, maxOutputTokens?, defaultEffort?}` (caller identity +
   per-key limits/effort; production declaration carries owner + 13 role keys).
-- `server.tls` / `admin` — native TLS (`certFile`/`keyFile` owner-only key) and
-  the split admin listener (port 8788, own key pool; inherits `server.tls`).
+- `server.tls` / `server.tlsPort` / `admin` — native TLS (`certFile`/`keyFile`
+  owner-only key), optional dual HTTP/HTTPS inference listeners (`tlsPort`,
+  e.g. 8789 HTTPS while `port` 8787 serves plain HTTP), and the split admin
+  listener (port 8788, own key pool; inherits `server.tls` = HTTPS).
 - `virtualModels` / `experiments` / `stickySessions` — tier aliases (the four
   R1 tiers plus DeepSeek effort-clone tiers `ds-max`/`ds-high`/`ds-low`), A/B
   arms (HMAC-keyed; set `CCPP_EXPERIMENT_ARM_SALT` for a shared multi-instance

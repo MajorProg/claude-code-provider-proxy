@@ -2296,6 +2296,27 @@ describe("index: CLI hardening (validation, propagation, lifecycle)", () => {
     expect(stdout).toContain("Admin UI (LAN):   https://192.168.1.50:8788/");
   });
 
+  test("cmdUp --local probes plain HTTP /api/hello in dual-listener mode (tls + tlsPort)", async () => {
+    const cfg = structuredClone(VALID_CONFIG) as Record<string, unknown>;
+    (cfg.server as Record<string, unknown>).tls = {
+      certFile: "/tls/cert.pem",
+      keyFile: "/tls/key.pem",
+    };
+    (cfg.server as Record<string, unknown>).tlsPort = 8789;
+    writeFileSync(join(dir, "config.example.jsonc"), `${JSON.stringify(cfg, null, 2)}\n`);
+    const seen: Array<{ url: string; init: unknown }> = [];
+    const io = makeIo({
+      pollStatus: (url, _signal, init) => {
+        seen.push({ url, init: init ?? null });
+        return Promise.resolve({ servingAccount: null });
+      },
+    });
+    const { stdout } = await captureOutputAsync(() => cmdUp(dir, "local", io));
+    expect(seen[0]?.url).toBe("http://10.0.0.5:8787/api/hello");
+    expect(seen[0]?.init).toBeNull();
+    expect(stdout).toContain("Admin UI (local): https://127.0.0.1:8788/");
+  });
+
   test("cmdUp --local honors ADMIN_HOST from .env for the TLS admin LAN URL", async () => {
     const cfg = structuredClone(VALID_CONFIG) as Record<string, unknown>;
     (cfg.server as Record<string, unknown>).tls = {

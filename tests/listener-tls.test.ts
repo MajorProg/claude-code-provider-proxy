@@ -100,6 +100,19 @@ function freeLoopbackPort(): number {
   return port;
 }
 
+/** Distinct OS-assigned free loopback ports (probes held open together). */
+function freeLoopbackPorts(count: number): number[] {
+  const probes = Array.from({ length: count }, () =>
+    Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) }),
+  );
+  const ports = probes.map((probe) => probe.port);
+  for (const probe of probes) probe.stop(true);
+  return ports.map((port) => {
+    if (port === undefined) throw new Error("Bun.serve did not report a port");
+    return port;
+  });
+}
+
 describe("startListeners: inference + admin binding", () => {
   let fx: TlsFixture;
 
@@ -386,6 +399,171 @@ describe("startListeners: inference + admin binding", () => {
     expect(fake.calls).toHaveLength(0);
   });
 
+  test("dual mode: HTTP inference on server.port + HTTPS inference on tlsPort + HTTPS admin", () => {
+    const fake = fakeServe();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = validateConfig(
+        rawConfig({
+          server: {
+            host: "127.0.0.1",
+            port: 8787,
+            tlsPort: 8789,
+            tls: { certFile: fx.certFile, keyFile: fx.keyFile },
+          },
+          admin: withAdmin({ host: "192.168.1.50", port: 8788 }),
+        }),
+      );
+      const started = startListeners({
+        config,
+        inferenceHandler,
+        adminHandler,
+        env: {},
+        serve: fake.serve,
+      });
+      expect(fake.calls).toHaveLength(3);
+      expect(fake.calls[0]?.hostname).toBe("127.0.0.1");
+      expect(fake.calls[0]?.port).toBe(8787);
+      expect(fake.calls[0]?.fetch).toBe(inferenceHandler);
+      expect(fake.calls[0]?.tls).toBeUndefined();
+      expect(fake.calls[1]?.hostname).toBe("127.0.0.1");
+      expect(fake.calls[1]?.port).toBe(8789);
+      expect(fake.calls[1]?.fetch).toBe(inferenceHandler);
+      expect(fake.calls[1]?.tls?.cert).toBe(readFileSync(fx.certFile, "utf8"));
+      expect(fake.calls[1]?.tls?.key).toBe(
+        readFileSync(fx.keyFile, "utf8").replace(/[\r\n]+$/, ""),
+      );
+      expect(fake.calls[2]?.hostname).toBe("192.168.1.50");
+      expect(fake.calls[2]?.port).toBe(8788);
+      expect(fake.calls[2]?.fetch).toBe(adminHandler);
+      expect(fake.calls[2]?.tls?.cert).toBe(readFileSync(fx.certFile, "utf8"));
+      expect(started.inference.port).toBe(8787);
+      expect(started.inferenceTls?.port).toBe(8789);
+      expect(started.admin?.port).toBe(8788);
+      const msgs = warnMessages(warn);
+      expect(
+        msgs.some((m) => m.includes("plain HTTP inference listener enabled on 127.0.0.1:8787")),
+      ).toBe(true);
+      expect(msgs.some((m) => m.includes("inference listener without TLS"))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("dual mode on a non-loopback host warns about LAN plaintext and points TLS clients at tlsPort", () => {
+    const fake = fakeServe();
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const config = validateConfig(
+        rawConfig({
+          server: {
+            host: "127.0.0.1",
+            port: 8787,
+            tlsPort: 8789,
+            tls: { certFile: fx.certFile, keyFile: fx.keyFile },
+          },
+        }),
+      );
+      startListeners({
+        config,
+        inferenceHandler,
+        adminHandler,
+        env: { HOST: "192.168.1.90" },
+        serve: fake.serve,
+      });
+      expect(fake.calls[0]?.hostname).toBe("192.168.1.90");
+      expect(fake.calls[0]?.tls).toBeUndefined();
+      expect(fake.calls[1]?.hostname).toBe("192.168.1.90");
+      expect(fake.calls[1]?.tls?.cert).toBe(readFileSync(fx.certFile, "utf8"));
+      const msgs = warnMessages(warn);
+      expect(
+        msgs.some((m) => m.includes("plain HTTP inference listener enabled on 192.168.1.90:8787")),
+      ).toBe(true);
+      expect(msgs.some((m) => m.includes("LAN plaintext"))).toBe(true);
+      expect(msgs.some((m) => m.includes("https://192.168.1.90:8789"))).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("dual mode rejects an env PORT / ADMIN_PORT colliding with tlsPort before serving", () => {
+    const fake = fakeServe();
+    const config = validateConfig(
+      rawConfig({
+        server: {
+          host: "127.0.0.1",
+          port: 8787,
+          tlsPort: 8789,
+          tls: { certFile: fx.certFile, keyFile: fx.keyFile },
+        },
+        admin: withAdmin({ port: 8788 }),
+      }),
+    );
+    expect(() =>
+      startListeners({
+        config,
+        inferenceHandler,
+        adminHandler,
+        env: { PORT: "8789" },
+        serve: fake.serve,
+      }),
+    ).toThrow(/tlsPort 8789 conflicts with the inference port 8789/);
+    expect(() =>
+      startListeners({
+        config,
+        inferenceHandler,
+        adminHandler,
+        env: { ADMIN_PORT: "8789" },
+        serve: fake.serve,
+      }),
+    ).toThrow(/tlsPort 8789 conflicts with the admin port 8789/);
+    expect(fake.calls).toHaveLength(0);
+  });
+
+  test("real Bun.serve dual mode answers /api/hello on HTTP inference and HTTPS inference listeners", async () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    const [httpPort, tlsPort, adminPort] = freeLoopbackPorts(3) as [number, number, number];
+    const config = validateConfig(
+      rawConfig({
+        server: {
+          host: "127.0.0.1",
+          port: httpPort,
+          tlsPort,
+          tls: { certFile: fx.certFile, keyFile: fx.keyFile },
+        },
+        admin: withAdmin({ host: "127.0.0.1", port: adminPort }),
+      }),
+    );
+    const started: StartedListeners = startListeners({
+      config,
+      inferenceHandler: () => new Response("inference"),
+      adminHandler: () => new Response("admin"),
+      env: {},
+    });
+    try {
+      expect(started.inference.port).toBe(httpPort);
+      expect(started.inferenceTls?.port).toBe(tlsPort);
+      const plain = await fetch(`http://127.0.0.1:${httpPort}/api/hello`);
+      expect(plain.status).toBe(200);
+      expect(await plain.text()).toBe("inference");
+      const secure = await fetch(`https://127.0.0.1:${tlsPort}/api/hello`, {
+        tls: { rejectUnauthorized: false },
+      });
+      expect(secure.status).toBe(200);
+      expect(await secure.text()).toBe("inference");
+      const admin = await fetch(`https://127.0.0.1:${adminPort}/api/hello`, {
+        tls: { rejectUnauthorized: false },
+      });
+      expect(admin.status).toBe(200);
+      expect(await admin.text()).toBe("admin");
+    } finally {
+      await started.inference.stop(true);
+      await started.inferenceTls?.stop(true);
+      await started.admin?.stop(true);
+      warn.mockRestore();
+    }
+  });
+
   test("real Bun.serve binds both listeners over HTTPS and answers /api/hello", async () => {
     const warn = spyOn(console, "warn").mockImplementation(() => {});
     const config = validateConfig(
@@ -469,6 +647,20 @@ describe("listenerTopologyKey + hot-reload topology warning", () => {
         ),
       ),
     ).not.toBe(listenerTopologyKey(base));
+  });
+
+  test("tlsPort changes the topology key (adding/changing/removing dual mode)", () => {
+    const tls = { certFile: "/tmp/a.crt", keyFile: "/tmp/a.key" };
+    const single = validateConfig(rawConfig({ server: { host: "127.0.0.1", port: 8787, tls } }));
+    const dual = validateConfig(
+      rawConfig({ server: { host: "127.0.0.1", port: 8787, tls, tlsPort: 8789 } }),
+    );
+    const dualOther = validateConfig(
+      rawConfig({ server: { host: "127.0.0.1", port: 8787, tls, tlsPort: 8790 } }),
+    );
+    expect(listenerTopologyKey(single)).not.toBe(listenerTopologyKey(dual));
+    expect(listenerTopologyKey(dual)).not.toBe(listenerTopologyKey(dualOther));
+    expect(listenerTopologyKey(dual)).toBe(listenerTopologyKey(dual));
   });
 
   test("env HOST/PORT/ADMIN_HOST/ADMIN_PORT overrides are evaluated consistently", () => {
@@ -643,6 +835,54 @@ describe("shutdown wiring for both listeners", () => {
     expect(exited).toBe(0);
     uninstall();
   });
+
+  test("installShutdownHandlers stops inference, inferenceTls and admin listeners", async () => {
+    const order: string[] = [];
+    const callbacks: Array<() => void> = [];
+    const emitter = {
+      on: (_event: string, cb: () => void) => {
+        callbacks.push(cb);
+      },
+    };
+    let exited = -1;
+    const uninstall = installShutdownHandlers(
+      {
+        server: {
+          stop: async () => {
+            order.push("stop-inference");
+          },
+        },
+        inferenceTlsServer: {
+          stop: async () => {
+            order.push("stop-inference-tls");
+          },
+        },
+        adminServer: {
+          stop: async () => {
+            order.push("stop-admin");
+          },
+        },
+        logStore: {
+          close: async () => {
+            order.push("close");
+          },
+        } as unknown as Runtime["logStore"],
+        exit: (code) => {
+          exited = code;
+          return undefined as never;
+        },
+      },
+      emitter,
+    );
+    for (const cb of callbacks) cb();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(order).toContain("stop-inference");
+    expect(order).toContain("stop-inference-tls");
+    expect(order).toContain("stop-admin");
+    expect(order[order.length - 1]).toBe("close");
+    expect(exited).toBe(0);
+    uninstall();
+  });
 });
 
 /* ==================================================================== *
@@ -794,6 +1034,82 @@ describe("subprocess HTTPS smoke test", () => {
       expect(adminHealth.status).toBe(200);
       const adminBody = (await adminHealth.json()) as { status: string };
       expect(adminBody.status).toBe("ok");
+
+      const adminStatus = await fetch(`https://127.0.0.1:${adminPort}/status.json`, {
+        headers: { authorization: "Bearer subproc-admin-key" },
+        tls: { rejectUnauthorized: false },
+      });
+      expect(adminStatus.status).toBe(200);
+    } finally {
+      const exitCode = await started.stop();
+      rmSync(logDir, { recursive: true, force: true });
+      expect(exitCode).toBe(0);
+      expect(started.stderr()).not.toContain("fatal startup error");
+    }
+  });
+
+  test("dual mode serves plain HTTP inference on server.port and HTTPS inference on tlsPort", async () => {
+    const [httpPort, tlsPort, adminPort] = freeLoopbackPorts(3) as [number, number, number];
+    const logDir = mkdtempSync(join(tmpdir(), "ccpp-dual-subproc-logs-"));
+    const config = JSON.stringify({
+      server: {
+        host: "127.0.0.1",
+        port: httpPort,
+        tlsPort,
+        tls: { certFile: fx.certFile, keyFile: fx.keyFile },
+      },
+      inboundAuth: { keys: [{ label: "client", key: KEY }] },
+      admin: {
+        port: adminPort,
+        host: "127.0.0.1",
+        keys: [{ label: "owner", key: "subproc-admin-key" }],
+      },
+      primaryRegion: "us",
+      profilePreference: "global",
+      refreshIntervalMinutes: 60,
+      claudeFallbackToMantle: false,
+      regions: [{ key: "us", awsRegion: "us-east-1" }],
+      providers: {},
+      logging: { enabled: false, dir: logDir, systemDir: "system", sessionDir: "sessions" },
+      chatPage: { enabled: false },
+    });
+    const started = await spawnTlsServer(
+      { "config.local.jsonc": config },
+      {
+        PORT: String(httpPort),
+        ADMIN_PORT: String(adminPort),
+        HOST: "127.0.0.1",
+        ADMIN_HOST: "127.0.0.1",
+      },
+    );
+    try {
+      const out = await started.waitFor("listening on");
+      expect(out).toContain(`http://127.0.0.1:${httpPort}`);
+      expect(out).toContain(`https://127.0.0.1:${tlsPort}`);
+      expect(out).toContain(`https://127.0.0.1:${adminPort}`);
+      expect(started.stderr()).toContain(
+        `plain HTTP inference listener enabled on 127.0.0.1:${httpPort}`,
+      );
+
+      const plain = await fetch(`http://127.0.0.1:${httpPort}/api/hello`);
+      expect(plain.status).toBe(200);
+      expect(((await plain.json()) as { status: string }).status).toBe("ok");
+
+      const plainHead = await fetch(`http://127.0.0.1:${httpPort}/api/hello`, {
+        method: "HEAD",
+      });
+      expect(plainHead.status).toBe(204);
+
+      const secure = await fetch(`https://127.0.0.1:${tlsPort}/api/hello`, {
+        tls: { rejectUnauthorized: false },
+      });
+      expect(secure.status).toBe(200);
+      expect(((await secure.json()) as { status: string }).status).toBe("ok");
+
+      const adminHealth = await fetch(`https://127.0.0.1:${adminPort}/api/hello`, {
+        tls: { rejectUnauthorized: false },
+      });
+      expect(adminHealth.status).toBe(200);
 
       const adminStatus = await fetch(`https://127.0.0.1:${adminPort}/status.json`, {
         headers: { authorization: "Bearer subproc-admin-key" },

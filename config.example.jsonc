@@ -7,6 +7,18 @@
   // Native TLS (design §1.5): add "tls": { "certFile": "tls/cert.pem",
   // "keyFile": "tls/key.pem" } to server (paths may be path env refs such as
   // TLS_CERT_PATH / TLS_KEY_PATH). The key file must be owner-only (0400/0600).
+  // With server.tls alone the inference listener on server.port speaks HTTPS.
+  //
+  // Optional dual HTTP/HTTPS inference mode: add "tlsPort": 8789 (requires
+  // server.tls) to keep server.port (e.g. 8787) as a plain-HTTP inference
+  // listener (startup warning; explicit operator choice) while tlsPort serves
+  // the SAME inference handler over HTTPS with server.tls. The admin listener
+  // still inherits server.tls (HTTPS). tlsPort must be 1..65535 and distinct
+  // from server.port and admin.port. The production declaration uses exactly
+  // this shape: 8787 plain HTTP (home settings unchanged), 8789 HTTPS (swarm),
+  // 8788 admin HTTPS.
+  // "server": { "host": "127.0.0.1", "port": 8787, "tlsPort": 8789,
+  //             "tls": { "certFile": "tls/cert.pem", "keyFile": "tls/key.pem" } }
   "server": { "host": "127.0.0.1", "port": 8787 },
 
   // Inbound auth: keys Claude Code presents via ANTHROPIC_AUTH_TOKEN (DESIGN §8.1).
