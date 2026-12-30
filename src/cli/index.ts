@@ -1292,6 +1292,12 @@ export interface DoctorConfigDiagnosticsOptions {
 interface SecretTarget {
   readonly label: string;
   readonly ref: SecretInput;
+  /**
+   * True only for the bedrock credential: Bedrock is OPTIONAL (AGENTS.md) —
+   * a missing env/file there only deactivates Bedrock (warning), while loose
+   * permissions / unreadable existing files stay error-level (security).
+   */
+  readonly optional?: boolean;
 }
 
 function collectSecretTargets(config: ProxyConfig): SecretTarget[] {
@@ -1305,7 +1311,7 @@ function collectSecretTargets(config: ProxyConfig): SecretTarget[] {
   };
   const bedrock = config.providers.bedrock;
   if (bedrock !== undefined && bedrock.credential !== "") {
-    targets.push({ label: "providers.bedrock", ref: bedrock.credential });
+    targets.push({ label: "providers.bedrock", ref: bedrock.credential, optional: true });
   }
   for (const [key, provider] of Object.entries(config.providers.external)) {
     addPool(`providers.${key}`, provider.credentials);
@@ -1386,15 +1392,28 @@ function diagnoseSecrets(
     }
     const result = readSecret(ref, env);
     if (result.value === null) {
-      out.push({
-        level: "error",
-        line: secretFailureLine(target.label, ref, result.error ?? "read-error", env),
-      });
+      const error = result.error ?? "read-error";
+      const failureLine = secretFailureLine(target.label, ref, error, env);
+      if (target.optional === true && (error === "missing-env" || error === "missing-file")) {
+        out.push({
+          level: "warn",
+          line: `  Secret: ${target.label} bedrock disabled: credential is not set/readable — optional provider inactive (${describeSecretRef(ref, env)}).`,
+        });
+      } else {
+        out.push({ level: "error", line: failureLine });
+      }
     } else if (result.value === "") {
-      out.push({
-        level: "error",
-        line: `  Secret: ${target.label} secret file is empty: ${describeSecretRef(ref, env)}.`,
-      });
+      if (target.optional === true) {
+        out.push({
+          level: "warn",
+          line: `  Secret: ${target.label} bedrock disabled: credential is empty — optional provider inactive (${describeSecretRef(ref, env)}).`,
+        });
+      } else {
+        out.push({
+          level: "error",
+          line: `  Secret: ${target.label} secret file is empty: ${describeSecretRef(ref, env)}.`,
+        });
+      }
     } else if (ref.kind === "file") {
       fileRefsOk++;
     }

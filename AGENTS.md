@@ -124,7 +124,9 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   `doctor --config <path>` validates a specific config file offline (env =
   process env overlaid with the project-root `.env`) and exits non-zero on any
   error-level diagnostic: secret refs readable + owner-only modes (literal →
-  warning, legacy `${VAR}` → warning), TLS files readable (warning when
+  warning, legacy `${VAR}` → warning; Bedrock is optional, so its missing env/
+  file is a `bedrock disabled` warning while loose permissions stay an
+  error), TLS files readable (warning when
   `server.tls` absent), admin keys + TLS/loopback rule, external providers
   missing `contextWindows` (warning), `blockedModels` matches in
   `virtualModels`/providers (**error**), log dirs 0700 / files 0600 under

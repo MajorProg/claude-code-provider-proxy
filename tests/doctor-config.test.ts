@@ -261,6 +261,83 @@ describe("doctorConfigDiagnostics — secret references", () => {
     expect(hasLine(lines, "warn", "providers.empty is a literal")).toBe(false);
   });
 
+  test("missing bedrock credential is a warning (optional/degraded), other providers stay errors", async () => {
+    const cfg = await loadRaw(
+      baseRaw({
+        providers: {
+          bedrock: {
+            credential: "${BEDROCK_API_KEY_FILE}",
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+              control: "bedrock.{region}.amazonaws.com",
+            },
+          },
+          ext: providerRaw({ credential: "${EXT_API_KEY_FILE}" }),
+        },
+      }),
+      {},
+    );
+    const lines = doctorConfigDiagnostics(cfg, {});
+    expect(hasLine(lines, "warn", "providers.bedrock bedrock disabled")).toBe(true);
+    expect(hasLine(lines, "warn", "BEDROCK_API_KEY_FILE")).toBe(true);
+    expect(hasLine(lines, "error", "providers.bedrock")).toBe(false);
+    expect(hasLine(lines, "error", "providers.ext")).toBe(true);
+    expect(hasLine(lines, "error", "EXT_API_KEY_FILE")).toBe(true);
+  });
+
+  test("loose bedrock credential file is an error while a missing bedrock env var is only a warning", async () => {
+    const loose = writeFileMode(join(dir, "bedrock-loose.key"), "BEDROCK-LOOSE-SENTINEL", 0o640);
+    const cfg = await loadRaw(
+      baseRaw({
+        providers: {
+          bedrock: {
+            credential: "${BEDROCK_API_KEY_FILE}",
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+              control: "bedrock.{region}.amazonaws.com",
+            },
+          },
+        },
+      }),
+      { BEDROCK_API_KEY_FILE: loose },
+    );
+    const lines = doctorConfigDiagnostics(cfg, { BEDROCK_API_KEY_FILE: loose });
+    expect(hasLine(lines, "error", "providers.bedrock")).toBe(true);
+    expect(hasLine(lines, "error", "0400/0600")).toBe(true);
+    expect(hasLine(lines, "warn", "providers.bedrock bedrock disabled")).toBe(false);
+    expect(lines.map((l) => l.line).join("\n")).not.toContain("BEDROCK-LOOSE-SENTINEL");
+
+    const missingEnvLines = doctorConfigDiagnostics(cfg, {});
+    expect(hasLine(missingEnvLines, "warn", "providers.bedrock bedrock disabled")).toBe(true);
+    expect(hasLine(missingEnvLines, "error", "providers.bedrock")).toBe(false);
+  });
+
+  test("empty bedrock credential file is a disabled warning, not an error", async () => {
+    const empty = writeFileMode(join(dir, "bedrock-empty.key"), "", 0o600);
+    const cfg = await loadRaw(
+      baseRaw({
+        providers: {
+          bedrock: {
+            credentialFile: empty,
+            hosts: {
+              converse: "bedrock-runtime.{region}.amazonaws.com",
+              mantle: "bedrock-mantle.{region}.api.aws",
+              control: "bedrock.{region}.amazonaws.com",
+            },
+          },
+        },
+      }),
+      {},
+    );
+    const lines = doctorConfigDiagnostics(cfg, {});
+    expect(hasLine(lines, "warn", "providers.bedrock bedrock disabled: credential is empty")).toBe(
+      true,
+    );
+    expect(hasLine(lines, "error", "providers.bedrock")).toBe(false);
+  });
+
   test("warns for Bedrock dev-mode AWS env credentials", async () => {
     const cfg = await loadRaw(
       baseRaw({
@@ -825,7 +902,7 @@ interface CliConfigTree {
 }
 
 function buildCliConfigTree(
-  options: { looseLog?: boolean; blockedTier?: boolean } = {},
+  options: { looseLog?: boolean; blockedTier?: boolean; bedrock?: "missing" | "loose" } = {},
 ): CliConfigTree {
   const root = join(dir, "project");
   mkdirSync(join(root, "declaration"), { recursive: true });
@@ -835,6 +912,11 @@ function buildCliConfigTree(
   const adminPath = writeFileMode(join(root, "admin.key"), secretSentinel, 0o600);
   const inboundPath = writeFileMode(join(root, "inbound.key"), secretSentinel, 0o600);
   const deepseekPath = writeFileMode(join(root, "deepseek.key"), secretSentinel, 0o600);
+  const bedrockPath = writeFileMode(
+    join(root, "bedrock.key"),
+    secretSentinel,
+    options.bedrock === "loose" ? 0o640 : 0o600,
+  );
   const logDir = join(root, "logs");
   mkdirSync(join(logDir, "sessions"), { recursive: true });
   chmodSync(logDir, options.looseLog === true ? 0o755 : 0o700);
@@ -851,6 +933,17 @@ function buildCliConfigTree(
     admin: { port: 8788, keys: [{ label: "owner", keyFile: "${CCPP_ADMIN_KEY_PATH}" }] },
     inboundAuth: { keys: [{ label: "owner", keyFile: "${CCPP_KEY_OWNER_PATH}" }] },
     providers: {
+      bedrock:
+        options.bedrock === undefined
+          ? undefined
+          : {
+              credential: "${BEDROCK_API_KEY_FILE}",
+              hosts: {
+                converse: "bedrock-runtime.{region}.amazonaws.com",
+                mantle: "bedrock-mantle.{region}.api.aws",
+                control: "bedrock.{region}.amazonaws.com",
+              },
+            },
       deepseek: providerRaw({
         credential: "${DEEPSEEK_API_KEY_FILE}",
         contextWindows: [{ pattern: "^deepseek-", tokens: 600000 }],
@@ -875,6 +968,7 @@ function buildCliConfigTree(
       `CCPP_ADMIN_KEY_PATH=${adminPath}`,
       `CCPP_KEY_OWNER_PATH=${inboundPath}`,
       `DEEPSEEK_API_KEY_FILE=${deepseekPath}`,
+      ...(options.bedrock === "missing" ? [] : [`BEDROCK_API_KEY_FILE=${bedrockPath}`]),
       "CCPP_COMMIT=deadbee",
       "",
     ].join("\n"),
@@ -901,6 +995,28 @@ describe("cli doctor --config", () => {
     expect(stdout).not.toContain(secretSentinel);
     expect(stderr).not.toContain(secretSentinel);
     expect(stderr).not.toContain("ERROR");
+  });
+
+  test("missing bedrock env var is a warning and still exits 0", async () => {
+    const { root, configPath, secretSentinel } = buildCliConfigTree({ bedrock: "missing" });
+    const { result, stdout, stderr } = await capture(() =>
+      main(["doctor", "--config", configPath], makeDoctorIo(), root),
+    );
+    expect(result).toBe(0);
+    expect(stdout).toContain("providers.bedrock bedrock disabled");
+    expect(stdout).toContain("BEDROCK_API_KEY_FILE");
+    expect(stderr).not.toContain("providers.bedrock");
+    expect(stdout + stderr).not.toContain(secretSentinel);
+  });
+
+  test("loose bedrock credential file is a security error and exits non-zero", async () => {
+    const { root, configPath, secretSentinel } = buildCliConfigTree({ bedrock: "loose" });
+    const { result, stdout, stderr } = await capture(() =>
+      main(["doctor", "--config", configPath], makeDoctorIo(), root),
+    );
+    expect(result).toBe(1);
+    expect(stderr).toContain("providers.bedrock permissions are too open");
+    expect(stdout + stderr).not.toContain(secretSentinel);
   });
 
   test("blocked virtualModels candidate exits non-zero", async () => {
