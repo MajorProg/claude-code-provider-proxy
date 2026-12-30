@@ -288,8 +288,8 @@
     "ds-low": ["deepseek-low.anthropic.global.deepseek-flash"]
   },
 
-  // Total upstream attempts per request (>= the largest tier plan: 5 z.ai pool
-  // keys + deepseek + eurouter = 7).
+  // Total upstream attempts per request (>= the largest tier plan: 2 z.ai pool
+  // keys + deepseek + eurouter = 4).
   "maxFailoverAttempts": 8,
 
   // Session-sticky candidate affinity (prompt-cache prefix preservation).

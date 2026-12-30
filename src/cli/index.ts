@@ -1424,18 +1424,20 @@ function diagnoseSecrets(
   }
 }
 
-function checkTlsBlock(label: string, cfg: TlsConfig, out: DoctorDiagnostic[]): void {
+function checkTlsBlock(label: string, cfg: TlsConfig, out: DoctorDiagnostic[]): boolean {
   try {
     loadTlsMaterial(cfg);
     out.push({
       level: "ok",
       line: `  TLS: ${label} certificate and key readable (key owner-only).`,
     });
+    return true;
   } catch (err) {
     out.push({
       level: "error",
       line: `  TLS: ${label}: ${err instanceof Error ? err.message : String(err)}`,
     });
+    return false;
   }
 }
 
@@ -1447,7 +1449,11 @@ function effectiveAdminHost(
   const envHost = env.ADMIN_HOST;
   if (envHost !== undefined && envHost !== "") return envHost;
   const configured = configHost ?? serverHost;
-  return configured !== "" && configured !== "0.0.0.0" ? configured : "127.0.0.1";
+  // 0.0.0.0 (explicit ADMIN_HOST, admin.host, or inherited server.host) is a
+  // non-loopback bind for doctor purposes even though startListeners would
+  // downgrade it to loopback at runtime — doctor errors so the operator
+  // fixes the config instead of silently serving loopback-only.
+  return configured !== "" ? configured : "127.0.0.1";
 }
 
 function diagnoseTlsAndAdmin(
@@ -1456,8 +1462,9 @@ function diagnoseTlsAndAdmin(
   out: DoctorDiagnostic[],
 ): void {
   const serverTls = config.server.tls;
+  let serverTlsOk = false;
   if (serverTls !== undefined) {
-    checkTlsBlock("server.tls", serverTls, out);
+    serverTlsOk = checkTlsBlock("server.tls", serverTls, out);
   } else {
     out.push({
       level: "warn",
@@ -1469,7 +1476,8 @@ function diagnoseTlsAndAdmin(
     out.push({ level: "warn", line: "  Admin: not configured — management UI/API disabled." });
     return;
   }
-  if (admin.tls !== undefined) checkTlsBlock("admin.tls", admin.tls, out);
+  let adminTlsOk = false;
+  if (admin.tls !== undefined) adminTlsOk = checkTlsBlock("admin.tls", admin.tls, out);
   if (admin.keys.length === 0) {
     out.push({ level: "error", line: "  Admin: no usable keys configured." });
   } else {
@@ -1481,8 +1489,14 @@ function diagnoseTlsAndAdmin(
   }
   const effectiveTls = admin.tls ?? serverTls;
   if (effectiveTls !== undefined) {
-    const source = admin.tls !== undefined ? "admin.tls" : "server.tls";
-    out.push({ level: "ok", line: `  Admin TLS: using ${source}.` });
+    // Gate the ok line on the effective block having validated: an invalid
+    // TLS block already produced an error line above and must not also claim
+    // the admin listener is "using" it.
+    const effectiveOk = admin.tls !== undefined ? adminTlsOk : serverTlsOk;
+    if (effectiveOk) {
+      const source = admin.tls !== undefined ? "admin.tls" : "server.tls";
+      out.push({ level: "ok", line: `  Admin TLS: using ${source}.` });
+    }
   } else {
     const adminHost = effectiveAdminHost(admin.host, config.server.host, env);
     if (isLoopbackBind(adminHost)) {
@@ -1492,7 +1506,7 @@ function diagnoseTlsAndAdmin(
       });
     } else {
       out.push({
-        level: "warn",
+        level: "error",
         line: `  Admin TLS: not configured — non-loopback admin host ${adminHost} is downgraded to loopback 127.0.0.1; configure admin.tls or server.tls to expose it.`,
       });
     }

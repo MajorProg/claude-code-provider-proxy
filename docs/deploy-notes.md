@@ -349,11 +349,15 @@ and the Owner's explicit go while the Owner is present.
     `{level: ok|info|warn|error, line}[]`, no network): existing
     ephemeral/loadWarning/provider diagnostics plus secret-ref checks (file refs
     read via `readSecret`: missing env/file, owner-only mode failure, empty
-    file → error; literal and legacy `${VAR}` refs → warning; never prints
-    values), TLS material via `loadTlsMaterial` (missing/unreadable/loose key →
-    error; absent `server.tls` → warning; independent `admin.tls` check),
-    admin block/keys + effective-TLS loopback rule (loopback/no-TLS and
-    non-loopback downgrade → warning), per-provider missing `contextWindows`
+    file → error, except the optional Bedrock credential — missing env/file or
+    empty → `bedrock disabled` warning (exit 0), loose permissions or
+    unreadable existing file → error; literal and legacy `${VAR}` refs →
+    warning; never prints values), TLS material via `loadTlsMaterial`
+    (missing/unreadable/loose key → error; absent `server.tls` → warning;
+    independent `admin.tls` check), admin block/keys + effective-TLS loopback
+    rule (loopback/no-TLS → warning; non-loopback admin host — `admin.host`,
+    `ADMIN_HOST`, or inherited `0.0.0.0` — without effective TLS → **error**),
+    per-provider missing `contextWindows`
     → warning, `blockedModels` matches in `virtualModels`/providers/Bedrock
     → **error**, log tree modes under `logging.dir` (dirs 0700 / files 0600
     owner-only; symlinks skipped; missing dir → info), listener/port checks
@@ -365,7 +369,8 @@ and the Owner's explicit go while the Owner is present.
     stopped proxy.
   - Tests: new `tests/doctor-config.test.ts` (pure diagnostics for every rule
     incl. injected fs failure paths, CLI `--config` valid exit 0 / blocked tier
-    exit 1 / loose log modes exit 1 / missing config exit 1, admin probe
+    exit 1 / loose log modes exit 1 / non-loopback admin without TLS exit 1 /
+    missing bedrock env exit 0 / missing config exit 1, admin probe
     reachable/unreachable/failing/skipped, no secret sentinel in output);
     `parseArgs` tests updated for the `configPath` field.
 - **Docs:** Hand-updated in this milestone (no doc generator; deviation
@@ -401,7 +406,7 @@ and the Owner's explicit go while the Owner is present.
   typecheck && bun run lint && bun run test:coverage` → 2255 pass / 51 skip /
   0 fail, coverage gate OK (59 src files, all 100% lines/functions). Includes
   the new declaration/R2/R1/tiers-contract tests. Task 6.2 tree DoD green:
-  same command → 2290 pass / 51 skip / 0 fail, coverage gate OK (59 src files,
+  same command → 2296 pass / 51 skip / 0 fail, coverage gate OK (59 src files,
   all 100% lines/functions), including `tests/doctor-config.test.ts`.
   _Deploy-time TBD: live
   `/v1/tiers` + `/v1/models` structured no-Meta/Ember check, HTTPS health/

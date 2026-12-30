@@ -139,7 +139,7 @@
       // reservation; set `tokens` with headroom. When no candidate fits,
       // the proxy answers 413 naming the estimate. Absent = no guard.
       // "contextWindows": [
-      //   { "pattern": "^glm-5\\.3-flash", "tokens": 128000 }
+      //   { "pattern": "^glm-5\\.3-flash", "tokens": 1000000 }
       // ],
       "auth": "bearer",
       "baseUrl": "https://api.z.ai/api/anthropic",

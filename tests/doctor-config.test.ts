@@ -444,9 +444,10 @@ describe("doctorConfigDiagnostics — TLS and admin", () => {
     );
     const badLines = doctorConfigDiagnostics(badCfg, {});
     expect(hasLine(badLines, "error", "TLS: admin.tls")).toBe(true);
+    expect(hasLine(badLines, "ok", "Admin TLS: using admin.tls")).toBe(false);
   });
 
-  test("admin without TLS on loopback is a warning; non-loopback warns about downgrade", async () => {
+  test("admin without TLS on loopback is a warning; non-loopback is an error", async () => {
     const loopCfg = await loadRaw(
       baseRaw({
         admin: { port: 8788, keys: [{ label: "owner", key: "ADMIN-LOOP-SENTINEL" }] },
@@ -469,15 +470,16 @@ describe("doctorConfigDiagnostics — TLS and admin", () => {
       {},
     );
     const remoteLines = doctorConfigDiagnostics(remoteCfg, {});
-    expect(hasLine(remoteLines, "warn", "downgraded to loopback")).toBe(true);
-    expect(hasLine(remoteLines, "warn", "192.168.1.90")).toBe(true);
+    expect(hasLine(remoteLines, "error", "downgraded to loopback")).toBe(true);
+    expect(hasLine(remoteLines, "error", "192.168.1.90")).toBe(true);
+    expect(hasLine(remoteLines, "warn", "downgraded to loopback")).toBe(false);
 
     // ADMIN_HOST env override drives the effective admin host.
     const envHostLines = doctorConfigDiagnostics(remoteCfg, { ADMIN_HOST: "10.0.0.5" });
-    expect(hasLine(envHostLines, "warn", "downgraded to loopback")).toBe(true);
-    expect(hasLine(envHostLines, "warn", "10.0.0.5")).toBe(true);
+    expect(hasLine(envHostLines, "error", "downgraded to loopback")).toBe(true);
+    expect(hasLine(envHostLines, "error", "10.0.0.5")).toBe(true);
 
-    // admin.host 0.0.0.0 without ADMIN_HOST resolves to loopback.
+    // admin.host 0.0.0.0 without ADMIN_HOST is a non-loopback bind -> error.
     const allIfCfg = await loadRaw(
       baseRaw({
         admin: { port: 8788, host: "0.0.0.0", keys: [{ label: "owner", key: "k" }] },
@@ -485,7 +487,20 @@ describe("doctorConfigDiagnostics — TLS and admin", () => {
       {},
     );
     const allIfLines = doctorConfigDiagnostics(allIfCfg, {});
-    expect(hasLine(allIfLines, "warn", "loopback 127.0.0.1")).toBe(true);
+    expect(hasLine(allIfLines, "error", "downgraded to loopback")).toBe(true);
+    expect(hasLine(allIfLines, "error", "0.0.0.0")).toBe(true);
+
+    // Inherited server.host 0.0.0.0 (no admin.host) is likewise non-loopback.
+    const inheritedCfg = await loadRaw(
+      baseRaw({
+        server: { host: "0.0.0.0", port: 8787 },
+        admin: { port: 8788, keys: [{ label: "owner", key: "k" }] },
+      }),
+      {},
+    );
+    const inheritedLines = doctorConfigDiagnostics(inheritedCfg, {});
+    expect(hasLine(inheritedLines, "error", "downgraded to loopback")).toBe(true);
+    expect(hasLine(inheritedLines, "error", "0.0.0.0")).toBe(true);
   });
 
   test("errors when an admin block has no keys (crafted config)", async () => {
@@ -902,7 +917,13 @@ interface CliConfigTree {
 }
 
 function buildCliConfigTree(
-  options: { looseLog?: boolean; blockedTier?: boolean; bedrock?: "missing" | "loose" } = {},
+  options: {
+    looseLog?: boolean;
+    blockedTier?: boolean;
+    bedrock?: "missing" | "loose";
+    adminHost?: string;
+    omitTls?: boolean;
+  } = {},
 ): CliConfigTree {
   const root = join(dir, "project");
   mkdirSync(join(root, "declaration"), { recursive: true });
@@ -928,9 +949,15 @@ function buildCliConfigTree(
     server: {
       host: "127.0.0.1",
       port: 8787,
-      tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" },
+      ...(options.omitTls === true
+        ? {}
+        : { tls: { certFile: "${TLS_CERT_PATH}", keyFile: "${TLS_KEY_PATH}" } }),
     },
-    admin: { port: 8788, keys: [{ label: "owner", keyFile: "${CCPP_ADMIN_KEY_PATH}" }] },
+    admin: {
+      port: 8788,
+      ...(options.adminHost !== undefined ? { host: options.adminHost } : {}),
+      keys: [{ label: "owner", keyFile: "${CCPP_ADMIN_KEY_PATH}" }],
+    },
     inboundAuth: { keys: [{ label: "owner", keyFile: "${CCPP_KEY_OWNER_PATH}" }] },
     providers: {
       bedrock:
@@ -1017,6 +1044,24 @@ describe("cli doctor --config", () => {
     expect(result).toBe(1);
     expect(stderr).toContain("providers.bedrock permissions are too open");
     expect(stdout + stderr).not.toContain(secretSentinel);
+  });
+
+  test("non-loopback admin without TLS exits non-zero; loopback without TLS stays exit 0", async () => {
+    const remote = buildCliConfigTree({ omitTls: true, adminHost: "192.168.1.90" });
+    const remoteRun = await capture(() =>
+      main(["doctor", "--config", remote.configPath], makeDoctorIo(), remote.root),
+    );
+    expect(remoteRun.result).toBe(1);
+    expect(remoteRun.stderr).toContain("non-loopback admin host 192.168.1.90");
+    expect(remoteRun.stdout + remoteRun.stderr).not.toContain(remote.secretSentinel);
+
+    const loop = buildCliConfigTree({ omitTls: true });
+    const loopRun = await capture(() =>
+      main(["doctor", "--config", loop.configPath], makeDoctorIo(), loop.root),
+    );
+    expect(loopRun.result).toBe(0);
+    expect(loopRun.stdout).toContain("admin listener on loopback 127.0.0.1");
+    expect(loopRun.stdout + loopRun.stderr).not.toContain(loop.secretSentinel);
   });
 
   test("blocked virtualModels candidate exits non-zero", async () => {
