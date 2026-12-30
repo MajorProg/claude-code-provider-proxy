@@ -17,7 +17,7 @@ Cross-document terms were reconciled across the docs set, root
   allowlist self-check) and the opt-in live lane (`RUN_LIVE=1 bun test`). Live
   Bedrock suites FAIL loudly when `RUN_LIVE=1` lacks AWS creds; provider-key
   suites skip individually when their own key is absent.
-- **Fixtures.** Captured fixtures now include the Meta passthrough/error
+- **Fixtures.** Captured fixtures now include the Meta passthrough/error (retained captures; production Meta blocked by `blockedModels`)
   responses, Bedrock Mantle reasoning fixtures (`openai-reasoning-*`), and real
   z.ai error bodies (`zai-error-*.json`). `scripts/capture-fixtures.ts` uses
   deterministic model selection and documents narrow capture modes
@@ -25,9 +25,11 @@ Cross-document terms were reconciled across the docs set, root
   codes that cannot be triggered on demand (z.ai 1310/1313/1210/1261) are used
   only as marked inline classifier inputs from the verified-provider-facts
   table, not presented as captured fixtures.
-- **Route table + auth/CSRF.** `interfaces.md` (full route table incl.
-  `/metrics`, `/providers`, `/api/providers/status`, `/api/logs/analytics`),
-  `architecture.md`, and `AGENTS.md` agree on the `Route` shape,
+- **Route tables + auth/CSRF.** `interfaces.md` (per-surface route tables incl.
+  `/metrics`, `/v1/tiers`, `/api/logs/metadata`),
+  `architecture.md`, and `AGENTS.md` agree on the `Route` shape, the
+  inference/admin listener split (inference keys ≠ admin keys; `/status.json`
+  admin-only, `/v1/models`+`/v1/tiers` inference-key gated),
   `exact()`/`prefix()` matchers, auth/CSRF flags, and the full HTML hardening
   headers (CSP + `nosniff` + `no-referrer`; Tailwind/Alpine CDN assets are
   version-pinned with SHA-384 SRI; CSP still allows inline/eval as a documented
@@ -73,7 +75,7 @@ are recorded so they are not mistaken for omissions.
 
 2. **External-provider fixtures are partial.** `tests/fixtures/` holds real
    Bedrock Converse / OpenAI / native-Anthropic responses including reasoning
-   fixtures, Meta passthrough + error fixtures, and captured z.ai 401/400 error
+   fixtures, retained Meta passthrough + error fixtures (production-blocked), and captured z.ai 401/400 error
    bodies. External providers (DeepSeek, z.ai, Gemini, Alibaba, EUrouter,
    Mistral, Moonshot) reuse the same translation paths, so they are covered
    structurally by the captured fixtures + per-provider routing unit tests;

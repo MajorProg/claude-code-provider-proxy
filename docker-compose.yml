@@ -56,10 +56,10 @@ services:
       ADMIN_HOST: "${ADMIN_HOST:-0.0.0.0}"
       ADMIN_PORT: "${ADMIN_PORT:-8788}"
       CONFIG_PATH: "/app/config.local.jsonc"
-      # Build/commit identity reported by /api/hello (non-secret). The build
-      # args above bake it into the image; this env mapping lets .env win at
-      # runtime (empty falls through to the baked/git value in version.ts).
-      CCPP_COMMIT: "${CCPP_COMMIT:-}"
+      # Build/commit identity (CCPP_VERSION/CCPP_COMMIT) is intentionally NOT
+      # mapped here: the build args above bake it into the image ENV that
+      # /api/hello reports. Mapping it back with an empty default would set an
+      # empty string at runtime and override the baked value ("unknown").
       # --- Key-file path refs (values are HOST paths to owner-only files) ---
       # Required: the *_FILE path var (file mounted read-only under
       # /app/secrets). `setup`/`up` migrate a legacy-only .env to it.

@@ -74,10 +74,11 @@ a substitute for the key gates.
 |---|---|---|
 | **Admin key(s)** (`ADMIN_KEY_FILE` / `config.admin.keys`) | owner-only file (0600/0400) read at call time | Constant-time compare via `authenticateAdmin`; gates the entire management surface on the admin listener only. Highest-value credential (can reveal provider secrets via `/api/config`). |
 | **Inference key(s)** (`PROXY_INBOUND_KEY_FILE` / legacy `PROXY_INBOUND_KEY` / `config.inboundAuth.keys`) | owner-only file or legacy `.env` | Constant-time compare via `authenticateInbound`; gates the inference listener only (never management); per-key limits/defaultEffort apply. |
-| **Bedrock credential** | `.env` / config; resolved at load | Never logged; sent only to Bedrock hosts. Long-term key region-agnostic; dev tokens are short-lived, region-scoped, minted on demand. |
-| **External-provider API keys** | `.env` / config | Never logged; sent only to the configured provider host with its declared auth style. |
+| **Bedrock credential** | Production: owner-only secret file via `${BEDROCK_API_KEY_FILE}` (`credentialFile` also supported); local dev may use a legacy `${VAR}` env ref | Never logged; sent only to Bedrock hosts. Long-term key region-agnostic; dev tokens are short-lived, region-scoped, minted on demand. Secret refs are restored on UI save, never baked into `config.local.jsonc`. |
+| **External-provider API keys** | Production: owner-only secret files via `${*_FILE}` refs / `credentialFile`; local dev may use legacy `${VAR}` refs | Never logged; sent only to the configured provider host with its declared auth style. |
+| **Per-key limits / effort** (`contextWindowTokens`, `maxOutputTokens`, `defaultEffort` on an inbound key entry) | `config.inboundAuth.keys` | Over-band requests are rejected 413 `request_too_large` naming the key label + limit (raw inbound estimate, before routing); a key's band never grants management rights. |
 | **Minted SigV4 dev token** | in-memory (per-region cache) | Never returned by any endpoint — `describeAuth` exposes metadata only. Regenerable. |
-| **Captured turn logs** | `logs/` (config-gated, git-ignored) | Written `0o600`; session ids sanitized against path traversal. |
+| **Captured turn logs** | `logs/` (config-gated, git-ignored) | Dirs `0o700`, files `0o600`; session ids sanitized against path traversal. Turn capture is opt-in (all modules off by default); the always-on `request_metadata` rows (labels/ids/status/efforts/tokens/TTFB only — no prompts, bodies, headers, or key values) are written whenever `logging.enabled` and read via admin-only `GET /api/logs/metadata`. |
 
 ---
 
@@ -90,7 +91,7 @@ a substitute for the key gates.
 | **CSRF protection** | `assertCsrf` requires the `x-ccpp-csrf` header **and** a same-origin `Origin` on `POST /api/config` and `POST /api/chat` (admin listener). |
 | **Browser hardening** | HTML pages carry `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `Referrer-Policy: no-referrer`. HTML interpolation is escaped (`escapeHtml` / `jsonForScript` / `window.esc`). The Tailwind/Alpine CDN scripts are version-pinned with SHA-384 SRI + `crossorigin="anonymous"`. CSP still allows `'unsafe-inline'`/`'unsafe-eval'` for inline page scripts and the Tailwind Play CDN (accepted residual, compensated by the escaping audit). |
 | **Network exposure** | LAN-only publish (`${BIND_IP}` + `127.0.0.1`), never `0.0.0.0`/VPN. |
-| **Secret persistence** | `${ENV}` references are restored on UI save, so resolved secrets are never written back into `config.local.jsonc`. |
+| **Secret persistence** | `${ENV}`, `${NAME_FILE}`, and `keyFile`/`credentialFile` references are restored on UI save, so resolved secrets are never written back into `config.local.jsonc`; in production the file holds only path refs and secret values live solely in owner-only (0600) files. `docker inspect` on the production compose shows only `*_PATH`/`*_FILE` names (+ `CCPP_COMMIT`/`CCPP_VERSION` are build args baked into the image ENV, never `environment:` entries). |
 | **Secret redaction** | Minted dev token never leaves the process; logs reference secrets by env-var name, never value. Resolved `/api/config` secrets require a valid admin key. |
 | **Public HTML shells** | Admin HTML pages carry no embedded secret or live snapshot: `/` seeds an empty snapshot and refreshes `/status.json` via the admin-authenticated `window.adminFetch`; chat loads its model list from admin `/status.json`. |
 | **Path-traversal defense** | `LogStore.safeSessionId` rejects `.`/`..` and enforces a containment check; the session route allow-lists the segment (incl. dotted ids). |

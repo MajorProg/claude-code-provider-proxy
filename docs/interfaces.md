@@ -38,7 +38,7 @@ routes are gated by the route table.
 | `GET` | `/v1/models` | inference key | Canonical model ids (+ virtual tiers with `aliasOf`, `candidates`, `available`, `reasons` — blocked candidates excluded) as `{ data: [...] }`, sorted. |
 | `GET` | `/v1/tiers` | inference key | Configured virtual tiers in config order: `{ tiers: [{ name, candidates, available, resolution, reasons }] }` (blocked candidates excluded; R3 drift check). |
 | `HEAD` | `/api/hello` | none | Connection-warming probe → `204` (unlogged). Also on the admin listener. |
-| `GET` | `/api/hello` | none | Health/version JSON: `{ status: "ok", version, commit }` (unlogged). |
+| `GET` | `/api/hello` | none | Health/version JSON: `{ status: "ok", version, commit }` (unlogged; version/commit from `src/version.ts` — package version + `CCPP_COMMIT` build-arg/git/unknown). |
 
 ### Admin listener — management surface
 
@@ -55,7 +55,7 @@ routes are gated by the route table.
 | `GET` | `/api/config/auth` | admin key | Effective outbound credential per provider (mints a dev SigV4 token when in dev mode). |
 | `POST` | `/api/config` | admin key **+ CSRF** | Validate + persist + hot-reload a new config. Requires the `x-ccpp-csrf` header and same-origin `Origin`. |
 | `GET` | `/api/providers/status` | admin key | Per-provider discovery + key-cooldown/quota state. |
-| `GET` | `/metrics` | admin key | Prometheus text exposition of in-memory counters (`ccpp_requests_total`, tokens, latency, failover attempts, `ccpp_cooldown_keys`). |
+| `GET` | `/metrics` | admin key | Prometheus text exposition of in-memory counters: `ccpp_requests_total{provider,model,status,key_label,tier}`, token families incl. `ccpp_tokens_thinking_total` (distinct `(key_label,tier)` admission capped at 100 pairs/family, overflow `other`), global `ccpp_ttfb_ms_sum`/`ccpp_ttfb_ms_count`, latency sum/count, failover attempts, `ccpp_cooldown_keys` gauge. |
 | `POST` | `/api/chat` | admin key **+ CSRF** | Server-side chat inference reusing the routing/translation machinery and the server-side credential — no credential in the browser. Requires the `x-ccpp-csrf` header and same-origin `Origin`; also enforces `chatPage.enabled`. |
 | `GET` | `/api/logs/system` | admin key | List stored (deduplicated) system prompts. |
 | `GET` | `/api/logs/system/{hash}` | admin key | A single system prompt record. |
@@ -182,7 +182,11 @@ interface StartedListeners { inference: ListenerServer; admin?: ListenerServer }
 ```
 `createFetchHandler(getRuntime, reloadRuntime, surface)` returns the per-surface
 handler; `startListeners` binds them (`env.HOST`/`PORT` for inference,
-`env.ADMIN_HOST`/`ADMIN_PORT` for admin, `admin.tls ?? server.tls`).
+`env.ADMIN_HOST`/`ADMIN_PORT` for admin, `admin.tls ?? server.tls`); a
+non-loopback admin bind without effective TLS is downgraded to `127.0.0.1`
+with a warning, and an explicit `ADMIN_HOST` env wins over the all-interfaces
+downgrade. `CCPP_VERSION`/`CCPP_COMMIT` (reported by `/api/hello`) are build
+args baked into the image ENV — compose never maps them in `environment:`.
 
 ## Internal interfaces (dependency-injection seams)
 

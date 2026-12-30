@@ -173,8 +173,10 @@ bootstrap.sh / .ps1    Tiny shims: install Bun if missing, then run the Bun CLI
   publishing reaches the admin listener: an explicit env host wins
   `resolveBindHost`'s downgrade, and the production declaration's
   `server.tls` (inherited by admin) keeps the non-loopback admin bind legal —
-  a no-TLS dev config is still downgraded to loopback inside `startListeners`
-  regardless). Secret VALUES are never mapped: no legacy inline
+  regardless). `CCPP_VERSION`/`CCPP_COMMIT` are build args baked into the
+  image ENV (`/api/hello` identity) and are deliberately NOT `environment:`
+  entries — an empty `${CCPP_COMMIT:-}` mapping would override the baked value
+  and report `unknown`. Secret VALUES are never mapped: no legacy inline
   `PROXY_INBOUND_KEY`, no `*_API_KEY`, no `AWS_*` dev creds in compose —
   legacy inline keys are `--local` host-mode only (guarded by
   `tests/compose-env.test.ts`). `./secrets` and `./tls` mount `:ro`,
@@ -760,9 +762,9 @@ rule (never invent a window).
   embedded-restore for URLs) so a save never bakes a resolved secret into
   `config.local.jsonc`. `GET /api/config` still returns resolved values for
   display only.
-- **LAN-only bind.** The container listens on `0.0.0.0:8787` (inference)
-  internally, but the host publishes the port **only** on `${BIND_IP}` (LAN
-  IPv4) + `127.0.0.1` — never `0.0.0.0`. Compose requires `BIND_IP`; the Bun CLI
+- **LAN-only bind.** The container listens on `0.0.0.0` (both listeners)
+  internally, but the host publishes both ports **only** on `${BIND_IP}` (LAN
+  IPv4) + `127.0.0.1` — never `0.0.0.0` host-side. Compose requires `BIND_IP`; the Bun CLI
   auto-derives it (RFC-1918, physical interface, excluding VPN/virtual NICs)
   and writes it to `.env`. In `--local` mode it becomes the server `HOST`
   bind. This keeps the service off VPN/public interfaces at the network layer.

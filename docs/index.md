@@ -40,6 +40,9 @@ model discovery** (no hardcoded catalog).
 | [`workflows.md`](workflows.md) | How a process runs end to end | Startup, inference (parse-body-once), Path C/M translation, streaming SSE, discovery/refresh, serialized config hot-reload, log capture (disconnect + timeout cancel), dev token minting, and the two test lanes. |
 | [`dependencies.md`](dependencies.md) | External deps & upstream services | `aws4fetch`, Bun built-ins (sqlite/worker/zstd), dev + test-infra tooling (capture-fixtures, coverage-gate, fetch-mock, live helper), Bedrock + external provider matrix (incl. Meta), deployment deps (digest-pinned Bun image), dependency + mocking policy. |
 | [`threat_model.md`](threat_model.md) | Security review: trust boundaries, controls, accepted risks | Trust-boundary diagram, assets, controls in place, the two accepted-by-design exposures, out-of-scope non-goals, hardening steps for untrusted networks. |
+| [`VIRTUAL_MODELS.md`](VIRTUAL_MODELS.md) | Virtual tiers, clones, key pools | `virtualModels` tiers (incl. `ds-*`), `cloneOf` providers, `reasoning` capability, `blockedModels`, inbound key objects/limits, failover/cooldown/affinity. |
+| [`deploy-notes.md`](deploy-notes.md) | Append-only milestone deploy record | What shipped per milestone (M1–M6), prerequisites/rollback/verification placeholders, DoD evidence. |
+| [`rollout-runbook.md`](rollout-runbook.md) | Owner-manual production rollout (M6) | Ordered copy-pasteable steps for the Owner to execute on `.90`: backups, secret-file migration, TLS, deploy, verification, rollback, swarm handoff. Prepared by the agent; the agent never runs it. |
 
 ---
 
@@ -59,6 +62,8 @@ model discovery** (no hardcoded catalog).
 | "What does it depend on?" / "which external providers?" | `dependencies.md` |
 | "What's the security model / trust boundary / accepted risks?" | `threat_model.md` (+ root `AGENTS.md`) |
 | "How do I run / operate the proxy (setup, start, modes)?" | `workflows.md` (operator lifecycle), `codebase_info.md` (CLI) |
+| "How do I roll out to production (.90)?" | `rollout-runbook.md` (Owner-manual), `deploy-notes.md` (M6 entry) |
+| "What are tiers / clones / blockedModels / per-key limits?" | `VIRTUAL_MODELS.md`, `data_models.md` |
 | "Binding project rules / provider-specific quirk (DeepSeek, Gemini, Alibaba, …)" | root [`AGENTS.md`](../AGENTS.md) "Custom Instructions" |
 
 ---
@@ -77,7 +82,10 @@ model discovery** (no hardcoded catalog).
 | **Inference profile** | Bedrock `global.*`/regional profile id required by inference-profile-only models. |
 | **Mantle** | Bedrock's `bedrock-mantle` backend (OpenAI-compatible + native Anthropic route). |
 | **Relay layer** | `paths/relay.ts` — shared trust-boundary helpers (`parseJsonObject`, `parseUpstreamJson`, `assertUpstreamOk`, `relayHeadersFrom`) + the shared `irToAnthropicResponse` serializer. |
-| **Route table** | Declarative `Route[]` in `server.ts` (`{method, match, requiresAuth, requiresCsrf?, handler}`) matched by `exact()`/`prefix()`; drives auth + CSRF gating. |
+| **Route tables** | Declarative per-surface `Route[]` in `server.ts` (`INFERENCE_ROUTES` / `ADMIN_ROUTES`; `{method, match, requiresAuth, requiresCsrf?, handler}`) matched by `exact()`/`prefix()`; `requiresAuth` gates against the surface's own key pool (inference keys on 8787, admin keys on 8788). |
+| **Two listeners** | `startListeners` binds inference (always) + admin (only with an `admin` block); native `server.tls`/`admin.tls`; non-loopback admin requires TLS. |
+| **Reasoning capability** | Provider `reasoning` block (`wire`/`effortMap`/`defaultEffort`/`thinkingDisabled`) resolved by `resolveProviderReasoning`; legacy flags map onto it; `wire: "none"` rejects explicit effort 400. `cloneOf` providers inherit transport/credentials and override only `reasoning`. |
+| **Request metadata** | Always-on `request_metadata` row per authenticated inference request (when `logging.enabled`, capture-independent); admin `GET /api/logs/metadata`; metrics gain `key_label`/`tier` + `ccpp_ttfb_ms_*`. |
 | **Two test lanes + coverage gate** | Hermetic lane (`bun run test:unit`; merge gate `bun run test:coverage` = hermetic suite + `scripts/coverage-gate.ts` 100% line/function coverage + stale-allowlist self-check; mocks only `globalThis.fetch`, replays real captured fixtures) + opt-in live lane (`RUN_LIVE=1 bun test`, fails loudly on missing AWS creds). |
 
 ---
@@ -99,7 +107,8 @@ model discovery** (no hardcoded catalog).
 
 ## Maintenance
 
-Regenerate this set after significant structural changes. The root
-[`AGENTS.md`](../AGENTS.md) "Custom Instructions" section holds the binding
-project rules and verified facts; keep those current
-by hand (they are preserved across regenerations).
+**Hand-maintained — there is no doc generator in this repo** (deviation
+recorded in `deploy-notes.md`): update the affected docs by hand in the same
+change that alters the surface. The root [`AGENTS.md`](../AGENTS.md)
+"Custom Instructions" section holds the binding project rules and verified
+facts; keep those current by hand (they are preserved across regenerations).

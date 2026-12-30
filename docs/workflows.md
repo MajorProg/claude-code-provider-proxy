@@ -22,8 +22,15 @@ sequenceDiagram
     BR->>CM: initial discovery (never fatal; per-source SourceStatus)
     CM-->>BR: CatalogManager (refresh scheduled, unref'd timer)
     BR-->>M: Runtime {config, tokenProvider|null, catalogManager, logStore}
-    M->>M: Bun.serve(...) on HOST:PORT
+    M->>M: startListeners(...) — inference HOST:PORT (+ admin when configured, TLS via server.tls/admin.tls)
 ```
+
+`startListeners` binds the inference listener always and the admin listener
+only when an `admin` block with usable keys is configured (no `admin` block →
+management routes 404 everywhere; non-loopback admin without effective TLS →
+downgraded to loopback with a warning). Listener changes on config reload are
+not rebound live (`listenerTopologyKey` → save + `restart required for
+listener changes`).
 
 No discovery failure aborts startup — a failing Bedrock region (including the
 primary) or external provider is logged, marked `error`/`skipped` in the
@@ -64,7 +71,19 @@ flowchart TD
     T --> RR
 ```
 
-The internal chat endpoint (`POST /api/chat`) reuses the same `runInference` +
+Order inside dispatch: body parse → request-shape `limits` / `max_tokens` /
+canonical `model` validation (400) → per-key `contextWindowTokens` limit on
+the raw inbound estimate (`ceil(bytes/2) × 1.1`, 413 `request_too_large`
+naming the key label + limit) → routing/failover (candidate windows skip,
+exact near-limit count may 413-abort) → reasoning controls (400 on an
+explicit effort the target's `reasoning` wire cannot carry, incl.
+`wire: "none"`) → path handler. Successful responses carry
+`x-ccpp-served-model`; a final context-too-long 400 becomes 413, final
+transport failures become typed 504 (timeout) / 502 (unreachable), and every
+non-2xx upstream status otherwise reaches the client unchanged
+(`Upstream <status>`).
+
+The internal chat endpoint (`POST /api/chat`, admin listener + admin key) reuses the same `runInference` +
 `maybeCaptureTurn` machinery: it parses its own `{model, system?, messages,
 stream?}` body with `parseJsonObject`, builds a standard Anthropic request
 object, and dispatches with the server-side credential.
@@ -183,6 +202,15 @@ flowchart TD
     W --> N["never blocks/alters client response"]
 ```
 
+Independent of content capture, the always-on response observer
+(`logging/request-metadata.ts`, a single pull-driven tee) records exactly one
+`request_metadata` row per authenticated inference request whenever
+`logging.enabled` — with capture modules all off this is the only per-request
+record (no prompt/body/header content), and it is also the single metrics
+owner (request/token/TTFB/latency/failover observed once; TTFB measured at
+the first non-ping data event). Rows are read back via admin
+`GET /api/logs/metadata`.
+
 The detached streaming log-branch pump is bounded so it can never outlive the
 useful request: the log-branch reader is cancelled when the inbound `req.signal`
 aborts (client disconnect), when the client branch ends, **and** by a capture
@@ -238,7 +266,7 @@ flowchart TD
     CLI --> SETUP["setup"]
     SETUP --> DEPS["check Bun/Docker; install Claude Code"]
     SETUP --> CFG["copy .env + config.local.jsonc from examples"]
-    SETUP --> TOK["ensure/rotate PROXY_INBOUND_KEY"]
+    SETUP --> TOK["ensure/rotate key files<br/>(PROXY_INBOUND_KEY_FILE + ADMIN_KEY_FILE)"]
     SETUP --> BIND["derive + persist BIND_IP"]
     SETUP --> CLA["write ~/.claude/settings.json (backup first)"]
     CLI --> UP["up / start"]
@@ -304,6 +332,7 @@ The capture step (`bun run test:capture` → `scripts/capture-fixtures.ts`) is r
 manually with live creds; it drives the real handlers against live Bedrock with
 deterministic model selection while wrapping `globalThis.fetch` to record the
 raw pre-translation upstream bodies into `tests/fixtures/`. `CAPTURE_META_ONLY=1`
-captures the Meta passthrough/error fixtures; `CAPTURE_ZAI_ERRORS_ONLY=1`
+captures the Meta passthrough/error fixtures (retained fixtures; production
+Meta is blocked by `blockedModels`); `CAPTURE_ZAI_ERRORS_ONLY=1`
 captures minimal z.ai error bodies. Re-run it when a provider's upstream
 contract changes.

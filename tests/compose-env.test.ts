@@ -79,9 +79,9 @@ describe("docker-compose environment covers deploy/config.jsonc env refs", () =>
     expect(compose).toContain('TLS_KEY_PATH: "${TLS_KEY_PATH:-/app/tls/');
   });
 
-  test("non-secret listener settings are mapped (HOST/PORT/ADMIN_HOST/ADMIN_PORT/CCPP_COMMIT)", () => {
+  test("non-secret listener settings are mapped (HOST/PORT/ADMIN_HOST/ADMIN_PORT/CONFIG_PATH)", () => {
     const mapped = composeEnvNames();
-    for (const name of ["HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT", "CCPP_COMMIT", "CONFIG_PATH"]) {
+    for (const name of ["HOST", "PORT", "ADMIN_HOST", "ADMIN_PORT", "CONFIG_PATH"]) {
       expect(mapped.has(name)).toBe(true);
     }
     // ADMIN_HOST must reach the container so the published admin port works:
@@ -90,6 +90,12 @@ describe("docker-compose environment covers deploy/config.jsonc env refs", () =>
     // non-loopback admin bind legal.
     expect(compose).toContain('ADMIN_HOST: "${ADMIN_HOST:-0.0.0.0}"');
     expect(compose).toContain('CONFIG_PATH: "/app/config.local.jsonc"');
+    // CCPP_COMMIT/CCPP_VERSION are build args baked into the image ENV that
+    // /api/hello reports — never mapped in `environment:` (an empty default
+    // would override the baked value and report "unknown" in-container).
+    expect(mapped.has("CCPP_COMMIT")).toBe(false);
+    expect(mapped.has("CCPP_VERSION")).toBe(false);
+    expect(compose).toContain('CCPP_COMMIT: "${CCPP_COMMIT:-}"');
   });
 });
 

@@ -101,21 +101,36 @@ graph TB
 ### `server.ts`
 The HTTP entrypoint built on `Bun.serve`. Holds a mutable `Runtime` (config,
 token provider, `CatalogManager`, `LogStore`) that is swapped atomically on
-hot-reload. Routing is a **declarative `ROUTES` table** (a `Route[]`); a single
-generic handler matches the request against it, applies the route's auth/CSRF
-gates, then invokes the handler with a per-request `RouteContext`.
+hot-reload. Routing is **declarative per-surface route tables** (`INFERENCE_ROUTES` /
+`ADMIN_ROUTES`, each a `Route[]`); a generic handler per listener matches the
+request against its surface's table, applies the route's auth/CSRF gates
+(against that surface's key pool), then invokes the handler with a
+per-request `RouteContext`. `startListeners` binds the inference listener
+(always) and the admin listener (only with an `admin` block), loading native
+TLS (`server.tls` / `admin.tls`) and downgrading a non-loopback admin bind
+to loopback when no effective TLS is configured.
 
 - `main()` — load config, build runtime, start server, own `reloadRuntime`.
 - `buildRuntime(config)` — assemble token provider + discovery client + catalog + log store.
-- `createFetchHandler(getRuntime, reloadRuntime)` — build the `Bun.serve` fetch
-  handler independently of the server, so routing + auth gates are unit-testable
-  against plain `Request`s with a stubbed runtime. `getRuntime` reads the live
-  (hot-reload-swapped) runtime; `reloadRuntime` validates + persists + rebuilds.
+- `createFetchHandler(getRuntime, reloadRuntime, surface)` — build the
+  per-surface (`"inference" | "admin"`) fetch handler independently of the
+  server, so routing + auth gates are unit-testable against plain `Request`s
+  with a stubbed runtime. `getRuntime` reads the live (hot-reload-swapped)
+  runtime; `reloadRuntime` validates + persists + rebuilds. Listener changes
+  on reload are detected by `listenerTopologyKey` (save + `restart required
+  for listener changes` log; existing listeners keep serving).
+- `startListeners(opts)` — bind inference (+ admin when configured) listeners
+  via an injectable `serve` seam; returns `{ inference, admin? }`.
+- `withServedModel(response, servedModel)` — stamps `x-ccpp-served-model:
+  <served canonical id>` on successful `/v1/messages` and `/api/chat`
+  responses (post-failover candidate, streaming-safe, never on errors).
 - `reloadRuntime(rawConfig)` (in `main`) — serialized validate → build → persist
   → atomic single-reference swap → stop the replaced `CatalogManager` **and**
   `LogStore`.
-- `authenticateManagement(req, config)` — gates the management/observability API
-  behind the inbound key (delegates to `authenticateInbound`).
+- `authenticateManagement(req, config)` — admin-surface `requiresAuth` gate;
+  delegates to `authenticateAdmin` (`config.admin.keys` ONLY — inference keys
+  never authorize management). Inference routes gate on `authenticateInbound`
+  (`config.inboundAuth.keys`); the two pools never cross.
 - `assertCsrf(req, url)` — CSRF defense for state-changing POSTs: requires the
   `x-ccpp-csrf` header and rejects a cross-origin `Origin`.
 - `resolvePort()` — parse `PORT` env with a NaN/range guard (fail fast).
@@ -159,7 +174,12 @@ root-cause chain), and renders an Anthropic-style error body via
 `BadModelIdError`, `BadRequestError`, `PayloadTooLargeError`,
 `ModelNotFoundError`, `UnsupportedProviderError` (unknown provider, distinct
 from `ModelNotFoundError`), `ProviderDisabledError`, `ProviderCooldownError`
-(429 + `Retry-After`), `UpstreamError`, `ConfigError`. `UpstreamError` carries
+(429 + `Retry-After`), `UpstreamError` (upstream status relayed unchanged, or
+502), `UpstreamTimeoutError` (504), `UpstreamUnreachableError` (502),
+`UpstreamRedirectError` (502, never followed), `ConfigError`.
+`PayloadTooLargeError` (413) covers inbound caps, per-key
+`contextWindowTokens`, candidate windows, the exact near-limit count, and a
+final context-too-long error. `UpstreamError` carries
 `upstreamBody` (raw
 upstream body, preserved unmodified for relay) and `context` (route/model
 identifiers for logs only, never rendered to the client). `assertNever(value,
@@ -464,7 +484,23 @@ Turn capture also records prompt surfaces and feeds metrics
 ### `logging/prompt-surface.ts`, `logging/metrics.ts`, `logging/request-context.ts`, `logging/serving-alert.ts`
 - `prompt-surface.ts` — canonicalizes + hashes the deduped instruction surface
   (system prompt, tool schemas, injected envelopes).
-- `metrics.ts` — in-memory Prometheus counters exposed at `GET /metrics`.
+- `metrics.ts` — in-memory Prometheus counters exposed at admin `GET
+  /metrics`: `ccpp_requests_total{provider,model,status,key_label,tier}`,
+  token families (incl. `ccpp_tokens_thinking_total`; `(key_label, tier)`
+  admission capped at 100 pairs per family, overflow `other`), global
+  `ccpp_ttfb_ms_sum`/`ccpp_ttfb_ms_count`, latency sum/count, failover
+  attempts, `ccpp_cooldown_keys` gauge. Observed exactly once per request by
+  the always-on response observer.
+- `request-metadata.ts` — the always-on response observer (single tee):
+  records the ONE `request_metadata` row per authenticated inference request
+  (labels, requested/served ids, tier, status, requested/effective effort,
+  token usage, estimated/exact input tokens, TTFB/latency, failover attempts,
+  streamed — no prompt/body/header content) whenever `logging.enabled`,
+  independent of `logging.capture.*`; also the single metrics owner. Read via
+  admin `GET /api/logs/metadata` (`LogStore.listRequestMetadata` /
+  `summarizeRequestMetadata`).
+- `permissions.ts` — best-effort tightening of the log tree (dirs 0700,
+  files 0600, symlinks skipped) at writer startup and retention sweep.
 - `request-context.ts` — `AsyncLocalStorage` request context (`requestId`,
   requested/served model, key label) used for log correlation.
 - `serving-alert.ts` — `servingChangePing` BEL + `SERVING ACCOUNT CHANGED`
@@ -492,8 +528,10 @@ rejects placeholder inbound keys and unsafe `BIND_IP` values.
 
 ### `cli/bootstrap.ts`
 Idempotent config bootstrap: copies `.env` / `config.local.jsonc` from their
-committed examples when missing, and ensures a strong `PROXY_INBOUND_KEY` exists
-(generates one unless a real token is already present; `--rotate` forces a new one).
+committed examples when missing, and ensures strong key files exist
+(`PROXY_INBOUND_KEY_FILE` → `secrets/proxy_inbound_key`, `ADMIN_KEY_FILE` →
+`secrets/admin_key`, 0600; never overwrites a real key unless `--rotate`;
+legacy inline `PROXY_INBOUND_KEY` still works with a warning).
 
 ### `cli/claude.ts`
 `buildClaudeEnv` (pure env-block builder, the testable seam) and
@@ -527,7 +565,8 @@ Shared process/logging helpers (`runInherit`, `runCapture`, `spawnDetached`,
 
 - `capture-fixtures.ts` — manual, credentialed capture of real upstream
   responses into `tests/fixtures/` (Bedrock P/C/M + reasoning, Meta passthrough
-  via `CAPTURE_META_ONLY=1`, z.ai error bodies via `CAPTURE_ZAI_ERRORS_ONLY=1`);
+  via `CAPTURE_META_ONLY=1` — retained fixtures only; production Meta is
+  blocked by `blockedModels` — z.ai error bodies via `CAPTURE_ZAI_ERRORS_ONLY=1`);
   deterministic model selection (sorted catalog + fixture-model preference).
 - `coverage-gate.ts` — runs the hermetic suite with lcov and enforces 100%
   line/function coverage for every `src/` file, with exact line-scoped

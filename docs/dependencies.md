@@ -46,11 +46,11 @@ libraries:
 
 | Path | Role |
 |---|---|
-| `scripts/capture-fixtures.ts` | One-off, run manually with live creds (`bun run test:capture`). Drives the real handlers against live Bedrock while wrapping `globalThis.fetch` to record raw pre-translation upstream bodies into `tests/fixtures/` (Converse/Mantle/native Anthropic + reasoning). Deterministic model selection; `CAPTURE_META_ONLY=1` captures Meta fixtures; `CAPTURE_ZAI_ERRORS_ONLY=1` captures minimal z.ai error bodies. |
+| `scripts/capture-fixtures.ts` | One-off, run manually with live creds (`bun run test:capture`). Drives the real handlers against live Bedrock while wrapping `globalThis.fetch` to record raw pre-translation upstream bodies into `tests/fixtures/` (Converse/Mantle/native Anthropic + reasoning). Deterministic model selection; `CAPTURE_META_ONLY=1` captures Meta fixtures (retained; production-blocked); `CAPTURE_ZAI_ERRORS_ONLY=1` captures minimal z.ai error bodies. |
 | `scripts/coverage-gate.ts` | Merge-gate coverage script (`bun run test:coverage`): runs the hermetic suite with lcov, enforces 100% line/function coverage per `src/` file, and fails on stale allowlist masks. |
 | `tests/helpers/fetch-mock.ts` | Hermetic-lane `globalThis.fetch` mock that replays `tests/fixtures/*` (`.json`/`.sse`/`.b64`) and records outgoing requests for assertions. Stubs **only** the network edge. |
 | `tests/helpers/live.ts` | Live-lane gating: `describeLive` (skips when `RUN_LIVE` unset; FAILS loudly if `RUN_LIVE=1` lacks AWS creds), `awsCreds()`, `providerKeyPresent()`, `providerLiveEnabled()` (per-provider key gate; skips individually if that key is absent). |
-| `tests/fixtures/*` | Real upstream responses captured once from live endpoints; replayed by the hermetic lane. Includes Meta passthrough/error fixtures, reasoning fixtures, and z.ai error bodies. Model output/error bodies only (no secrets), safe to commit. |
+| `tests/fixtures/*` | Real upstream responses captured once from live endpoints; replayed by the hermetic lane. Includes Meta passthrough/error fixtures (retained captures; production Meta blocked), reasoning fixtures, and z.ai error bodies. Model output/error bodies only (no secrets), safe to commit. |
 
 ---
 
@@ -70,7 +70,7 @@ graph TB
         GEM["Gemini (openai, bearer)"]
         ALI["Alibaba / Qwen (anthropic, x-api-key, host-templated EU)"]
         EUR["EUrouter (openai, bearer)"]
-        META["Meta Model API (anthropic, x-api-key)"]
+        META["Meta (BLOCKED in production<br/>via blockedModels)"]
         MIS["Mistral (openai, bearer)"]
         MOON["Moonshot / Kimi (anthropic, bearer)"]
     end
@@ -95,12 +95,12 @@ in the root `AGENTS.md` ("Custom Instructions" → "Verified facts").
 
 | Provider | `type` | Auth | Notes |
 |---|---|---|---|
-| DeepSeek | anthropic | x-api-key | `count_tokens` supported. |
+| DeepSeek | anthropic | x-api-key | `count_tokens` supported; `reasoning.wire: anthropic_reasoning_effort` (top-level `reasoning_effort`); effort clones via `cloneOf` (`ds-max`/`ds-high`/`ds-low`). |
 | z.ai / GLM | anthropic | bearer | Single global endpoint. |
 | Gemini | openai | bearer | Discovery strips `models/` id prefix. |
 | Alibaba / Qwen | anthropic | x-api-key | Host-templated (EU Frankfurt); discovery uses bearer. |
 | EUrouter | openai | bearer | EU data-residency router (not openrouter.ai). |
-| Meta (Model API) | anthropic | x-api-key | `api.meta.ai` Anthropic-compatible passthrough; `count_tokens`; opt-in `output_config`/`mapThinkingDisabledToLow`/`sanitizeUnsupportedServerTools`; models are `muse-*`. |
+| Meta (Model API) | anthropic | x-api-key | **Blocked in production**: no `meta` provider in `deploy/config.jsonc`/example config and `blockedModels: ["meta.*", "*muse-ember*"]` refuses it at every surface. Row retained for reference when an operator self-configures it: `api.meta.ai` Anthropic-compatible passthrough; `count_tokens`; reasoning `output_config` wire (legacy `passthroughOutputConfig`/`mapThinkingDisabledToLow` map onto it); models are `muse-*`. |
 | Mistral | openai | bearer | OpenAI-compatible. |
 | Moonshot / Kimi | anthropic | bearer | No `count_tokens`; returns `thinking` blocks. |
 

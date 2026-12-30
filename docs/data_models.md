@@ -156,6 +156,8 @@ classDiagram
         +boolean stickySessions
         +number maxFailoverAttempts
         +boolean servingChangePing
+        +AdminConfig? admin
+        +string[]? blockedModels
         +string[] loadWarnings
     }
     class BedrockProviderConfig {
@@ -175,7 +177,7 @@ classDiagram
         +string region?
         +boolean countTokens
         +string modelsUrl
-        +string? accountScoped? / passthroughOutputConfig? / mapThinkingDisabledToLow?
+        +string? accountScoped? / legacy passthroughOutputConfig? / mapThinkingDisabledToLow? / defaultOutputConfigEffort? (mapped onto `reasoning`)
         +ProviderReasoningConfig? reasoning?
         +string? cloneOf?
         +string? name?
@@ -202,6 +204,20 @@ classDiagram
   `experiments` maps tier → candidate → positive integer weight (keyed-HMAC arm
   selection); `stickySessions` (default true) pins a session to its last served
   candidate; `maxFailoverAttempts` (default 8, 1..16) caps attempt plans.
+- `admin` (optional) defines the admin listener: `{port, host?, tls?,
+  keys}` with its own key pool (`{label, key|keyFile}`; no ephemeral admin
+  key). `server.tls` / `admin.tls` are `{certFile, keyFile}` (key file
+  owner-only 0400/0600, read at boot; admin inherits `server.tls`).
+  `blockedModels` is a top-level canonical-id glob list (`*`/`?`): blocked
+  models never route and are filtered from discovery, `/v1/models` and
+  `/v1/tiers`.
+- Legacy provider flags `passthroughOutputConfig` / `mapThinkingDisabledToLow`
+  / `defaultOutputConfigEffort` / `zaiWire` are still accepted and mapped onto
+  the resolved `reasoning` capability by `resolveProviderReasoning`; new
+  configs should use the explicit `reasoning` block (`{wire, effortMap?,
+  defaultEffort?, thinkingDisabled?}` — `wire: "none"` rejects explicit effort
+  controls with 400). They are config/input fields, never `RouteTarget`
+  fields: `RouteTarget` carries the resolved `reasoning` config only.
 - `logging` is off by default in code and in the shipped example; when enabled,
   the always-on `request_metadata` row is recorded regardless of `capture`, and
   `logging.capture` independently gates `systemPrompts` (default off),
@@ -246,6 +262,19 @@ interface SystemPromptMeta {
 }
 ```
 
+**Request metadata (always-on).** The `request_metadata` SQLite table (new
+table via `CREATE TABLE IF NOT EXISTS` — no column migration; old `index.db`
+files gain it on open, legacy turns simply have no row) holds one row per
+authenticated inference request whenever `logging.enabled`, regardless of
+`logging.capture.*`: caller/serving key **labels**, requested/served canonical
+ids, provider/backend/translation path, tier, status/error class,
+requested/effective effort, token usage (incl. cache-creation + thinking),
+`estimated_input_tokens` (post-optimizer guard estimate) and near-limit
+`exact_input_tokens`, `ttfb_ms`/latency, failover attempts, `streamed`. No
+prompt, body, or header content. Read via admin `GET /api/logs/metadata`
+(`LogStore.listRequestMetadata` / `summarizeRequestMetadata`; `{days, limit,
+offset, rows, total, byKey}`).
+
 System prompts are stored once per unique content hash under `<dir>/<systemDir>/`;
 turn bodies are stored per session under `<dir>/<sessionDir>/<session-id>/` and
 indexed in `<dir>/index.db` (SQLite; `turn_telemetry` stores extended token /
@@ -270,7 +299,7 @@ encodings model the three upstream wire forms:
 
 | Extension | Wire form | Example fixtures |
 |---|---|---|
-| `.json` | Non-streaming JSON body / error body | `converse-text.json`, `converse-tool.json`, `openai-text.json`, `openai-tool.json`, `openai-reasoning-text.json`, `anthropic-text.json`, `anthropic-count.json`, `meta-messages.json`, `meta-error-effort-400.json`, `meta-error-thinking-disabled-400.json`, `zai-error-401.json`, `zai-error-400-unknown-model.json`, `zai-error-400-bad-body.json` |
+| `.json` | Non-streaming JSON body / error body | `converse-text.json`, `converse-tool.json`, `openai-text.json`, `openai-tool.json`, `openai-reasoning-text.json`, `anthropic-text.json`, `anthropic-count.json`, `meta-messages.json`, `meta-error-effort-400.json`, `meta-error-thinking-disabled-400.json` (retained captures; production Meta is blocked by `blockedModels`), `zai-error-401.json`, `zai-error-400-unknown-model.json`, `zai-error-400-bad-body.json` |
 | `.sse` | Text SSE stream (`data:` lines) | `openai-stream.sse`, `openai-reasoning-stream.sse`, `anthropic-stream.sse` |
 | `.b64` | Base64-encoded binary `vnd.amazon.eventstream` | `converse-stream.b64` |
 

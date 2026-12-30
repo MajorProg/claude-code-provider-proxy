@@ -106,8 +106,8 @@ overrides only `reasoning` (provider-default effort) and an optional display
   declare credentials/baseUrl/auth/type or any other inherited field.
 - `blockedModels` (top-level canonical-id glob list) is enforced everywhere: a
   blocked candidate never resolves, is skipped in tier expansion (reason
-  `blocked by policy`), and is omitted from `/v1/models` + `/v1/tiers` public
-  views. Candidate lists still keep config order; shared `/v1/tiers` reports
+  `blocked by policy`), and is omitted from the inference-key-gated
+  `/v1/models` + `/v1/tiers` views. Candidate lists still keep config order; shared `/v1/tiers` reports
   `candidates`, `available`, `resolution` and `reasons` for drift checks.
 
 ### Inbound keys (R6/R11)
@@ -380,7 +380,7 @@ Notes baked into the CLI template:
 ## Security / threat model
 
 - Key **labels** are operator metadata: logged and shown in UI; key **values**
-  never logged, never in `/status.json` (public), only in the auth-gated
+  never logged, never in `/status.json` (admin-key gated), only in the auth-gated
   `GET /api/config` like all resolved secrets today.
 - Pools don't change the SSRF posture: origins still resolve through
   `assertSafeExternalOrigin`; failover only rotates credentials/tiers, never

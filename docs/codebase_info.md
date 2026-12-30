@@ -62,7 +62,7 @@ graph TD
     SRC --> STREAM["stream/ — anthropic-sse.ts, converse-events.ts, openai-sse.ts, keepalive-tee.ts"]
     SRC --> AUTH["auth/ — inbound.ts, bedrock-mode.ts, bedrock-token.ts, token-provider.ts"]
     SRC --> HTTP["http/ — upstream.ts + UI pages + shell.ts + zip.ts"]
-    SRC --> LOG["logging/ — logger.ts, log-store.ts, log-types.ts, index-db.ts, writer*.ts, capture.ts, metrics.ts, prompt-surface.ts, request-context.ts, serving-alert.ts"]
+    SRC --> LOG["logging/ — logger.ts, log-store.ts, log-types.ts, index-db.ts, writer*.ts, capture.ts, request-metadata.ts, metrics.ts, permissions.ts, prompt-surface.ts, request-context.ts, serving-alert.ts"]
     SRC --> FAILOVER["failover.ts + session-affinity.ts"]
     SRC --> CLI["cli/ — cross-platform control CLI"]
 ```
@@ -78,7 +78,7 @@ graph TD
 | `src/stream/` | Streaming bridges to Anthropic SSE: `anthropic-sse.ts` (emitter + synthetic ping), `converse-events.ts` (binary eventstream decoder), `openai-sse.ts` (OpenAI SSE line parser), `keepalive-tee.ts` (passthrough SSE tee with event-boundary pings). |
 | `src/auth/` | `inbound.ts` (validate Claude Code's credential, constant-time), `bedrock-mode.ts` (optional-Bedrock decision), `bedrock-token.ts` (mint short-lived dev tokens via SigV4), `token-provider.ts` (long-term vs per-region-cached dev token). |
 | `src/http/` | `upstream.ts` (outbound fetch + header builders + retry) and the built-in web UI: `registry-page.ts`, `config-page.ts`, `providers-page.ts`, `log-viewer-page.ts`, `chat-page.ts`, `shell.ts`, `zip.ts`. |
-| `src/logging/` | `logger.ts` (leveled structured logger), `log-store.ts` (`LogStore` facade), `log-types.ts` (`TurnRecord`, `SystemPromptMeta`, writer types), `index-db.ts` (SQLite index/spool/analytics), `writer.ts`/`writer-worker.ts` (inline/worker writers — the worker serializes, encodes, compresses and writes off the request thread), `upstream-errors.ts` (opt-in raw upstream error-body capture), `capture.ts` (turn capture via transparent tee), `prompt-surface.ts`, `metrics.ts` (Prometheus counters), `request-context.ts`, `serving-alert.ts`. The store/capture are config-gated. |
+| `src/logging/` | `logger.ts` (leveled structured logger), `log-store.ts` (`LogStore` facade), `log-types.ts` (`TurnRecord`, `SystemPromptMeta`, writer types), `index-db.ts` (SQLite index/spool/analytics + `request_metadata`), `writer.ts`/`writer-worker.ts` (inline/worker writers — the worker serializes, encodes, compresses and writes off the request thread), `upstream-errors.ts` (opt-in raw upstream error-body capture), `capture.ts` (turn capture via transparent tee), `request-metadata.ts` (always-on response observer + single metrics owner), `permissions.ts` (log-tree 0700/0600 tightening), `prompt-surface.ts`, `metrics.ts` (Prometheus counters with `key_label`/`tier` + TTFB), `request-context.ts`, `serving-alert.ts`. Content capture is config-gated/opt-in; the `request_metadata` row is always-on when logging is enabled. |
 | `src/cli/` | Cross-platform Bun control CLI: `index.ts` (command dispatch incl. `ping`), `bootstrap.ts` (config/token bootstrap), `claude.ts` (write Claude Code settings), `deps.ts` (dep detection/install), `bind-ip.ts` (LAN IP derivation), `env.ts` (`.env` read/write + token gen), `util.ts`. |
 | `tests/` | One suite per subsystem and per external provider. Includes `*-fixture.test.ts` hermetic suites (replay captured upstream fixtures) and `describeLive` live suites, with `helpers/fetch-mock.ts` and `helpers/live.ts`. |
 | `scripts/` | `capture-fixtures.ts` — one-off, run manually with live creds to record real upstream responses into `tests/fixtures/` (Meta/z.ai error narrow modes); `coverage-gate.ts` — hermetic suite + 100% line/function coverage gate with allowlist staleness self-check. |
@@ -96,10 +96,15 @@ graph TD
   (Anthropic⇄Converse), mantle (Anthropic⇄OpenAI). Path is selected by the
   router from the canonical id and provider config `type` — **never** by
   string-matching the model name for external providers.
-- **Declarative route table.** `server.ts` maps requests through a `Route[]`
-  table (each entry carries `{method, name, match, requiresAuth, requiresCsrf?,
-  handler}`) rather than a monolithic `if/else` fetch handler. The table is the
-  single source of truth for which surfaces require the inbound key and CSRF.
+- **Two listeners, declarative route tables.** `startListeners` binds the
+  inference listener (8787; inference keys only: `/v1/messages`,
+  `count_tokens`, `/v1/models`, `/v1/tiers`, public `/api/hello`) and the
+  admin listener (8788, only with an `admin` block; admin keys only:
+  management UI/API, `/status.json`, `/api/logs/metadata`, `/metrics`).
+  `server.ts` maps each surface through its own `Route[]` table (each entry
+  `{method, name, match, requiresAuth, requiresCsrf?, handler}`) rather than a
+  monolithic `if/else`; `requiresAuth` gates against the surface's key pool.
+  Native TLS via `server.tls`/`admin.tls`; non-loopback admin requires TLS.
 - **Shared relay/trust-boundary layer.** `src/paths/relay.ts` centralizes the
   patterns duplicated across the three handlers: parse-JSON-at-a-trust-boundary,
   the `!upstream.ok → throw UpstreamError` block, header relay, and the shared
@@ -121,7 +126,7 @@ See [`architecture.md`](architecture.md) for the full design and diagrams.
 
 | Entry point | Description |
 |---|---|
-| `src/server.ts` → `main()` | Loads config, builds the `Runtime` (token provider + discovery + catalog + log store), wires `createFetchHandler(getRuntime, reloadRuntime)`, and starts `Bun.serve`. Owns the declarative route table and the serialized `reloadRuntime` (atomic config hot-reload). |
+| `src/server.ts` → `main()` | Loads config, builds the `Runtime` (token provider + discovery + catalog + log store), wires `createFetchHandler(getRuntime, reloadRuntime, surface)` per listener, and binds via `startListeners` (inference + optional admin, native TLS). Owns the declarative route tables and the serialized `reloadRuntime` (atomic config hot-reload; listener changes need a restart). |
 | `src/server.ts` → `createFetchHandler()` | The route-table request handler, extracted so routing + its auth/CSRF gates are unit-testable without `Bun.serve` or live discovery. |
 | `src/cli/index.ts` → `main()` | Operator control CLI (`bun run cli <cmd>` or via `bootstrap.sh`/`.ps1`): setup, up/down, status, logs, config-claude, ping, doctor. |
 | `bun run dev` | Watch-mode local server (`bun --watch run src/server.ts`). |

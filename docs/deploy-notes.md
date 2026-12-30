@@ -411,3 +411,58 @@ and the Owner's explicit go while the Owner is present.
   _Deploy-time TBD: live
   `/v1/tiers` + `/v1/models` structured no-Meta/Ember check, HTTPS health/
   TLS, per-role key limits, metadata/effort verification (Task 6.5 runbook)._
+
+## 2026-12-30 — Milestone 6 completion: final docs sync + rollout runbook prep (Tasks 6.4 / 6.5-prep)
+
+- **Branch:** `feat/m6-declaration` (not deployed; rollout is Owner-manual
+  per the 2026-12-29 directive / H4 — the agent prepared everything and did
+  not touch `.90` in any way).
+- **Shipped summary (M6.1–6.4):**
+  - 6.1 secret-free production declaration `deploy/config.jsonc` + schema sync
+    (see the M6 entry above).
+  - 6.2 `doctor --config` offline validation (see the M6 entry above).
+  - 6.3 compose/Dockerfile/`.env.example` production shape (see commit
+    `db14c27`), plus the 6.4 fix: `CCPP_COMMIT` removed from compose
+    `environment:` (build arg baked into image ENV only, so `/api/hello`
+    reports the real commit in-container) and the compose-env test updated.
+  - 6.4 final docs sync: stale pre-M2–M6 claims corrected across
+    `docs/architecture.md`, `docs/components.md`, `docs/workflows.md`,
+    `docs/data_models.md`, `docs/interfaces.md`, `docs/threat_model.md`,
+    `docs/VIRTUAL_MODELS.md`, `docs/codebase_info.md`, `docs/dependencies.md`,
+    `docs/review_notes.md`, `docs/index.md`, `README.md`, `AGENTS.md` —
+    two-listener split (`startListeners`; `/status.json` admin-only,
+    `/v1/models` + `/v1/tiers` inference-key gated, `PROXY_INBOUND_KEY_FILE`
+    compose `:?` gate), `/api/logs/metadata` (admin) + `request_metadata`,
+    `x-ccpp-served-model`, `cloneOf` + `reasoning` block (legacy
+    `passthroughOutputConfig`/`mapThinkingDisabledToLow` documented as mapped
+    input flags, never `RouteTarget` fields; `wire: "none"` 400 semantics),
+    secret refs (`${NAME_FILE}`/`keyFile`), TLS listeners, metrics
+    `key_label`/`tier` labels + `ccpp_ttfb_ms_*`, per-key limits and the
+    504/502/413 error contract, Meta consistently recorded as blocked in
+    production (`blockedModels`; retained fixtures/facts for reference only),
+    and README's shipped-config provider list corrected (no `meta`).
+  - 6.5 preparation half: `docs/rollout-runbook.md` written (below).
+- **Docs deviation:** the `docs/` set remains **hand-maintained — there is no
+  doc generator in this repo**; every milestone updates the affected docs by
+  hand in the same change. This deviation stays in force (noted here and in
+  `docs/index.md` Maintenance).
+- **Prerequisites:** [`docs/rollout-runbook.md`](rollout-runbook.md) — the
+  complete Owner-manual runbook for `.90` (preconditions/gates incl. green DoD
+  on the exact head + swarm readiness, timestamped backups + rollback image
+  tag, secret-file migration under `/volume1/docker/ccpp/secrets/` 0600
+  owner 1002:10 with path-only rewritten `.env`, private-CA TLS with SAN
+  `IP:192.168.1.90`, build via `CCPP_VERSION`/`CCPP_COMMIT` build args,
+  local-client update, verification checklist, rollback, swarm handoff).
+- **Rollback:** `docs/rollout-runbook.md` §9 (restore backed-up
+  config/`.env`/compose, retag the `rollback-pre-m6-<TS>` image, recreate;
+  old image+config resume legacy behavior and ignore the `request_metadata`
+  table if the logs volume is kept).
+- **Verification:** _TBD at deploy time by owner (runbook checklist)_
+  (`docs/rollout-runbook.md` §7: HTTPS health version/commit, structured
+  `/v1/tiers` drift check incl. `ds-*` and no blocked ids, auth separation,
+  `docker inspect` path-only env, 413 over 600000 + role band, metadata
+  requested/effective effort per DeepSeek level, JSON logs keyLabel-only,
+  `/metrics` labels/TTFB, `x-ccpp-served-model`, existing tier sessions 200,
+  honest WebSearch/WebFetch check with Meta excluded, log modes 0700/0600,
+  `doctor --config` exit 0).
+- DoD evidence: _recorded on merge commit_

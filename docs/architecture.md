@@ -20,7 +20,7 @@ graph LR
     end
     BR["bedrock-runtime<br/>(Converse + /anthropic)"]
     BM["bedrock-mantle<br/>(OpenAI + /anthropic)"]
-    EXT["External providers<br/>(DeepSeek, z.ai, Gemini,<br/>Alibaba, EUrouter, Meta, Mistral, Moonshot)"]
+    EXT["External providers<br/>(DeepSeek + effort clones, z.ai, Gemini,<br/>Alibaba, EUrouter, Mistral, Moonshot)<br/>Meta/Ember: blocked by policy"]
 
     CC -- "POST /v1/messages<br/>Authorization: Bearer &lt;proxy key&gt;" --> RT
     RELAY -- "real Bedrock API key" --> BR
@@ -29,11 +29,15 @@ graph LR
 ```
 
 Claude Code is configured with `ANTHROPIC_BASE_URL` pointing at the proxy and
-`ANTHROPIC_AUTH_TOKEN` set to the proxy's inbound key. Every request enters
-through the **declarative route table** in `server.ts`
-(`createFetchHandler`), which matches the method + path to a `Route`, applies
-that route's auth/CSRF gates, and dispatches to a handler. Inference handlers
-authenticate the inbound request, resolve the canonical model id to an upstream
+`ANTHROPIC_AUTH_TOKEN` set to an **inference key**. The proxy serves **two
+listeners** (`startListeners` in `server.ts`): the inference listener
+(8787, `server.tls` when configured) and the admin listener (8788, only when
+an `admin` block is configured). Each listener has its own handler
+(`createFetchHandler(getRuntime, reloadRuntime, surface)`) and declarative
+route table (`INFERENCE_ROUTES` / `ADMIN_ROUTES`), which match the method +
+path to a `Route`, apply that route's auth/CSRF gates, and dispatch to a
+handler. Inference handlers authenticate the inbound request against the
+inference key pool, resolve the canonical model id to an upstream
 target, translate the payload if needed via the shared **relay/trust-boundary
 layer** (`src/paths/relay.ts`), and stream an Anthropic-shaped response back.
 The **structured logger** (`src/logging/logger.ts`) records a correlation id,
@@ -99,17 +103,18 @@ Notes on the current lifecycle:
 
 ## The route table
 
-`createFetchHandler(getRuntime, reloadRuntime)` builds the request handler
-around a declarative `ROUTES: Route[]` table instead of a monolithic
-`if/else`. Each `Route` carries `{method, name, match, requiresAuth,
-requiresCsrf?, handler}`.
+`createFetchHandler(getRuntime, reloadRuntime, surface)` builds one handler
+per listener surface around the declarative `INFERENCE_ROUTES` /
+`ADMIN_ROUTES: Route[]` tables instead of a monolithic `if/else`. Each `Route`
+carries `{method, name, match, requiresAuth, requiresCsrf?, handler}`;
+`requiresAuth` gates against the **surface's own key pool**.
 
 ```mermaid
 flowchart TD
     REQ["Incoming Request"] --> MATCH{"first Route where<br/>method + match(pathname)"}
     MATCH -->|none| NF["404 not_found_error"]
     MATCH -->|matched| AUTH{"route.requiresAuth?"}
-    AUTH -->|yes| MGMT["authenticateManagement<br/>(inbound key)"]
+    AUTH -->|yes| MGMT["surface gate: authenticateInbound (inference)<br/>or authenticateManagement→authenticateAdmin (admin)"]
     AUTH -->|no| CSRF
     MGMT --> CSRF{"route.requiresCsrf?"}
     CSRF -->|yes| ASSERT["assertCsrf<br/>(x-ccpp-csrf + same-origin Origin)"]
@@ -123,14 +128,20 @@ flowchart TD
   non-empty, `decodeURIComponent`'d segments (used for the log system-hash /
   session routes). Order matters only for overlapping prefixes — the specific
   `exact` routes precede their `prefix` siblings.
-- **Auth policy.** The management/observability **API** endpoints
-  (`/api/config*`, `/api/logs/*`, `/api/chat`, `/api/providers/status`,
-  `/metrics`) set `requiresAuth: true` and are gated by
-  `authenticateManagement` (the same inbound key that protects inference). The
-  HTML **shells** (`/config`, `/providers`, `/logs`, `/chat`) stay public —
-  they are static markup carrying no secret; the browser attaches the key from
-  session storage on each fetch. The inference endpoints self-authenticate
-  inside their dispatchers.
+- **Auth policy.** Two surfaces, two key pools, never interchangeable: the
+  inference listener gates with `authenticateInbound` (`config.inboundAuth.keys`;
+  `/v1/messages` and `count_tokens` self-authenticate in their dispatchers,
+  `/v1/models` + `/v1/tiers` via the route table) and serves only those routes
+  plus public `HEAD|GET /api/hello` — everything else 404s. The admin listener
+  gates the management/observability API (`/status.json`, `/api/config*`,
+  `/api/logs/*` incl. `/api/logs/metadata`, `/api/chat`,
+  `/api/providers/status`, `/metrics`) with `authenticateAdmin`
+  (`config.admin.keys` only, via `authenticateManagement`); the HTML
+  **shells** (`/config`, `/providers`, `/logs`, `/chat`) are admin-listener-only
+  static markup carrying no secret — the browser attaches the admin key from
+  session storage on each fetch. `/status.json` and `/v1/models` are never
+  public on any listener; without an `admin` block no admin listener starts
+  and management routes 404 everywhere.
 - **CSRF.** State-changing management POSTs (`POST /api/config`, `POST
   /api/chat`) additionally set `requiresCsrf: true`; `assertCsrf` requires the
   custom `x-ccpp-csrf` header (which a cross-origin simple request cannot set
@@ -285,7 +296,7 @@ graph TB
 
 | Pattern | Where | Why |
 |---|---|---|
-| **Declarative route table** | `ROUTES: Route[]` + `createFetchHandler` in `server.ts` | The table (not a mid-chain conditional) is the single source of truth for method, path, and per-route auth/CSRF gates; each handler is a small, testable function. |
+| **Declarative route tables** | `INFERENCE_ROUTES` / `ADMIN_ROUTES: Route[]` + `createFetchHandler(..., surface)` / `startListeners` in `server.ts` | The per-surface tables (not a mid-chain conditional) are the single source of truth for method, path, and per-route auth/CSRF gates, each against its own key pool; each handler is a small, testable function. |
 | **Dependency-injection seams (structural types)** | `DiscoveryClient`, `RegionTokenProvider`, `HeaderReader`, `getRuntime`/`reloadRuntime` | Enables real (non-mock) test doubles and decouples from concrete `Headers`/DOM types; lets tests drive the handler without `Bun.serve`. |
 | **Immutable snapshot + atomic swap** | `Catalog` / `CatalogManager`; single `Runtime` reference in `server.ts` | Reads never see a half-built catalog; config hot-reload swaps a whole `Runtime` atomically. |
 | **Serialized critical section (mutex)** | `createSerializer()` gating `reloadRuntime` | Concurrent `POST /api/config` calls apply in order — no interleave, no lost reload, no leaked `CatalogManager` timer; a rejection does not poison the chain. |
@@ -301,8 +312,10 @@ graph TB
 
 ## Hot-reload & configuration lifecycle
 
-`POST /api/config` (auth + CSRF gated) calls `reloadRuntime`, which runs inside
-the `createSerializer()` mutex. Ordering matters: it validates the incoming
+`POST /api/config` (admin key + CSRF gated) calls `reloadRuntime`, which runs inside
+the `createSerializer()` mutex. It does not rebind listeners:
+`listenerTopologyKey` detects listener changes on reload, saves + logs
+`restart required for listener changes`, and the running listeners keep serving. Ordering matters: it validates the incoming
 config, **builds a fresh `Runtime` first** (so a build failure never persists a
 broken config), then persists it (restoring `${ENV}` references for secrets so
 resolved secrets are never baked to disk), swaps the single runtime reference
@@ -313,10 +326,12 @@ replaced — all without a process restart.
 
 ## Security boundaries
 
-- **Inbound auth** is independent of any provider credential; it only gates the
-  proxy. Validation is constant-time to avoid timing leaks. Management API
-  routes are gated by `authenticateManagement` via the route table's
-  `requiresAuth` flag.
+- **Split auth** is independent of any provider credential. Validation is
+  constant-time. Inference routes validate an inference key
+  (`authenticateInbound`); management routes validate an admin key only
+  (`authenticateManagement` → `authenticateAdmin`, `config.admin.keys`) via
+  the route table's `requiresAuth` flag — an inference key never authorizes
+  management and an admin key never authorizes inference.
 - **CSRF on state-changing POSTs.** `POST /api/config` and `POST /api/chat`
   require the `x-ccpp-csrf` header and a same-origin `Origin` (`assertCsrf`), so
   an authenticated key sitting in a browser session cannot be driven
@@ -332,7 +347,10 @@ replaced — all without a process restart.
 - **Outbound credentials** are injected server-side. For the built-in chat page,
   the browser calls a server-side `/api/chat` endpoint — no credential is ever
   placed in the HTML.
-- **LAN-only network exposure**: the container listens on `0.0.0.0:8787`
-  internally, but Docker publishes the port only on `${BIND_IP}` (LAN IPv4) and
-  `127.0.0.1` — never `0.0.0.0` — keeping the service off VPN/public interfaces at
-  the network layer.
+- **LAN-only network exposure**: the container listens on `0.0.0.0` internally
+  (both listeners), but Docker publishes both ports only on `${BIND_IP}` (LAN
+  IPv4) and `127.0.0.1` — never `0.0.0.0` host-side — keeping the service off
+  VPN/public interfaces at the network layer. Native TLS (`server.tls` /
+  `admin.tls`, admin inherits `server.tls` when unset) terminates on the
+  listeners themselves; a non-loopback admin bind requires TLS (without it the
+  admin bind is downgraded to loopback with a warning — see `startListeners`).
