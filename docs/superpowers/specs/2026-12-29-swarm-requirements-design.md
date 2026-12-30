@@ -30,7 +30,10 @@ requirements into one shippable design.
 1. No Meta/Ember lane, not primary and not fallback (enforced in config + `blockedModels`).
 2. Secrets only as file paths (`${NAME_FILE}`, mode 0600, read at call time), never as env values.
 3. No capture by default: no prompts, bodies, headers or credentials logged.
-4. TLS on every listener.
+4. TLS on every listener (explicit Owner exception 2026-12-30: the plain-HTTP
+   inference listener on `server.port` 8787 is kept for the Owner's unchanged
+   home `~/.claude/settings.json`; the swarm uses `server.tlsPort` 8789 over
+   HTTPS — see the amendment in §1.5/§7).
 5. No model IDs in `src/` (config/tests only).
 6. No swarm role compiles, builds or rolls out ccpp; ccpp runs on `.90` and only there.
 7. A production rollout needs the explicit approval of the Owner in every case (H4).

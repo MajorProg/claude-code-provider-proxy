@@ -18,7 +18,7 @@ All commands below run **on `.90`** unless marked `local:`. Work in
 
 ### 0.1 Code gate — green DoD on the exact head
 
-`local:` from a clean checkout of `<head-sha>` on `feat/dual-inference-tls`
+`local:` from a clean checkout of `<head-sha>` on `main` (the dual-listener add-on branch `feat/dual-inference-tls` is merged)
 (the dual-listener add-on branch on top of M6 `main` @ `7936aec`):
 
 ```bash
